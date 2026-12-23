@@ -34,8 +34,8 @@ use crate::schema::{
 };
 use crate::search::{find, load, sync_index};
 use crate::store::{
-    generate_csrf_token, hash_directory, list_skills, list_snapshots, ListSkillsFilter,
-    SkillRecord, SkillScenePaths, StateDb,
+    generate_csrf_token, hash_directory, list_skills, list_snapshots, set_skill_note,
+    ListSkillsFilter, ProcessLock, SkillRecord, SkillScenePaths, StateDb,
 };
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
@@ -651,6 +651,10 @@ fn dispatch(
             let body: TrustBody = read_json_body(request)?;
             api_library_trust(ctx, skill_id, body.trusted)
         }
+        (Method::Put, ["api", "library", skill_id, "note"]) => {
+            let body: NoteBody = read_json_body(request)?;
+            api_library_set_note(ctx, skill_id, body.note)
+        }
         (Method::Delete, ["api", "library", skill_id]) => {
             let prune_refs = query
                 .get("prune_refs")
@@ -842,6 +846,12 @@ struct AddSkillBody {
 #[derive(Debug, Deserialize)]
 struct TrustBody {
     trusted: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NoteBody {
+    #[serde(default)]
+    note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1385,6 +1395,8 @@ fn api_library_detail(ctx: &CliContext, skill_id: &str) -> Result<HttpPayload> {
         "raw_skill_md": raw_skill_md,
         "body": parsed.body,
         "frontmatter": parsed.frontmatter,
+        "note": record.note,
+        "note_updated_at": record.note_updated_at,
         "trusted": record.trusted,
         "trusted_at": record.trusted_at,
         "script_files": analysis.script_files,
@@ -1393,6 +1405,19 @@ fn api_library_detail(ctx: &CliContext, skill_id: &str) -> Result<HttpPayload> {
         "skill_root": skill_dir.canonicalize().unwrap_or(skill_dir).to_string_lossy().into_owned(),
     });
     Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+fn api_library_set_note(
+    ctx: &CliContext,
+    skill_id: &str,
+    note: Option<String>,
+) -> Result<HttpPayload> {
+    validate_skill_id(skill_id)?;
+    ctx.paths.ensure_layout()?;
+    let _lock = ProcessLock::acquire_exclusive(&ctx.paths.process_lock_file())?;
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let res = set_skill_note(&db, skill_id, note.as_deref().unwrap_or(""))?;
+    Ok(HttpPayload::ok(res))
 }
 
 fn api_library_trust(ctx: &CliContext, skill_id: &str, trusted: bool) -> Result<HttpPayload> {
@@ -2679,6 +2704,153 @@ mod tests {
         );
         assert_eq!(comp.status, 200, "post-prune compile failed: {}", comp.body);
         assert_eq!(comp.json()["ok"], true);
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_skill_notes_crud_csrf_and_zero_disk_mutation() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let store_dir = ctx.paths.store_dir();
+
+        let src = tmp.path().join("src-noted-skill");
+        create_test_skill(
+            &src,
+            "noted-skill",
+            "description: Skill for testing local SQLite notes.",
+            "# Noted Skill\nOriginal body must remain byte-for-byte intact.",
+        );
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::write(src.join("scripts/check.sh"), "#!/bin/sh\necho ok\n").unwrap();
+
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_headers = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // 1. Add and trust the skill, snapshot original SKILL.md bytes & content_sha256
+        let add_body = serde_json::json!({
+            "source": src.to_string_lossy(),
+            "id": "noted-skill"
+        })
+        .to_string();
+        assert_eq!(
+            http_request(port, "POST", "/api/library/add", &auth_headers, Some(&add_body)).status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/library/noted-skill/trust",
+                &auth_headers,
+                Some(r#"{"trusted":true}"#),
+            )
+            .status,
+            200
+        );
+
+        let skill_md_path = store_dir.join("noted-skill/SKILL.md");
+        let original_md = fs::read_to_string(&skill_md_path).unwrap();
+        let before = http_request(port, "GET", "/api/library/noted-skill", &[], None).json();
+        let original_sha = before["data"]["record"]["content_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(before["data"]["note"].is_null());
+
+        // 2. PUT /api/library/:id/note without CSRF token -> 403
+        let no_csrf = http_request(
+            port,
+            "PUT",
+            "/api/library/noted-skill/note",
+            &[],
+            Some(r#"{"note":"should fail"}"#),
+        );
+        assert_eq!(no_csrf.status, 403);
+
+        // 3. PUT /api/library/:id/note with valid CSRF token -> 200
+        let set_note = http_request(
+            port,
+            "PUT",
+            "/api/library/noted-skill/note",
+            &auth_headers,
+            Some(r#"{"note":"适用于发版前检查，不要在生产容器直接跑。"}"#),
+        );
+        assert_eq!(set_note.status, 200, "set note failed: {}", set_note.body);
+        let set_json = set_note.json();
+        assert_eq!(set_json["ok"], true);
+        assert_eq!(set_json["data"]["skill_id"], "noted-skill");
+        assert_eq!(
+            set_json["data"]["note"],
+            "适用于发版前检查，不要在生产容器直接跑。"
+        );
+        assert!(set_json["data"]["updated_at"].as_str().is_some());
+        assert_eq!(set_json["data"]["cleared"], false);
+
+        // 4. GET /api/library and GET /api/library/:id both return the note; disk & SHA & trust unchanged
+        let list_json = http_request(port, "GET", "/api/library", &[], None).json();
+        let list_item = list_json["data"]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "noted-skill")
+            .expect("noted-skill in list");
+        assert_eq!(
+            list_item["note"],
+            "适用于发版前检查，不要在生产容器直接跑。"
+        );
+        assert!(list_item["note_updated_at"].as_str().is_some());
+        assert_eq!(list_item["trusted"], true);
+        assert_eq!(list_item["content_sha256"], original_sha);
+
+        let detail_json = http_request(port, "GET", "/api/library/noted-skill", &[], None).json();
+        assert_eq!(
+            detail_json["data"]["note"],
+            "适用于发版前检查，不要在生产容器直接跑。"
+        );
+        assert_eq!(
+            detail_json["data"]["record"]["note"],
+            "适用于发版前检查，不要在生产容器直接跑。"
+        );
+        assert!(detail_json["data"]["note_updated_at"].as_str().is_some());
+        assert_eq!(detail_json["data"]["trusted"], true);
+        assert_eq!(detail_json["data"]["record"]["content_sha256"], original_sha);
+        assert_eq!(fs::read_to_string(&skill_md_path).unwrap(), original_md);
+
+        // 5. Clear note via whitespace/empty string -> cleared: true, note: null
+        let cleared = http_request(
+            port,
+            "PUT",
+            "/api/library/noted-skill/note",
+            &auth_headers,
+            Some(r#"{"note":"   "}"#),
+        );
+        assert_eq!(cleared.status, 200, "clear note failed: {}", cleared.body);
+        let cleared_json = cleared.json();
+        assert_eq!(cleared_json["data"]["cleared"], true);
+        assert!(cleared_json["data"]["note"].is_null());
+        assert!(cleared_json["data"]["updated_at"].is_null());
+
+        let after_clear = http_request(port, "GET", "/api/library/noted-skill", &[], None).json();
+        assert!(after_clear["data"]["note"].is_null());
+        assert!(after_clear["data"]["note_updated_at"].is_null());
+
+        // 6. Non-existent skill ID -> 404 E_NOT_FOUND
+        let missing = http_request(
+            port,
+            "PUT",
+            "/api/library/no-such-skill/note",
+            &auth_headers,
+            Some(r#"{"note":"hello"}"#),
+        );
+        assert_eq!(missing.status, 404, "expected 404: {}", missing.body);
+        assert_eq!(missing.json()["errors"][0]["code"], "E_NOT_FOUND");
 
         server.stop();
     }

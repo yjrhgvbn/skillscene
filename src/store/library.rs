@@ -131,6 +131,15 @@ pub struct UntrustSkillResult {
     pub effective_risk_level: RiskLevel,
 }
 
+/// Result returned by `set_skill_note`, `clear_skill_note`, and `get_skill_note`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillNoteResult {
+    pub skill_id: String,
+    pub note: Option<String>,
+    pub updated_at: Option<String>,
+    pub cleared: bool,
+}
+
 /// Result returned by `lib update`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSkillResult {
@@ -611,6 +620,8 @@ fn install_from_local_dir(
         updated_at: now,
         trusted: is_trusted,
         trusted_at,
+        note: None,
+        note_updated_at: None,
     };
 
     index_installed_skill(db, &target_dir, &record)?;
@@ -919,6 +930,75 @@ pub fn is_skill_trusted(db: &StateDb, skill_id: &str, current_sha256: &str) -> R
     db.is_skill_trusted(skill_id, current_sha256)
 }
 
+/// Sets or clears a local SQLite-only note for `skill_id` without modifying `SKILL.md`,
+/// `content_sha256`, or script trust state. Blank/whitespace-only input clears the note.
+pub fn set_skill_note(db: &StateDb, skill_id: &str, note: &str) -> Result<SkillNoteResult> {
+    validate_skill_id(skill_id)?;
+    if db.get_skill(skill_id)?.is_none() {
+        return Err(AppError::not_found(format!(
+            "Skill '{}' not found in central library",
+            skill_id
+        )));
+    }
+    match db.set_skill_note(skill_id, note)? {
+        Some(updated_at) => Ok(SkillNoteResult {
+            skill_id: skill_id.to_string(),
+            note: Some(note.trim().to_string()),
+            updated_at: Some(updated_at),
+            cleared: false,
+        }),
+        None => Ok(SkillNoteResult {
+            skill_id: skill_id.to_string(),
+            note: None,
+            updated_at: None,
+            cleared: true,
+        }),
+    }
+}
+
+/// Clears any local SQLite-only note for `skill_id`.
+pub fn clear_skill_note(db: &StateDb, skill_id: &str) -> Result<SkillNoteResult> {
+    validate_skill_id(skill_id)?;
+    if db.get_skill(skill_id)?.is_none() {
+        return Err(AppError::not_found(format!(
+            "Skill '{}' not found in central library",
+            skill_id
+        )));
+    }
+    let _ = db.delete_skill_note(skill_id)?;
+    Ok(SkillNoteResult {
+        skill_id: skill_id.to_string(),
+        note: None,
+        updated_at: None,
+        cleared: true,
+    })
+}
+
+/// Fetches the current local SQLite-only note for `skill_id`.
+pub fn get_skill_note(db: &StateDb, skill_id: &str) -> Result<SkillNoteResult> {
+    validate_skill_id(skill_id)?;
+    if db.get_skill(skill_id)?.is_none() {
+        return Err(AppError::not_found(format!(
+            "Skill '{}' not found in central library",
+            skill_id
+        )));
+    }
+    match db.get_skill_note(skill_id)? {
+        Some((note, updated_at)) => Ok(SkillNoteResult {
+            skill_id: skill_id.to_string(),
+            note: Some(note),
+            updated_at: Some(updated_at),
+            cleared: false,
+        }),
+        None => Ok(SkillNoteResult {
+            skill_id: skill_id.to_string(),
+            note: None,
+            updated_at: None,
+            cleared: false,
+        }),
+    }
+}
+
 /// Removes a skill from both `<home>/store/<skill-id>` and `state.db` (+ FTS5 index & script trust).
 pub fn remove_skill(paths: &SkillScenePaths, db: &mut StateDb, skill_id: &str) -> Result<()> {
     validate_skill_id(skill_id)?;
@@ -1081,6 +1161,8 @@ pub fn update_skill(
             updated_at: Utc::now().to_rfc3339(),
             trusted: still_trusted,
             trusted_at,
+            note: existing.note.clone(),
+            note_updated_at: existing.note_updated_at.clone(),
         };
         index_installed_skill(db, &current_dir, &updated)?;
     }
@@ -1404,5 +1486,111 @@ mod tests {
         assert!(!is_skill_trusted(&db, "scripted-skill", &tampered_hash).unwrap());
         let err = trust_skill_verified(&paths, &db, "scripted-skill").unwrap_err();
         assert_eq!(err.code(), ErrorCode::E_TARGET_CONFLICT);
+    }
+
+    #[test]
+    fn skill_notes_do_not_mutate_disk_or_trust_and_survive_update_until_removed() {
+        let tmp = TempDir::new().unwrap();
+        let ss_home = tmp.path().join("ss-home");
+        let paths = SkillScenePaths::from_home(&ss_home);
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        // Missing skill -> E_NOT_FOUND
+        assert_eq!(
+            set_skill_note(&db, "nonexistent", "hello")
+                .unwrap_err()
+                .code(),
+            ErrorCode::E_NOT_FOUND
+        );
+        assert_eq!(
+            get_skill_note(&db, "nonexistent").unwrap_err().code(),
+            ErrorCode::E_NOT_FOUND
+        );
+        assert_eq!(
+            clear_skill_note(&db, "nonexistent").unwrap_err().code(),
+            ErrorCode::E_NOT_FOUND
+        );
+
+        // Install a scripted skill and trust it
+        let src = tmp.path().join("deploy-helper");
+        write_sample_skill(&src, "deploy-helper", "Deploy automation", "# v1");
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::write(src.join("scripts/run.sh"), "#!/bin/sh\necho v1\n").unwrap();
+
+        let installed = add_skill(
+            &paths,
+            &mut db,
+            AddSkillOptions {
+                source: src.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        trust_skill_verified(&paths, &db, "deploy-helper").unwrap();
+
+        let skill_md_path = paths.skill_dir("deploy-helper").join("SKILL.md");
+        let raw_before = fs::read_to_string(&skill_md_path).unwrap();
+        let hash_before = hash_directory(&paths.skill_dir("deploy-helper")).unwrap();
+        assert_eq!(hash_before, installed.record.content_sha256);
+
+        // Set note: must not touch SKILL.md, hash, or script trust
+        let set_res =
+            set_skill_note(&db, "deploy-helper", "  Always run against staging first  ").unwrap();
+        assert!(!set_res.cleared);
+        assert_eq!(
+            set_res.note.as_deref(),
+            Some("Always run against staging first")
+        );
+        assert!(set_res.updated_at.is_some());
+
+        assert_eq!(fs::read_to_string(&skill_md_path).unwrap(), raw_before);
+        assert_eq!(
+            hash_directory(&paths.skill_dir("deploy-helper")).unwrap(),
+            hash_before
+        );
+        assert!(is_skill_trusted(&db, "deploy-helper", &hash_before).unwrap());
+
+        let rec = db.get_skill("deploy-helper").unwrap().unwrap();
+        assert!(rec.trusted);
+        assert_eq!(rec.risk_level, RiskLevel::ScriptsReviewed);
+        assert_eq!(
+            rec.note.as_deref(),
+            Some("Always run against staging first")
+        );
+        assert_eq!(rec.note_updated_at, set_res.updated_at);
+
+        let fetched = get_skill_note(&db, "deploy-helper").unwrap();
+        assert_eq!(fetched.note, set_res.note);
+        assert_eq!(fetched.updated_at, set_res.updated_at);
+        assert!(!fetched.cleared);
+
+        // Upstream update changes SKILL.md content, yet local skill_note MUST survive!
+        write_sample_skill(&src, "deploy-helper", "Deploy automation v2", "# v2");
+        let upd = update_skill(&paths, &mut db, "deploy-helper", false).unwrap();
+        assert!(upd.changed);
+        let after_upd = db.get_skill("deploy-helper").unwrap().unwrap();
+        assert_eq!(
+            after_upd.note.as_deref(),
+            Some("Always run against staging first")
+        );
+        assert_eq!(after_upd.note_updated_at, set_res.updated_at);
+
+        // Clear via blank string
+        let blank_clear = set_skill_note(&db, "deploy-helper", "   ").unwrap();
+        assert!(blank_clear.cleared);
+        assert!(blank_clear.note.is_none());
+        assert!(blank_clear.updated_at.is_none());
+        assert!(db.get_skill("deploy-helper").unwrap().unwrap().note.is_none());
+
+        // Set again, clear explicitly via clear_skill_note
+        set_skill_note(&db, "deploy-helper", "Note v2").unwrap();
+        let explicit_clear = clear_skill_note(&db, "deploy-helper").unwrap();
+        assert!(explicit_clear.cleared);
+        assert!(explicit_clear.note.is_none());
+
+        // Set again, then remove_skill must cascade-clean skill_notes
+        set_skill_note(&db, "deploy-helper", "Will be pruned on remove").unwrap();
+        remove_skill(&paths, &mut db, "deploy-helper").unwrap();
+        assert!(db.get_skill_note("deploy-helper").unwrap().is_none());
     }
 }

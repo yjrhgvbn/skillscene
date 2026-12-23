@@ -80,6 +80,7 @@ skillscene lib scan --json
 skillscene lib adopt <skill-id>
 skillscene lib add https://github.com/owner/repo.git
 skillscene lib list
+skillscene lib note <skill-id> "备注内容"    # 仅存本机 SQLite，绝不改动原 SKILL.md 或哈希（支持查看与 --clear 清空）
 skillscene lib trust playwright-e2e          # 实时校哈希批准脚本（内容变更自动失效）
 skillscene lib untrust playwright-e2e        # 撤销脚本信任
 skillscene lib remove old-skill --prune-refs # 删库并自动清理全局/项目 direct 与 scenes 引用（建快照）

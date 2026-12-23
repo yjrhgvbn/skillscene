@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::schema::{RiskLevel, SkillCapability, TierRestriction};
 
-const DB_SCHEMA_VERSION: i32 = 2;
+const DB_SCHEMA_VERSION: i32 = 3;
 
 /// Row stored in the `skills` table of `state.db`, enriched with live script-trust state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +36,12 @@ pub struct SkillRecord {
     /// Timestamp when the current `content_sha256` was explicitly trusted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_at: Option<String>,
+    /// Local user-authored note stored only in SQLite (never mutates `SKILL.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Last update timestamp of the local skill note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_updated_at: Option<String>,
 }
 
 /// Row stored in `trusted_scripts` pinning trust strictly to an exact `content_sha256`.
@@ -241,6 +248,12 @@ impl StateDb {
                 trusted_sha256 TEXT NOT NULL,
                 trusted_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS skill_notes (
+                skill_id TEXT PRIMARY KEY,
+                note TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -303,9 +316,11 @@ impl StateDb {
             "SELECT s.id, s.name, s.description, s.source_type, s.source_uri, s.resolved_commit,
                     s.content_sha256, s.capabilities_json, s.risk_level, s.tier_restriction,
                     s.body_bytes, s.body_preview, s.resource_files_json, s.installed_at, s.updated_at,
-                    t.trusted_sha256, t.trusted_at
+                    t.trusted_sha256, t.trusted_at,
+                    n.note, n.updated_at
              FROM skills s
              LEFT JOIN trusted_scripts t ON t.skill_id = s.id
+             LEFT JOIN skill_notes n ON n.skill_id = s.id
              WHERE s.id = ?1",
         )?;
         let row = stmt
@@ -319,9 +334,11 @@ impl StateDb {
             "SELECT s.id, s.name, s.description, s.source_type, s.source_uri, s.resolved_commit,
                     s.content_sha256, s.capabilities_json, s.risk_level, s.tier_restriction,
                     s.body_bytes, s.body_preview, s.resource_files_json, s.installed_at, s.updated_at,
-                    t.trusted_sha256, t.trusted_at
+                    t.trusted_sha256, t.trusted_at,
+                    n.note, n.updated_at
              FROM skills s
              LEFT JOIN trusted_scripts t ON t.skill_id = s.id
+             LEFT JOIN skill_notes n ON n.skill_id = s.id
              ORDER BY s.id ASC",
         )?;
         let rows = stmt.query_map([], Self::row_to_skill_record)?;
@@ -335,6 +352,7 @@ impl StateDb {
     pub fn delete_skill(&self, skill_id: &str) -> Result<bool> {
         self.delete_skill_fts(skill_id)?;
         let _ = self.remove_script_trust(skill_id)?;
+        let _ = self.delete_skill_note(skill_id)?;
         let affected = self
             .conn
             .execute("DELETE FROM skills WHERE id = ?1", params![skill_id])?;
@@ -350,6 +368,8 @@ impl StateDb {
         let resources_json: String = row.get(12)?;
         let trusted_sha256: Option<String> = row.get(15)?;
         let raw_trusted_at: Option<String> = row.get(16)?;
+        let note: Option<String> = row.get(17)?;
+        let note_updated_at: Option<String> = row.get(18)?;
 
         let capabilities: Vec<SkillCapability> =
             serde_json::from_str(&caps_json).unwrap_or_default();
@@ -381,7 +401,64 @@ impl StateDb {
             updated_at: row.get(14)?,
             trusted,
             trusted_at,
+            note,
+            note_updated_at,
         })
+    }
+
+    // ---- Local skill notes (SQLite-only, never mutates SKILL.md or content_sha256) ----
+
+    /// Upserts a local skill note; if `note.trim()` is empty, deletes the existing note and returns `Ok(None)`.
+    pub fn set_skill_note(&self, skill_id: &str, note: &str) -> Result<Option<String>> {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            let _ = self.delete_skill_note(skill_id)?;
+            return Ok(None);
+        }
+        let updated_at = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO skill_notes (skill_id, note, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(skill_id) DO UPDATE SET
+                note = excluded.note,
+                updated_at = excluded.updated_at",
+            params![skill_id, trimmed, updated_at],
+        )?;
+        Ok(Some(updated_at))
+    }
+
+    /// Returns `Some((note, updated_at))` if a local note exists for `skill_id`.
+    pub fn get_skill_note(&self, skill_id: &str) -> Result<Option<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT note, updated_at FROM skill_notes WHERE skill_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![skill_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Deletes the local note for `skill_id`. Returns `true` if a row was removed.
+    pub fn delete_skill_note(&self, skill_id: &str) -> Result<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM skill_notes WHERE skill_id = ?1",
+            params![skill_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Lists all local skill notes ordered by `skill_id`, mapping `skill_id -> (note, updated_at)`.
+    pub fn list_skill_notes(&self) -> Result<BTreeMap<String, (String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT skill_id, note, updated_at FROM skill_notes ORDER BY skill_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (skill_id, note, updated_at): (String, String, String) = row?;
+            out.insert(skill_id, (note, updated_at));
+        }
+        Ok(out)
     }
 
     // ---- Script trust (hash-pinned supply-chain guard) ----
@@ -894,6 +971,8 @@ mod tests {
             updated_at: now.clone(),
             trusted: false,
             trusted_at: None,
+            note: None,
+            note_updated_at: None,
         };
         db.upsert_skill(&skill).unwrap();
         db.upsert_skill_fts(
@@ -966,6 +1045,8 @@ mod tests {
             updated_at: now.clone(),
             trusted: false,
             trusted_at: None,
+            note: None,
+            note_updated_at: None,
         };
         db.upsert_skill(&skill).unwrap();
 
@@ -996,5 +1077,65 @@ mod tests {
                 .unwrap(),
             RiskLevel::ScriptsUnreviewed
         );
+    }
+
+    #[test]
+    fn skill_notes_crud_left_join_and_cascade_delete() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let skill = SkillRecord {
+            id: "react-tips".to_string(),
+            name: "react-tips".to_string(),
+            description: "React guidelines".to_string(),
+            source_type: "local".to_string(),
+            source_uri: "/tmp/react".to_string(),
+            resolved_commit: None,
+            content_sha256: format!("sha256:{}", "c".repeat(64)),
+            capabilities: vec![SkillCapability::PureKnowledge],
+            risk_level: RiskLevel::Clean,
+            tier_restriction: TierRestriction::Any,
+            body_bytes: 50,
+            body_preview: "Body".to_string(),
+            resource_files: vec![],
+            installed_at: now.clone(),
+            updated_at: now,
+            trusted: false,
+            trusted_at: None,
+            note: None,
+            note_updated_at: None,
+        };
+        db.upsert_skill(&skill).unwrap();
+
+        assert!(db.get_skill_note("react-tips").unwrap().is_none());
+        assert!(db.list_skill_notes().unwrap().is_empty());
+
+        let ts = db
+            .set_skill_note("react-tips", "  Focus on React 19 server actions  ")
+            .unwrap()
+            .expect("should return updated_at");
+        let (note, updated_at) = db.get_skill_note("react-tips").unwrap().unwrap();
+        assert_eq!(note, "Focus on React 19 server actions");
+        assert_eq!(updated_at, ts);
+
+        let all_notes = db.list_skill_notes().unwrap();
+        assert_eq!(all_notes.len(), 1);
+        assert_eq!(all_notes["react-tips"].0, "Focus on React 19 server actions");
+
+        // LEFT JOIN automatically populates SkillRecord
+        let rec = db.get_skill("react-tips").unwrap().unwrap();
+        assert_eq!(rec.note.as_deref(), Some("Focus on React 19 server actions"));
+        assert_eq!(rec.note_updated_at.as_deref(), Some(ts.as_str()));
+
+        // Whitespace-only clears the note
+        assert!(db.set_skill_note("react-tips", "   \n\t ").unwrap().is_none());
+        assert!(db.get_skill_note("react-tips").unwrap().is_none());
+        let rec_cleared = db.get_skill("react-tips").unwrap().unwrap();
+        assert!(rec_cleared.note.is_none());
+        assert!(rec_cleared.note_updated_at.is_none());
+
+        // Cascade delete cleans up skill_notes
+        db.set_skill_note("react-tips", "Keep before delete").unwrap();
+        assert!(db.delete_skill("react-tips").unwrap());
+        assert!(db.get_skill_note("react-tips").unwrap().is_none());
     }
 }

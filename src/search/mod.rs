@@ -239,6 +239,8 @@ pub fn index_skill(db: &StateDb, skill_id: &str, skill_dir: &Path) -> Result<boo
         updated_at: now,
         trusted: false,
         trusted_at: None,
+        note: existing.as_ref().and_then(|r| r.note.clone()),
+        note_updated_at: existing.as_ref().and_then(|r| r.note_updated_at.clone()),
     };
     db.upsert_skill(&record)?;
 

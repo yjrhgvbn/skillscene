@@ -1229,7 +1229,7 @@ function getFilteredLibrary() {
     }
 
     if (q) {
-      const hay = `${skill.id} ${skill.name} ${skill.description || ''} ${skill.capabilities.join(' ')}`.toLowerCase();
+      const hay = `${skill.id} ${skill.name} ${skill.description || ''} ${skill.note || ''} ${skill.capabilities.join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
 
@@ -1286,6 +1286,18 @@ function renderLibrary() {
         ? `<button class="btn btn-secondary btn-xs" data-lib-action="demote" data-id="${escapeAttr(skill.id)}" type="button">降至 Tier 2</button>`
         : `<button class="btn btn-secondary btn-xs" data-lib-action="promote" data-id="${escapeAttr(skill.id)}" type="button">提至 Tier 0</button>`;
 
+      const noteText = typeof skill.note === 'string' ? skill.note.trim() : '';
+      const noteStripHtml = noteText
+        ? `
+          <button class="skill-card-note" data-lib-action="edit-note" data-id="${escapeAttr(skill.id)}" type="button" title="点击编辑本地备注">
+            <svg class="skill-card-note-icon" width="13" height="13" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M13.5 3.5L16.5 6.5L7 16H4V13L13.5 3.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            </svg>
+            <span class="skill-card-note-text">${escapeHtml(noteText)}</span>
+          </button>
+        `
+        : '';
+
       return `
         <article class="skill-card" style="--index:${delayIdx}">
           <div>
@@ -1298,6 +1310,7 @@ function renderLibrary() {
             </div>
 
             <p class="skill-card-desc">${escapeHtml(skill.description || '暂无描述')}</p>
+            ${noteStripHtml}
 
             <div class="skill-card-badges">
               ${renderCapabilityBadges(skill)}
@@ -1314,6 +1327,7 @@ function renderLibrary() {
               ${trustBtn}
               ${tierToggleBtn}
               <button class="btn btn-secondary btn-xs" data-lib-action="add-scene" data-id="${escapeAttr(skill.id)}" type="button">加入场景</button>
+              <button class="btn btn-secondary btn-xs" data-lib-action="edit-note" data-id="${escapeAttr(skill.id)}" type="button">${noteText ? '编辑备注' : '备注'}</button>
               <button class="btn btn-secondary btn-xs" data-lib-action="inspect" data-id="${escapeAttr(skill.id)}" type="button">详情</button>
               <button class="btn btn-danger-ghost btn-xs" data-lib-action="delete" data-id="${escapeAttr(skill.id)}" type="button">删除</button>
             </div>
@@ -1338,6 +1352,8 @@ function renderLibrary() {
         demoteSkillToTier2(skill.id, 'global');
       } else if (action === 'add-scene') {
         openAddSkillToSceneModal(skill);
+      } else if (action === 'edit-note') {
+        openSkillDrawer(skill.id, { focusNote: true });
       } else if (action === 'inspect') {
         openSkillDrawer(skill.id);
       } else if (action === 'delete') {
@@ -1802,7 +1818,22 @@ function openDeleteSkillModal(skill) {
 }
 
 // ---- Skill Detail Drawer ----
-async function openSkillDrawer(skillId) {
+function syncLocalSkillNoteState(skillId, note, updatedAt) {
+  const cleanNote = note || null;
+  const cleanUpdated = updatedAt || null;
+  for (const list of [state.library, state.libraryRaw]) {
+    const item = list.find((s) => s.id === skillId);
+    if (item) {
+      item.note = cleanNote;
+      item.note_updated_at = cleanUpdated;
+    }
+  }
+  if (state.activeView === 'library') {
+    renderLibrary();
+  }
+}
+
+async function openSkillDrawer(skillId, opts = {}) {
   openDrawerShell('加载中…', skillId, '<div class="empty-inline">正在读取 SKILL.md 与静态能力分析…</div>');
 
   try {
@@ -1810,9 +1841,13 @@ async function openSkillDrawer(skillId) {
     const detail = env.data || {};
     const rec = detail.record || detail;
     const analysis = detail.analysis || {};
+    const currentNote = detail.note ?? rec.note ?? '';
+    const noteUpdatedAt = detail.note_updated_at ?? rec.note_updated_at ?? null;
     const normalized = normalizeLibrarySkill(
       {
         ...rec,
+        note: currentNote || null,
+        note_updated_at: noteUpdatedAt,
         trusted: detail.trusted ?? rec.trusted,
         script_files: detail.script_files || analysis.script_files || [],
       },
@@ -1822,6 +1857,9 @@ async function openSkillDrawer(skillId) {
     const rawSkillMd = detail.raw_skill_md || detail.body || rec.body_preview || '';
     const scriptFiles = detail.script_files || analysis.script_files || [];
     const resourceFiles = detail.resource_files || rec.resource_files || analysis.resource_files || [];
+    const updatedText = noteUpdatedAt
+      ? `上次更新：${formatTime(noteUpdatedAt)}`
+      : '未添加备注';
 
     const bodyHtml = `
       <div class="inline-actions">
@@ -1890,6 +1928,26 @@ async function openSkillDrawer(skillId) {
           : ''
       }
 
+      <section class="drawer-note-card" aria-label="本地备注">
+        <div class="drawer-note-head">
+          <label class="drawer-note-title" for="drawer-note-input">
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M13.5 3.5L16.5 6.5L7 16H4V13L13.5 3.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            </svg>
+            <span>本地备注</span>
+          </label>
+          <span class="mono-micro">仅存本机，不修改原 SKILL.md · <kbd>⌘/Ctrl+Enter</kbd></span>
+        </div>
+        <textarea id="drawer-note-input" class="textarea-input drawer-note-textarea" rows="3" placeholder="记录适用场景、注意事项、自定义用法或版本备忘（仅保存在本机 SQLite，不影响哈希与信任态）…"></textarea>
+        <div class="drawer-note-footer">
+          <span class="mono-micro" id="drawer-note-updated">${escapeHtml(updatedText)}</span>
+          <div class="inline-actions">
+            <button class="btn btn-secondary btn-xs" id="drawer-btn-clear-note" type="button" ${currentNote ? '' : 'disabled'}>清空</button>
+            <button class="btn btn-primary btn-xs" id="drawer-btn-save-note" type="button">保存备注</button>
+          </div>
+        </div>
+      </section>
+
       <div class="faux-window">
         <div class="faux-window-bar">
           <span class="faux-dots" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -1903,6 +1961,75 @@ async function openSkillDrawer(skillId) {
     openDrawerShell(rec.name || rec.id, rec.id, bodyHtml);
     const viewerEl = document.getElementById('drawer-viewer-content');
     viewerEl.textContent = rawSkillMd;
+
+    const noteInput = document.getElementById('drawer-note-input');
+    const noteUpdatedEl = document.getElementById('drawer-note-updated');
+    const clearNoteBtn = document.getElementById('drawer-btn-clear-note');
+    const saveNoteBtn = document.getElementById('drawer-btn-save-note');
+    if (noteInput) {
+      noteInput.value = currentNote || '';
+    }
+
+    const persistNote = async (rawNoteText) => {
+      if (saveNoteBtn) {
+        saveNoteBtn.disabled = true;
+        saveNoteBtn.textContent = '保存中…';
+      }
+      if (clearNoteBtn) clearNoteBtn.disabled = true;
+      try {
+        const noteEnv = await api(`/api/library/${encodeURIComponent(skillId)}/note`, {
+          method: 'PUT',
+          body: { note: rawNoteText },
+        });
+        const data = noteEnv.data || {};
+        const savedNote = data.note || '';
+        const savedUpdatedAt = data.updated_at || null;
+        if (noteInput) noteInput.value = savedNote;
+        if (noteUpdatedEl) {
+          noteUpdatedEl.textContent = savedUpdatedAt
+            ? `上次更新：${formatTime(savedUpdatedAt)}`
+            : '未添加备注';
+        }
+        if (clearNoteBtn) clearNoteBtn.disabled = !savedNote;
+        syncLocalSkillNoteState(skillId, savedNote || null, savedUpdatedAt);
+        showToast(
+          data.cleared ? `已清空本地备注：${skillId}` : `已保存本地备注：${skillId}`,
+          '仅存本机 SQLite，原 SKILL.md 与信任态保持不变。',
+          'ok',
+        );
+      } catch (err) {
+        if (clearNoteBtn) clearNoteBtn.disabled = !(noteInput && noteInput.value.trim());
+        handleApiError(err, '保存本地备注失败');
+      } finally {
+        if (saveNoteBtn) {
+          saveNoteBtn.disabled = false;
+          saveNoteBtn.textContent = '保存备注';
+        }
+      }
+    };
+
+    saveNoteBtn?.addEventListener('click', () => {
+      persistNote(noteInput ? noteInput.value : '');
+    });
+
+    clearNoteBtn?.addEventListener('click', () => {
+      persistNote('');
+    });
+
+    noteInput?.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        persistNote(noteInput.value);
+      }
+    });
+
+    if (opts.focusNote && noteInput) {
+      window.setTimeout(() => {
+        noteInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        noteInput.focus();
+        noteInput.setSelectionRange(noteInput.value.length, noteInput.value.length);
+      }, 60);
+    }
 
     document.getElementById('drawer-btn-copy-md')?.addEventListener('click', () => {
       copyToClipboard(viewerEl.textContent || '', '已复制当前文档内容');

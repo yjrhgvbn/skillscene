@@ -17,7 +17,7 @@ Always invoke the fixed CLI bridge `~/.skillscene/bin/skillscene` (fallback: `sk
 5. Respect honest observability in `audit`: Tier 2 reports exact `load` counts; Tier 0 / Tier 0-Stub / Tier 1 are static health/drift checks only—never fabricate invocation counts.
 
 ## Command Quick Map (run `--help` for exact flags)
-- **Library**: `lib scan` | `lib adopt` | `lib add <local|git>` | `lib list` | `lib trust <id>` | `lib untrust <id>` | `lib update` | `lib remove <id> [--prune-refs]`
+- **Library**: `lib scan` | `lib adopt` | `lib add <local|git>` | `lib list` | `lib note <id> [text] [--clear]` *(local SQLite only; never edits `SKILL.md`)* | `lib trust <id>` | `lib untrust <id>` | `lib update` | `lib remove <id> [--prune-refs]`
 - **Scenes**: `scene list` | `scene show` | `scene create` | `scene edit` | `scene delete` | `scene add-skill --mount auto|inline|stub` | `scene remove-skill` | `scene set-note` | `scene promote <id> --to tier0` | `scene demote <id> --to tier1|tier2`
 - **Project**: `project init` | `project sync` | `project diff` | `project set-strategy <local-exclude|repo-committed>`
 - **Compile**: `compile [--scope global|project|all] [--target <t>] [--dry-run] [--check] [--force] [--shared] [--takeover] [--allow-downgrade]` | `clean`

@@ -180,6 +180,16 @@ pub enum LibCommand {
         #[arg(long, value_enum)]
         tier: Option<TierRestrictionArg>,
     },
+    /// Read, set, or clear a local-only note for a library skill (stored in local SQLite; never edits SKILL.md)
+    Note {
+        /// Canonical skill ID
+        id: String,
+        /// Note text to save (omit to view current note; empty/whitespace clears)
+        note: Option<String>,
+        /// Clear the local note for this skill
+        #[arg(long)]
+        clear: bool,
+    },
     /// Verify live store SHA-256 and mark a scripted skill as reviewed/trusted (hash-bound)
     Trust {
         /// Canonical skill ID to trust after reviewing its scripts

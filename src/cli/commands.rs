@@ -24,11 +24,12 @@ use crate::schema::{
 };
 use crate::search::{find, load, sync_index, LoadSkillResult};
 use crate::store::{
-    add_skill, adopt_skill, create_snapshot, default_tool_roots_for_home, get_snapshot,
-    hash_directory, is_git_source, latest_snapshot, list_skills, list_snapshots, remove_skill,
-    scan_tools, trust_skill_verified, untrust_skill, update_skill, AddSkillOptions, BridgeStatus,
-    CreateSnapshotRequest, KeptCopyRef, ListSkillsFilter, ProcessLock, SkillRecord,
-    SkillScenePaths, SnapshotRecord, StateDb, TrustSkillResult, UntrustSkillResult,
+    add_skill, adopt_skill, clear_skill_note, create_snapshot, default_tool_roots_for_home,
+    get_skill_note, get_snapshot, hash_directory, is_git_source, latest_snapshot, list_skills,
+    list_snapshots, remove_skill, scan_tools, set_skill_note, trust_skill_verified, untrust_skill,
+    update_skill, AddSkillOptions, BridgeStatus, CreateSnapshotRequest, KeptCopyRef,
+    ListSkillsFilter, ProcessLock, SkillRecord, SkillScenePaths, SnapshotRecord, StateDb,
+    TrustSkillResult, UntrustSkillResult,
 };
 
 const BUNDLED_META_SKILL_MD: &str =
@@ -1456,8 +1457,58 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                     caps.join(","),
                     trust_tag
                 ));
+                if let Some(ref raw_note) = s.note {
+                    let compact: String = raw_note.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !compact.is_empty() {
+                        let preview = if compact.chars().count() > 80 {
+                            let mut truncated: String = compact.chars().take(79).collect();
+                            truncated.push('…');
+                            truncated
+                        } else {
+                            compact
+                        };
+                        lines.push(format!("      note: {preview}"));
+                    }
+                }
             }
             CommandOutput::ok(&skills, lines.join("\n"))
+        }
+        LibCommand::Note { id, note, clear } => {
+            if clear {
+                let _lock = acquire_write_lock(ctx)?;
+                let db = open_db(ctx)?;
+                let res = clear_skill_note(&db, &id)?;
+                let human = if res.cleared {
+                    format!("Cleared local note for '{}'.", res.skill_id)
+                } else {
+                    format!("No local note was set for '{}'.", res.skill_id)
+                };
+                CommandOutput::ok(&res, human)
+            } else if let Some(text) = note {
+                let _lock = acquire_write_lock(ctx)?;
+                let db = open_db(ctx)?;
+                let res = set_skill_note(&db, &id, &text)?;
+                let human = if res.cleared {
+                    format!("Cleared local note for '{}'.", res.skill_id)
+                } else {
+                    format!(
+                        "Saved local note for '{}' (stored in local SQLite only; SKILL.md untouched).",
+                        res.skill_id
+                    )
+                };
+                CommandOutput::ok(&res, human)
+            } else {
+                let db = open_db(ctx)?;
+                let res = get_skill_note(&db, &id)?;
+                let human = match &res.note {
+                    Some(text) => {
+                        let ts = res.updated_at.as_deref().unwrap_or("unknown");
+                        format!("Note for '{}' (updated {}):\n{}", res.skill_id, ts, text)
+                    }
+                    None => format!("No local note set for '{}'.", res.skill_id),
+                };
+                CommandOutput::ok(&res, human)
+            }
         }
         LibCommand::Trust { id } => {
             let res = trust_skill_impl(ctx, &id)?;

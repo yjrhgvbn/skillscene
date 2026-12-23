@@ -14,10 +14,11 @@ pub use hash::{
     list_relative_files, DEFAULT_HASH_EXCLUDES,
 };
 pub use library::{
-    add_skill, adopt_skill, copy_skill_dir_safely, is_git_source, is_skill_trusted, list_skills,
-    remove_skill, scan_tools, trust_skill, trust_skill_verified, untrust_skill, update_skill,
-    AddSkillOptions, InstallSkillResult, ListSkillsFilter, SafeCopyReport, ScanReport,
-    ScannedSkill, TrustSkillResult, UntrustSkillResult, UpdateSkillResult,
+    add_skill, adopt_skill, clear_skill_note, copy_skill_dir_safely, get_skill_note, is_git_source,
+    is_skill_trusted, list_skills, remove_skill, scan_tools, set_skill_note, trust_skill,
+    trust_skill_verified, untrust_skill, update_skill, AddSkillOptions, InstallSkillResult,
+    ListSkillsFilter, SafeCopyReport, ScanReport, ScannedSkill, SkillNoteResult, TrustSkillResult,
+    UntrustSkillResult, UpdateSkillResult,
 };
 pub use lock::ProcessLock;
 pub use paths::{

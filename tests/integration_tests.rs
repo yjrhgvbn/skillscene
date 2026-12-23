@@ -1458,3 +1458,113 @@ fn playbook_6_takeover_and_lib_remove_prune_refs() {
     assert_eq!(code, 0);
     assert_eq!(post_prune_compile["ok"], true);
 }
+
+/// Playbook 7: Local-only skill notes (`lib note <id> [text] [--clear]`):
+/// writes to SQLite without touching disk `SKILL.md` or `content_sha256`,
+/// appears in `lib list` (JSON + human preview), survives upstream `lib update`, and clears cleanly.
+#[test]
+fn playbook_7_lib_local_skill_notes() {
+    let h = Harness::new();
+
+    // 1. Seed a local Git repo skill so we can verify notes survive `lib update`
+    let upstream = h.sources.join("note-skill-repo");
+    h.write_skill(
+        &upstream,
+        "api-audit",
+        "REST API design and backward-compatibility audit guide.",
+        "",
+        "Check pagination and error contracts v1.",
+        &[],
+    );
+    run_git(&upstream, &["init"]);
+    run_git(&upstream, &["add", "."]);
+    run_git(&upstream, &["commit", "-m", "v1"]);
+
+    let git_url = format!("file://{}", upstream.display());
+    assert_eq!(h.run_json(&["lib", "add", &git_url]).0, 0);
+
+    let store_skill_md = h.ss_home.join("store/api-audit/SKILL.md");
+    let orig_skill_md = fs::read_to_string(&store_skill_md).unwrap();
+
+    let (code, list_before, _) = h.run_json(&["lib", "list"]);
+    assert_eq!(code, 0);
+    let orig_sha = list_before["data"][0]["content_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(list_before["data"][0].get("note").is_none());
+
+    // 2. Read-only `lib note api-audit` before setting -> note is null
+    let (code, empty_note, _) = h.run_json(&["lib", "note", "api-audit"]);
+    assert_eq!(code, 0);
+    assert_eq!(empty_note["ok"], true);
+    assert_eq!(empty_note["data"]["skill_id"], "api-audit");
+    assert!(empty_note["data"]["note"].is_null());
+
+    // 3. Set a local note -> verify JSON response & read-only getter
+    let note_text = "公司内部要求：所有分页接口必须使用游标分页，禁止 offset。";
+    let (code, set_res, _) = h.run_json(&["lib", "note", "api-audit", note_text]);
+    assert_eq!(code, 0);
+    assert_eq!(set_res["ok"], true);
+    assert_eq!(set_res["data"]["note"], note_text);
+    assert_eq!(set_res["data"]["cleared"], false);
+    assert!(set_res["data"]["updated_at"].as_str().is_some());
+
+    let (code, got_res, _) = h.run_json(&["lib", "note", "api-audit"]);
+    assert_eq!(code, 0);
+    assert_eq!(got_res["data"]["note"], note_text);
+
+    // 4. `lib list --json` includes `note` & `note_updated_at`, human output prints preview,
+    //    AND disk `SKILL.md` + `content_sha256` are 100% untouched!
+    let (code, list_with_note, _) = h.run_json(&["lib", "list"]);
+    assert_eq!(code, 0);
+    assert_eq!(list_with_note["data"][0]["note"], note_text);
+    assert!(list_with_note["data"][0]["note_updated_at"]
+        .as_str()
+        .is_some());
+    assert_eq!(list_with_note["data"][0]["content_sha256"], orig_sha);
+    assert_eq!(fs::read_to_string(&store_skill_md).unwrap(), orig_skill_md);
+
+    let (code, human_list, _) = h.run_raw(&["lib", "list"]);
+    assert_eq!(code, 0);
+    assert!(
+        human_list.contains("note: 公司内部要求"),
+        "Expected compact note preview in human lib list, got:\n{human_list}"
+    );
+
+    // 5. Upstream `lib update` updates SKILL.md while preserving the user's local note!
+    h.write_skill(
+        &upstream,
+        "api-audit",
+        "REST API design and backward-compatibility audit guide.",
+        "",
+        "Check pagination, idempotency, and error contracts v2.",
+        &[],
+    );
+    run_git(&upstream, &["add", "."]);
+    run_git(&upstream, &["commit", "-m", "v2"]);
+
+    let (code, upd, _) = h.run_json(&["lib", "update", "api-audit"]);
+    assert_eq!(code, 0);
+    assert_eq!(upd["data"]["changed"], true);
+
+    let (code, after_upd_note, _) = h.run_json(&["lib", "note", "api-audit"]);
+    assert_eq!(code, 0);
+    assert_eq!(after_upd_note["data"]["note"], note_text);
+
+    // 6. Clear note via `--clear` -> note removed and omitted from `lib list --json`
+    let (code, cleared, _) = h.run_json(&["lib", "note", "api-audit", "--clear"]);
+    assert_eq!(code, 0);
+    assert_eq!(cleared["data"]["cleared"], true);
+    assert!(cleared["data"]["note"].is_null());
+
+    let (code, list_cleared, _) = h.run_json(&["lib", "list"]);
+    assert_eq!(code, 0);
+    assert!(list_cleared["data"][0].get("note").is_none());
+
+    // 7. Unknown skill returns E_NOT_FOUND
+    let (code, missing_err, _) = h.run_json(&["lib", "note", "does-not-exist"]);
+    assert_ne!(code, 0);
+    assert_eq!(missing_err["ok"], false);
+    assert_eq!(missing_err["errors"][0]["code"], "E_NOT_FOUND");
+}
