@@ -1,0 +1,1111 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, Result};
+use crate::schema::frontmatter::{RiskLevel, SkillCapability, TierRestriction};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const LOCK_VERSION: u32 = 1;
+pub const MAX_SCENE_ID_LEN: usize = 58;
+pub const MAX_SKILL_ID_LEN: usize = 64;
+pub const DEFAULT_MAX_DESC_CHARS: usize = 1024;
+pub const DEFAULT_CODEX_DESC_WARN_BYTES: usize = 256;
+pub const DEFAULT_MAX_SCENE_BODY_KB: usize = 24;
+pub const CLAUDE_COMBINED_DESC_LIMIT_CHARS: usize = 1536;
+pub const MANAGED_BLOCK_MAX_BYTES: usize = 1536;
+
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_desc_chars() -> usize {
+    DEFAULT_MAX_DESC_CHARS
+}
+
+fn default_codex_desc_warn_bytes() -> usize {
+    DEFAULT_CODEX_DESC_WARN_BYTES
+}
+
+fn default_max_scene_body_kb() -> usize {
+    DEFAULT_MAX_SCENE_BODY_KB
+}
+
+fn default_targets() -> Vec<ToolTarget> {
+    ToolTarget::mvp0_defaults()
+}
+
+/// Supported target agent tools (Top 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolTarget {
+    ClaudeCode,
+    Codex,
+    Antigravity,
+    GrokBuild,
+    GeminiCli,
+}
+
+impl ToolTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::GrokBuild => "grok-build",
+            Self::GeminiCli => "gemini-cli",
+        }
+    }
+
+    pub fn mvp0_defaults() -> Vec<Self> {
+        vec![Self::ClaudeCode, Self::Codex, Self::Antigravity]
+    }
+
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::ClaudeCode,
+            Self::Codex,
+            Self::Antigravity,
+            Self::GrokBuild,
+            Self::GeminiCli,
+        ]
+    }
+}
+
+impl fmt::Display for ToolTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ToolTarget {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude" => Ok(Self::ClaudeCode),
+            "codex" => Ok(Self::Codex),
+            "antigravity" => Ok(Self::Antigravity),
+            "grok-build" | "cursor" | "grok" => Ok(Self::GrokBuild),
+            "gemini-cli" | "gemini" => Ok(Self::GeminiCli),
+            other => Err(AppError::invalid_config(format!(
+                "Unknown target tool '{}'. Valid values: claude-code, codex, antigravity, grok-build, gemini-cli",
+                other
+            ))),
+        }
+    }
+}
+
+/// Tier 0 synchronization strategy (`auto` chooses symlink/copy per host matrix; Tier 1 is always materialized copy).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncMode {
+    #[default]
+    Auto,
+    Symlink,
+    Copy,
+}
+
+/// Scene trigger classification controlling budget heuristics and anchor participation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    #[default]
+    Explicit,
+    Implicit,
+    AgentsMd,
+}
+
+/// Project Git boundary strategy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitStrategy {
+    #[default]
+    LocalExclude,
+    RepoCommitted,
+}
+
+/// Project `AGENTS.md` managed block switch (single source of truth; fixed marker fence).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentsMdMode {
+    #[default]
+    Off,
+    ManagedBlock,
+}
+
+/// Checks whether a skill or directory name collides with Claude Code reserved names.
+pub fn is_claude_reserved_name(name: &str) -> bool {
+    name == "synced" || name.starts_with("anthropic-skills")
+}
+
+/// Validates `<scene-id>`: non-empty, `<= 58` characters (so `scene-<id> <= 64`), and matches `^[a-z0-9]+(-[a-z0-9]+)*$`.
+pub fn validate_scene_id(id: &str) -> Result<()> {
+    if id.is_empty() {
+        return Err(AppError::invalid_config("scene id must not be empty"));
+    }
+    if id.len() > MAX_SCENE_ID_LEN {
+        return Err(AppError::invalid_config(format!(
+            "scene id '{}' is {} characters, exceeding the {}-character limit (ensures 'scene-<id>' <= 64)",
+            id,
+            id.len(),
+            MAX_SCENE_ID_LEN
+        )));
+    }
+    let bytes = id.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return Err(AppError::invalid_config(format!(
+            "scene id '{}' must match ^[a-z0-9]+(-[a-z0-9]+)*$",
+            id
+        )));
+    }
+    let mut prev_hyphen = false;
+    for &b in bytes {
+        let is_alnum = b.is_ascii_lowercase() || b.is_ascii_digit();
+        if is_alnum {
+            prev_hyphen = false;
+        } else if b == b'-' {
+            if prev_hyphen {
+                return Err(AppError::invalid_config(format!(
+                    "scene id '{}' must not contain consecutive hyphens (must match ^[a-z0-9]+(-[a-z0-9]+)*$)",
+                    id
+                )));
+            }
+            prev_hyphen = true;
+        } else {
+            return Err(AppError::invalid_config(format!(
+                "scene id '{}' contains invalid character '{}'; must match ^[a-z0-9]+(-[a-z0-9]+)*$",
+                id, b as char
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a canonical central-store skill ID (no path separators or traversal).
+pub fn validate_skill_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > MAX_SKILL_ID_LEN {
+        return Err(AppError::invalid_config(format!(
+            "skill id '{}' must be 1..={} characters",
+            id, MAX_SKILL_ID_LEN
+        )));
+    }
+    if id.contains('/') || id.contains('\\') || id.contains("..") || id == "." {
+        return Err(AppError::invalid_config(format!(
+            "skill id '{}' must not contain path separators or traversal segments",
+            id
+        )));
+    }
+    let first = id.as_bytes()[0];
+    if !(first.is_ascii_alphanumeric()) {
+        return Err(AppError::invalid_config(format!(
+            "skill id '{}' must start with an ASCII letter or digit",
+            id
+        )));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(AppError::invalid_config(format!(
+            "skill id '{}' contains unsupported characters; allowed: [A-Za-z0-9._-]",
+            id
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a project `direct.add` skill reference (either a canonical skill ID or a safe `./local-path`).
+pub fn validate_project_skill_ref(reference: &str) -> Result<()> {
+    if let Some(rel) = reference.strip_prefix("./") {
+        if rel.is_empty() {
+            return Err(AppError::invalid_config(
+                "local skill path './' must point to a subdirectory",
+            ));
+        }
+        let path = Path::new(rel);
+        for comp in path.components() {
+            match comp {
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(AppError::invalid_config(format!(
+                        "local skill path '{}' must not traverse outside the repository",
+                        reference
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    } else {
+        validate_skill_id(reference)
+    }
+}
+
+/// Validates an `extends` entry (`global:<scene-id>` only in MVP) and returns `<scene-id>`.
+pub fn validate_extends_entry(entry: &str) -> Result<String> {
+    if let Some(scene_id) = entry.strip_prefix("global:") {
+        validate_scene_id(scene_id)?;
+        Ok(scene_id.to_string())
+    } else {
+        Err(AppError::with_hint(
+            crate::error::ErrorCode::E_INVALID_CONFIG,
+            format!("Unsupported extends entry '{}'", entry),
+            "MVP only supports 'global:<scene-id>'; remote git+https:// extends are deferred to V2.",
+        ))
+    }
+}
+
+/// Global `~/.skillscene/scenes.yaml` schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalConfig {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub defaults: GlobalDefaults,
+    #[serde(default)]
+    pub direct: Vec<DirectSkillEntry>,
+    #[serde(default)]
+    pub scenes: BTreeMap<String, SceneConfig>,
+    #[serde(default)]
+    pub tier2: Tier2Config,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            version: SCHEMA_VERSION,
+            defaults: GlobalDefaults::default(),
+            direct: Vec::new(),
+            scenes: BTreeMap::new(),
+            tier2: Tier2Config::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalDefaults {
+    #[serde(default = "default_targets")]
+    pub targets: Vec<ToolTarget>,
+    #[serde(default)]
+    pub sync_mode: SyncMode,
+    #[serde(default)]
+    pub strict_sandbox: bool,
+    #[serde(default)]
+    pub budget_guard: BudgetGuard,
+}
+
+impl Default for GlobalDefaults {
+    fn default() -> Self {
+        Self {
+            targets: default_targets(),
+            sync_mode: SyncMode::Auto,
+            strict_sandbox: false,
+            budget_guard: BudgetGuard::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetGuard {
+    #[serde(default = "default_max_desc_chars")]
+    pub max_desc_chars: usize,
+    #[serde(default = "default_codex_desc_warn_bytes")]
+    pub codex_desc_warn_bytes: usize,
+    #[serde(default = "default_max_scene_body_kb")]
+    pub max_scene_body_kb: usize,
+    #[serde(default = "default_true")]
+    pub enforce_tier1_capability_gate: bool,
+}
+
+impl Default for BudgetGuard {
+    fn default() -> Self {
+        Self {
+            max_desc_chars: DEFAULT_MAX_DESC_CHARS,
+            codex_desc_warn_bytes: DEFAULT_CODEX_DESC_WARN_BYTES,
+            max_scene_body_kb: DEFAULT_MAX_SCENE_BODY_KB,
+            enforce_tier1_capability_gate: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectSkillEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneConfig {
+    pub trigger: SceneTrigger,
+    #[serde(default)]
+    pub skills: Vec<SceneSkillEntry>,
+}
+
+/// Scene trigger metadata (single-source `description`; `short_desc` is intentionally banned).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneTrigger {
+    #[serde(default)]
+    pub mode: TriggerMode,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_for: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneSkillEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_when: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tier2Config {
+    #[serde(default = "default_true")]
+    pub index_all_library: bool,
+    #[serde(default)]
+    pub exclude_from_search: Vec<String>,
+}
+
+impl Default for Tier2Config {
+    fn default() -> Self {
+        Self {
+            index_all_library: true,
+            exclude_from_search: Vec::new(),
+        }
+    }
+}
+
+impl GlobalConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        let cfg: Self = serde_yaml::from_str(&raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        Self::load(path)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let yaml = serde_yaml::to_string(self)?;
+        fs::write(path, yaml)?;
+        Ok(())
+    }
+
+    /// Validates schema invariants and budget hard limits; returns non-fatal advisory warnings.
+    pub fn validate(&self) -> Result<Vec<String>> {
+        let mut warnings = Vec::new();
+
+        if self.version != SCHEMA_VERSION {
+            return Err(AppError::invalid_config(format!(
+                "Unsupported scenes.yaml version {}; expected {}",
+                self.version, SCHEMA_VERSION
+            )));
+        }
+
+        if self.defaults.targets.is_empty() {
+            return Err(AppError::invalid_config(
+                "defaults.targets must include at least one target tool",
+            ));
+        }
+
+        if self.defaults.budget_guard.max_desc_chars == 0 {
+            return Err(AppError::invalid_config(
+                "defaults.budget_guard.max_desc_chars must be > 0",
+            ));
+        }
+        if self.defaults.budget_guard.max_scene_body_kb == 0 {
+            return Err(AppError::invalid_config(
+                "defaults.budget_guard.max_scene_body_kb must be > 0",
+            ));
+        }
+
+        let mut seen_direct = BTreeSet::new();
+        for entry in &self.direct {
+            validate_skill_id(&entry.id)?;
+            if !seen_direct.insert(entry.id.as_str()) {
+                return Err(AppError::invalid_config(format!(
+                    "Duplicate direct skill id '{}' in scenes.yaml",
+                    entry.id
+                )));
+            }
+            if is_claude_reserved_name(&entry.id) {
+                warnings.push(format!(
+                    "Direct skill '{}' collides with a Claude Code reserved name ('synced' or 'anthropic-skills*')",
+                    entry.id
+                ));
+            }
+        }
+        if self.direct.len() > 8 {
+            warnings.push(format!(
+                "Global Tier 0 direct list has {} skills (recommended <= 8 to preserve prompt budget)",
+                self.direct.len()
+            ));
+        }
+
+        for (scene_id, scene) in &self.scenes {
+            validate_scene_id(scene_id)?;
+            let desc = scene.trigger.description.trim();
+            if desc.is_empty() {
+                return Err(AppError::invalid_config(format!(
+                    "Scene '{}' trigger.description must not be empty",
+                    scene_id
+                )));
+            }
+            let desc_chars = desc.chars().count();
+            if desc_chars > self.defaults.budget_guard.max_desc_chars {
+                return Err(AppError::budget_exceeded(
+                    format!(
+                        "Scene '{}' description is {} chars, exceeding max_desc_chars ({})",
+                        scene_id, desc_chars, self.defaults.budget_guard.max_desc_chars
+                    ),
+                    "Shorten trigger.description so core routing keywords stay concise.",
+                ));
+            }
+            if desc.len() > self.defaults.budget_guard.codex_desc_warn_bytes {
+                warnings.push(format!(
+                    "Scene '{}' description is {} bytes (> {}B Codex guideline); ensure core routing keywords appear in the first 220 bytes",
+                    scene_id,
+                    desc.len(),
+                    self.defaults.budget_guard.codex_desc_warn_bytes
+                ));
+            }
+
+            let mut seen_scene_skills = BTreeSet::new();
+            for skill in &scene.skills {
+                validate_skill_id(&skill.id)?;
+                if !seen_scene_skills.insert(skill.id.as_str()) {
+                    return Err(AppError::invalid_config(format!(
+                        "Duplicate skill '{}' inside scene '{}'",
+                        skill.id, scene_id
+                    )));
+                }
+            }
+
+            match scene.trigger.mode {
+                TriggerMode::Implicit if scene.skills.len() > 8 => {
+                    warnings.push(format!(
+                        "Implicit scene '{}' has {} skills (recommended <= 8)",
+                        scene_id,
+                        scene.skills.len()
+                    ));
+                }
+                TriggerMode::Explicit | TriggerMode::AgentsMd if scene.skills.len() > 20 => {
+                    warnings.push(format!(
+                        "Scene '{}' has {} skills (recommended <= 20)",
+                        scene_id,
+                        scene.skills.len()
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        for excluded in &self.tier2.exclude_from_search {
+            validate_skill_id(excluded)?;
+        }
+
+        Ok(warnings)
+    }
+}
+
+/// Project `.skillscene.yaml` schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    pub project: String,
+    #[serde(default)]
+    pub extends: Vec<String>,
+    #[serde(default)]
+    pub git_strategy: GitStrategy,
+    #[serde(default = "default_targets")]
+    pub targets: Vec<ToolTarget>,
+    #[serde(default)]
+    pub agents_md: AgentsMdMode,
+    #[serde(default)]
+    pub direct: ProjectDirectPatch,
+    #[serde(default)]
+    pub scenes: BTreeMap<String, ProjectScenePatch>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDirectPatch {
+    #[serde(default)]
+    pub add: Vec<ProjectDirectEntry>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDirectEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectScenePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<SceneTrigger>,
+    #[serde(default)]
+    pub add: Vec<SceneSkillEntry>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// Optional personal `.skillscene.local.yaml` override (excluded from Git, merged onto `.skillscene.yaml`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectLocalConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extends: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_strategy: Option<GitStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<ToolTarget>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_md: Option<AgentsMdMode>,
+    #[serde(default)]
+    pub direct: ProjectDirectPatch,
+    #[serde(default)]
+    pub scenes: BTreeMap<String, ProjectScenePatch>,
+}
+
+/// Result of loading `.skillscene.yaml` optionally merged with `.skillscene.local.yaml`.
+#[derive(Debug, Clone)]
+pub struct LoadedProjectConfig {
+    pub config: ProjectConfig,
+    pub has_local_override: bool,
+    pub base_path: PathBuf,
+    pub local_path: PathBuf,
+    pub warnings: Vec<String>,
+}
+
+impl ProjectConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        let cfg: Self = serde_yaml::from_str(&raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load_with_local(project_root: &Path) -> Result<LoadedProjectConfig> {
+        let base_path = project_root.join(".skillscene.yaml");
+        let local_path = project_root.join(".skillscene.local.yaml");
+        if !base_path.exists() {
+            return Err(AppError::not_found(format!(
+                "Project config not found: {}",
+                base_path.display()
+            )));
+        }
+        let base = Self::load(&base_path)?;
+        if local_path.exists() {
+            let local_raw = fs::read_to_string(&local_path)?;
+            let local: ProjectLocalConfig = serde_yaml::from_str(&local_raw)?;
+            let merged = base.merge_local(&local)?;
+            let warnings = merged.validate()?;
+            Ok(LoadedProjectConfig {
+                config: merged,
+                has_local_override: true,
+                base_path,
+                local_path,
+                warnings,
+            })
+        } else {
+            let warnings = base.validate()?;
+            Ok(LoadedProjectConfig {
+                config: base,
+                has_local_override: false,
+                base_path,
+                local_path,
+                warnings,
+            })
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let yaml = serde_yaml::to_string(self)?;
+        fs::write(path, yaml)?;
+        Ok(())
+    }
+
+    /// Deterministically merges `.skillscene.local.yaml` personal overrides onto this project config.
+    pub fn merge_local(&self, local: &ProjectLocalConfig) -> Result<Self> {
+        if let Some(v) = local.version {
+            if v != SCHEMA_VERSION {
+                return Err(AppError::invalid_config(format!(
+                    "Unsupported .skillscene.local.yaml version {}; expected {}",
+                    v, SCHEMA_VERSION
+                )));
+            }
+        }
+
+        let mut merged = self.clone();
+
+        if let Some(ref targets) = local.targets {
+            merged.targets = targets.clone();
+        }
+        if let Some(strategy) = local.git_strategy {
+            merged.git_strategy = strategy;
+        }
+        if let Some(agents_md) = local.agents_md {
+            merged.agents_md = agents_md;
+        }
+        if let Some(ref extra_extends) = local.extends {
+            for ext in extra_extends {
+                if !merged.extends.contains(ext) {
+                    merged.extends.push(ext.clone());
+                }
+            }
+        }
+
+        // Merge direct.exclude & direct.add cleanly
+        let mut excluded: BTreeSet<String> = merged.direct.exclude.iter().cloned().collect();
+        for ex in &local.direct.exclude {
+            excluded.insert(ex.clone());
+            merged.direct.add.retain(|item| item.id != *ex);
+        }
+        for add_item in &local.direct.add {
+            excluded.remove(&add_item.id);
+            if let Some(existing) = merged.direct.add.iter_mut().find(|x| x.id == add_item.id) {
+                *existing = add_item.clone();
+            } else {
+                merged.direct.add.push(add_item.clone());
+            }
+        }
+        merged.direct.exclude = excluded.into_iter().collect();
+
+        // Merge scene patches
+        for (scene_id, local_patch) in &local.scenes {
+            let entry = merged.scenes.entry(scene_id.clone()).or_default();
+            if let Some(ref trigger) = local_patch.trigger {
+                entry.trigger = Some(trigger.clone());
+            }
+
+            let mut removes: BTreeSet<String> = entry.remove.iter().cloned().collect();
+            for rem in &local_patch.remove {
+                removes.insert(rem.clone());
+                entry.add.retain(|s| s.id != *rem);
+            }
+            for add_skill in &local_patch.add {
+                removes.remove(&add_skill.id);
+                if let Some(existing) = entry.add.iter_mut().find(|s| s.id == add_skill.id) {
+                    *existing = add_skill.clone();
+                } else {
+                    entry.add.push(add_skill.clone());
+                }
+            }
+            entry.remove = removes.into_iter().collect();
+        }
+
+        merged.validate()?;
+        Ok(merged)
+    }
+
+    /// Validates project config schema invariants and returns advisory warnings.
+    pub fn validate(&self) -> Result<Vec<String>> {
+        let mut warnings = Vec::new();
+
+        if self.version != SCHEMA_VERSION {
+            return Err(AppError::invalid_config(format!(
+                "Unsupported .skillscene.yaml version {}; expected {}",
+                self.version, SCHEMA_VERSION
+            )));
+        }
+
+        if self.project.trim().is_empty() {
+            return Err(AppError::invalid_config(
+                "project name in .skillscene.yaml must not be empty",
+            ));
+        }
+
+        if self.targets.is_empty() {
+            return Err(AppError::invalid_config(
+                "targets in .skillscene.yaml must include at least one target tool",
+            ));
+        }
+
+        for ext in &self.extends {
+            validate_extends_entry(ext)?;
+        }
+
+        let mut seen_direct = BTreeSet::new();
+        for entry in &self.direct.add {
+            validate_project_skill_ref(&entry.id)?;
+            if !seen_direct.insert(entry.id.as_str()) {
+                return Err(AppError::invalid_config(format!(
+                    "Duplicate skill '{}' in project direct.add",
+                    entry.id
+                )));
+            }
+            if !entry.id.starts_with("./") && is_claude_reserved_name(&entry.id) {
+                warnings.push(format!(
+                    "Project direct skill '{}' collides with a Claude Code reserved name",
+                    entry.id
+                ));
+            }
+        }
+        for ex in &self.direct.exclude {
+            validate_skill_id(ex)?;
+        }
+
+        for (scene_id, patch) in &self.scenes {
+            validate_scene_id(scene_id)?;
+            if let Some(ref trigger) = patch.trigger {
+                let desc = trigger.description.trim();
+                if desc.is_empty() {
+                    return Err(AppError::invalid_config(format!(
+                        "Project scene '{}' trigger.description must not be empty",
+                        scene_id
+                    )));
+                }
+                if desc.chars().count() > DEFAULT_MAX_DESC_CHARS {
+                    return Err(AppError::budget_exceeded(
+                        format!(
+                            "Project scene '{}' description exceeds {} chars",
+                            scene_id, DEFAULT_MAX_DESC_CHARS
+                        ),
+                        "Shorten trigger.description to <= 1024 characters.",
+                    ));
+                }
+                if desc.len() > DEFAULT_CODEX_DESC_WARN_BYTES {
+                    warnings.push(format!(
+                        "Project scene '{}' description is {} bytes (> 256B Codex guideline)",
+                        scene_id,
+                        desc.len()
+                    ));
+                }
+            }
+            let mut seen_add = BTreeSet::new();
+            for skill in &patch.add {
+                validate_skill_id(&skill.id)?;
+                if !seen_add.insert(skill.id.as_str()) {
+                    return Err(AppError::invalid_config(format!(
+                        "Duplicate skill '{}' in project scene '{}' add list",
+                        skill.id, scene_id
+                    )));
+                }
+            }
+            for rem in &patch.remove {
+                validate_skill_id(rem)?;
+            }
+        }
+
+        Ok(warnings)
+    }
+}
+
+/// Deterministic project lockfile (`skillscene.lock`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lockfile {
+    pub lock_version: u32,
+    pub compiler_version: String,
+    #[serde(default)]
+    pub skills: BTreeMap<String, LockedSkill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedSkill {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_commit: Option<String>,
+    pub content_sha256: String,
+    #[serde(default)]
+    pub capabilities: Vec<SkillCapability>,
+    pub risk_level: RiskLevel,
+    pub tier_restriction: TierRestriction,
+}
+
+impl Lockfile {
+    pub fn new(compiler_version: impl Into<String>) -> Self {
+        Self {
+            lock_version: LOCK_VERSION,
+            compiler_version: compiler_version.into(),
+            skills: BTreeMap::new(),
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        let lock: Self = serde_json::from_str(&raw)?;
+        lock.validate()?;
+        Ok(lock)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(path, format!("{json}\n"))?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.lock_version != LOCK_VERSION {
+            return Err(AppError::invalid_config(format!(
+                "Unsupported skillscene.lock version {}; expected {}",
+                self.lock_version, LOCK_VERSION
+            )));
+        }
+        if self.compiler_version.trim().is_empty() {
+            return Err(AppError::invalid_config(
+                "skillscene.lock compiler_version must not be empty",
+            ));
+        }
+        for (skill_id, skill) in &self.skills {
+            validate_skill_id(skill_id)?;
+            if !skill.content_sha256.starts_with("sha256:") || skill.content_sha256.len() < 15 {
+                return Err(AppError::invalid_config(format!(
+                    "Invalid content_sha256 '{}' for locked skill '{}'",
+                    skill.content_sha256, skill_id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use tempfile::TempDir;
+
+    #[test]
+    fn validates_scene_id_boundaries_and_pattern() {
+        assert!(validate_scene_id("frontend-craft").is_ok());
+        assert!(validate_scene_id("a").is_ok());
+        assert!(validate_scene_id(&"a".repeat(58)).is_ok());
+
+        assert!(validate_scene_id("").is_err());
+        assert!(validate_scene_id(&"a".repeat(59)).is_err());
+        assert!(validate_scene_id("Frontend-Craft").is_err());
+        assert!(validate_scene_id("-leading").is_err());
+        assert!(validate_scene_id("trailing-").is_err());
+        assert!(validate_scene_id("double--hyphen").is_err());
+        assert!(validate_scene_id("under_score").is_err());
+    }
+
+    #[test]
+    fn parses_blueprint_global_config_and_rejects_short_desc() {
+        let yaml = r#"
+version: 1
+defaults:
+  targets: [claude-code, codex, antigravity]
+  sync_mode: auto
+  strict_sandbox: false
+  budget_guard:
+    max_desc_chars: 1024
+    codex_desc_warn_bytes: 256
+    max_scene_body_kb: 24
+    enforce_tier1_capability_gate: true
+direct:
+  - id: git-workflow
+    reason: cross-scene-base
+  - id: manage-skillscene
+    reason: control-plane
+scenes:
+  frontend-craft:
+    trigger:
+      mode: explicit
+      description: >-
+        Frontend UI, CSS, a11y & component craft rules.
+      not_for: "Backend APIs"
+    skills:
+      - id: react-best-practices
+        role: core-standard
+        use_when: "Writing React components"
+        note: "Follow WCAG 2.1 AA"
+tier2:
+  index_all_library: true
+  exclude_from_search: [deprecated-jquery-tips]
+"#;
+        let cfg: GlobalConfig = serde_yaml::from_str(yaml).unwrap();
+        let warnings = cfg.validate().unwrap();
+        assert!(warnings.is_empty());
+        assert!(!cfg.defaults.strict_sandbox);
+
+        // Deprecated short_desc must be rejected
+        let bad_yaml = yaml.replace(
+            "not_for: \"Backend APIs\"",
+            "short_desc: \"legacy\"\n      not_for: \"Backend APIs\"",
+        );
+        assert!(serde_yaml::from_str::<GlobalConfig>(&bad_yaml).is_err());
+    }
+
+    #[test]
+    fn enforces_description_budget_guard() {
+        let mut cfg = GlobalConfig::default();
+        cfg.scenes.insert(
+            "too-long".to_string(),
+            SceneConfig {
+                trigger: SceneTrigger {
+                    mode: TriggerMode::Explicit,
+                    description: "x".repeat(1025),
+                    not_for: None,
+                },
+                skills: vec![],
+            },
+        );
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::E_BUDGET_EXCEEDED);
+    }
+
+    #[test]
+    fn merges_project_config_with_local_override() {
+        let tmp = TempDir::new().unwrap();
+        let project_yaml = r#"
+version: 1
+project: checkout-web
+extends:
+  - global:frontend-craft
+git_strategy: local-exclude
+targets: [claude-code, codex, antigravity]
+agents_md: off
+direct:
+  add:
+    - id: playwright-e2e
+    - id: ./local-skills/checkout-domain
+  exclude: []
+scenes:
+  frontend-craft:
+    add:
+      - id: tailwind-v4-patterns
+        use_when: "Styling with Tailwind v4"
+    remove: [design-taste-frontend]
+"#;
+        let local_yaml = r#"
+version: 1
+targets: [claude-code, gemini-cli]
+agents_md: managed-block
+direct:
+  add:
+    - id: personal-debugger
+  exclude: [playwright-e2e]
+scenes:
+  frontend-craft:
+    add:
+      - id: css-grid-tips
+    remove: [tailwind-v4-patterns]
+"#;
+        fs::write(tmp.path().join(".skillscene.yaml"), project_yaml).unwrap();
+        fs::write(tmp.path().join(".skillscene.local.yaml"), local_yaml).unwrap();
+
+        let loaded = ProjectConfig::load_with_local(tmp.path()).unwrap();
+        assert!(loaded.has_local_override);
+        assert_eq!(
+            loaded.config.targets,
+            vec![ToolTarget::ClaudeCode, ToolTarget::GeminiCli]
+        );
+        assert_eq!(loaded.config.agents_md, AgentsMdMode::ManagedBlock);
+        assert_eq!(loaded.config.direct.exclude, vec!["playwright-e2e"]);
+        assert_eq!(
+            loaded
+                .config
+                .direct
+                .add
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["./local-skills/checkout-domain", "personal-debugger"]
+        );
+
+        let patch = loaded.config.scenes.get("frontend-craft").unwrap();
+        assert_eq!(
+            patch.add.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["css-grid-tips"]
+        );
+        assert!(patch.remove.contains(&"tailwind-v4-patterns".to_string()));
+        assert!(patch.remove.contains(&"design-taste-frontend".to_string()));
+    }
+
+    #[test]
+    fn rejects_remote_extends_in_mvp() {
+        let err = validate_extends_entry("git+https://github.com/acme/skills#presets/web@v1")
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::E_INVALID_CONFIG);
+    }
+
+    #[test]
+    fn lockfile_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let lock_path = tmp.path().join("skillscene.lock");
+        let mut lock = Lockfile::new("0.1.0");
+        lock.skills.insert(
+            "playwright-e2e".to_string(),
+            LockedSkill {
+                source: "github:acme/skills/playwright-e2e".to_string(),
+                resolved_commit: Some("a94f2c18e7b3".to_string()),
+                content_sha256: format!("sha256:{}", "a".repeat(64)),
+                capabilities: vec![SkillCapability::HasScripts, SkillCapability::AllowedTools],
+                risk_level: RiskLevel::ScriptsReviewed,
+                tier_restriction: TierRestriction::Tier0Only,
+            },
+        );
+        lock.save(&lock_path).unwrap();
+        let loaded = Lockfile::load(&lock_path).unwrap();
+        assert_eq!(loaded, lock);
+    }
+
+    #[test]
+    fn parses_docs_example_configs_when_present() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let scenes_example = manifest_dir.join("docs/examples/scenes.yaml");
+        if scenes_example.is_file() {
+            let cfg = GlobalConfig::load(&scenes_example).unwrap();
+            assert_eq!(cfg.version, 1);
+            assert!(cfg.scenes.contains_key("frontend-craft"));
+        }
+        let project_example = manifest_dir.join("docs/examples/.skillscene.yaml");
+        if project_example.is_file() {
+            let cfg = ProjectConfig::load(&project_example).unwrap();
+            assert_eq!(cfg.version, 1);
+            assert_eq!(cfg.git_strategy, GitStrategy::LocalExclude);
+            assert_eq!(cfg.agents_md, AgentsMdMode::Off);
+        }
+    }
+}

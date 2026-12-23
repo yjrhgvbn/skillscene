@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Local SkillScene personal overrides
+.skillscene.local.yaml

@@ -1,0 +1,938 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use tempfile::TempDir;
+use walkdir::WalkDir;
+
+struct Harness {
+    _tmp: TempDir,
+    ss_home: PathBuf,
+    user_home: PathBuf,
+    project: PathBuf,
+    sources: PathBuf,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let ss_home = tmp.path().join("ss-home");
+        let user_home = tmp.path().join("user-home");
+        let project = tmp.path().join("project");
+        let sources = tmp.path().join("sources");
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&sources).unwrap();
+        Self {
+            _tmp: tmp,
+            ss_home,
+            user_home,
+            project,
+            sources,
+        }
+    }
+
+    fn run_raw(&self, args: &[&str]) -> (i32, String, String) {
+        let bin = env!("CARGO_BIN_EXE_skillscene");
+        let out = Command::new(bin)
+            .arg("--home")
+            .arg(&self.ss_home)
+            .arg("--user-home")
+            .arg(&self.user_home)
+            .arg("--project")
+            .arg(&self.project)
+            .args(args)
+            .output()
+            .expect("failed to execute skillscene binary");
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (code, stdout, stderr)
+    }
+
+    fn run_json(&self, args: &[&str]) -> (i32, Value, String) {
+        let mut full: Vec<&str> = Vec::with_capacity(args.len() + 1);
+        full.push("--json");
+        full.extend_from_slice(args);
+        let (code, stdout, stderr) = self.run_raw(&full);
+        let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "Expected valid JsonEnvelope on stdout for args {:?} (exit={code}): {e}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+                args
+            )
+        });
+        (code, parsed, stderr)
+    }
+
+    fn write_skill(
+        &self,
+        dir: &Path,
+        name: &str,
+        desc: &str,
+        extra_frontmatter: &str,
+        body: &str,
+        extra_files: &[(&str, &str)],
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        let fm = if extra_frontmatter.trim().is_empty() {
+            format!("---\nname: {name}\ndescription: {desc}\n---\n{body}\n")
+        } else {
+            format!("---\nname: {name}\ndescription: {desc}\n{extra_frontmatter}\n---\n{body}\n")
+        };
+        fs::write(dir.join("SKILL.md"), fm).unwrap();
+        for (rel, content) in extra_files {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, content).unwrap();
+        }
+    }
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .args(args)
+        .output()
+        .expect("git failed to spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Playbook 1: Cold-start `lib scan` -> `adopt` -> `scene create` -> `scene add-skill`
+/// -> `compile --dry-run --json` -> fail without `--shared` (`E_SHARED_DIR_IMPACT`)
+/// -> succeed with `--shared` -> assert Tier 1 has only `guide.md` and zero nested `SKILL.md`.
+#[test]
+fn playbook_1_cold_start_scan_adopt_scene_and_shared_dir_gate() {
+    let h = Harness::new();
+
+    // Seed isolated fake user-home tool dirs (including shared ~/.agents/skills + symlink alias)
+    let claude_skill = h.user_home.join(".claude/skills/react-rules");
+    h.write_skill(
+        &claude_skill,
+        "react-rules",
+        "React component and hooks guidelines.",
+        "",
+        "Read [hooks guide](references/hooks.md) before refactoring.",
+        &[("references/hooks.md", "# React Hooks Checklist\nKeep effects pure.")],
+    );
+
+    let shared_skill = h.user_home.join(".agents/skills/a11y-checklist");
+    h.write_skill(
+        &shared_skill,
+        "a11y-checklist",
+        "WCAG 2.1 AA accessibility checklist.",
+        "",
+        "Ensure keyboard navigation and ARIA roles.",
+        &[],
+    );
+
+    #[cfg(unix)]
+    {
+        let codex_dir = h.user_home.join(".codex/skills");
+        fs::create_dir_all(&codex_dir).unwrap();
+        std::os::unix::fs::symlink(&shared_skill, codex_dir.join("a11y-checklist")).unwrap();
+    }
+
+    // 1. lib scan --json deduplicates symlinked ~/.agents/skills
+    let (code, scan, _) = h.run_json(&["lib", "scan"]);
+    assert_eq!(code, 0);
+    assert_eq!(scan["ok"], true);
+    let discovered = scan["data"]["discovered"].as_array().unwrap();
+    assert_eq!(discovered.len(), 2);
+
+    // 2. lib adopt by discovered skill name
+    let (code, adopt1, _) = h.run_json(&["lib", "adopt", "react-rules"]);
+    assert_eq!(code, 0);
+    assert_eq!(adopt1["data"]["record"]["id"], "react-rules");
+
+    let (code, adopt2, _) = h.run_json(&["lib", "adopt", "a11y-checklist"]);
+    assert_eq!(code, 0);
+    assert_eq!(adopt2["data"]["record"]["id"], "a11y-checklist");
+
+    // 3. scene create & add-skill
+    let (code, created, _) = h.run_json(&[
+        "scene",
+        "create",
+        "frontend-craft",
+        "--description",
+        "Frontend UI, React, and accessibility craft guidelines.",
+        "--mode",
+        "explicit",
+        "--not-for",
+        "Backend APIs or git commits",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(created["ok"], true);
+
+    let (code, _, _) = h.run_json(&[
+        "scene",
+        "add-skill",
+        "frontend-craft",
+        "react-rules",
+        "--use-when",
+        "Writing React components",
+    ]);
+    assert_eq!(code, 0);
+
+    let (code, _, _) = h.run_json(&[
+        "scene",
+        "add-skill",
+        "frontend-craft",
+        "a11y-checklist",
+        "--role",
+        "review-checklist",
+        "--note",
+        "Check WCAG 2.1 AA",
+    ]);
+    assert_eq!(code, 0);
+
+    // 4. Initialize project targeting claude-code + codex + antigravity (triggers shared .agents/skills)
+    let (code, _, _) = h.run_json(&[
+        "project",
+        "init",
+        "--name",
+        "web-app",
+        "--targets",
+        "claude-code,codex,antigravity",
+        "--extends",
+        "global:frontend-craft",
+    ]);
+    assert_eq!(code, 0);
+
+    // 5. compile --dry-run --json warns about shared directory and writes nothing
+    let (code, dry, _) = h.run_json(&["compile", "--scope", "project", "--dry-run"]);
+    assert_eq!(code, 0);
+    assert_eq!(dry["ok"], true);
+    assert_eq!(dry["data"]["dry_run"], true);
+    assert!(dry["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap_or("").contains("--shared")));
+    assert!(!h.project.join(".agents/skills").exists());
+
+    // 6. compile without --shared MUST fail with E_SHARED_DIR_IMPACT
+    let (code, err_env, _) = h.run_json(&["compile", "--scope", "project"]);
+    assert_ne!(code, 0);
+    assert_eq!(err_env["ok"], false);
+    assert_eq!(err_env["errors"][0]["code"], "E_SHARED_DIR_IMPACT");
+    let affected = err_env["errors"][0]["details"]["affected_tools"]
+        .as_array()
+        .unwrap();
+    assert!(affected.iter().any(|t| t == "codex"));
+    assert!(affected.iter().any(|t| t == "antigravity"));
+
+    // 7. compile with --shared succeeds and deduplicates Codex + Antigravity into .agents/skills
+    let (code, applied, _) = h.run_json(&["compile", "--scope", "project", "--shared"]);
+    assert_eq!(code, 0);
+    assert_eq!(applied["ok"], true);
+
+    let shared_scene = h.project.join(".agents/skills/scene-frontend-craft");
+    let claude_scene = h.project.join(".claude/skills/scene-frontend-craft");
+    assert!(shared_scene.join("SKILL.md").is_file());
+    assert!(shared_scene.join(".skillscene-managed.json").is_file());
+    assert!(shared_scene.join("references/react-rules/guide.md").is_file());
+    assert!(shared_scene.join("references/a11y-checklist/guide.md").is_file());
+    assert!(claude_scene.join("SKILL.md").is_file());
+    assert!(!h.project.join(".codex/skills").exists());
+    assert!(!h.project.join(".gemini/skills").exists());
+
+    // Verify ZERO nested SKILL.md / skill.md inside materialized Tier 1 directory (Codex depth-6 safety)
+    for scene_root in [&shared_scene, &claude_scene] {
+        for entry in WalkDir::new(scene_root).into_iter().filter_map(|e| e.ok()) {
+            if entry.depth() > 1 {
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                assert_ne!(
+                    fname,
+                    "skill.md",
+                    "Found forbidden nested SKILL.md at {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+}
+
+/// Playbook 2: Real `git init` repo + `project init` + `compile --scope project` (`local-exclude`)
+/// -> `git status --porcelain` has zero compiled artifact pollution;
+/// tracked `AGENTS.md` triggers `E_TRACKED_FILE_MUTATION` and never creates `AGENTS.override.md`.
+#[test]
+fn playbook_2_git_repo_local_exclude_and_tracked_agents_md_guard() {
+    let h = Harness::new();
+
+    run_git(&h.project, &["init"]);
+    fs::write(h.project.join("README.md"), "# Demo Repo\n").unwrap();
+    run_git(&h.project, &["add", "README.md"]);
+    run_git(&h.project, &["commit", "-m", "initial commit"]);
+
+    // Add a clean skill & scene
+    let src_dir = h.sources.join("style-guide");
+    h.write_skill(
+        &src_dir,
+        "style-guide",
+        "Clean coding style and naming conventions.",
+        "",
+        "Prefer explicit names and small modules.",
+        &[],
+    );
+    let (code, _, _) = h.run_json(&["lib", "add", src_dir.to_str().unwrap()]);
+    assert_eq!(code, 0);
+
+    let (code, _, _) = h.run_json(&[
+        "scene",
+        "create",
+        "web-standards",
+        "--description",
+        "Web coding standards and clean architecture guidance.",
+    ]);
+    assert_eq!(code, 0);
+    let (code, _, _) = h.run_json(&["scene", "add-skill", "web-standards", "style-guide"]);
+    assert_eq!(code, 0);
+
+    let (code, _, _) = h.run_json(&[
+        "project",
+        "init",
+        "--name",
+        "clean-repo",
+        "--targets",
+        "claude-code,codex,antigravity",
+        "--git-strategy",
+        "local-exclude",
+        "--extends",
+        "global:web-standards",
+    ]);
+    assert_eq!(code, 0);
+
+    // Commit only `.skillscene.yaml`
+    run_git(&h.project, &["add", ".skillscene.yaml"]);
+    run_git(&h.project, &["commit", "-m", "add skillscene declaration"]);
+
+    // Compile project under local-exclude
+    let (code, comp, _) = h.run_json(&["compile", "--scope", "project", "--shared"]);
+    assert_eq!(code, 0);
+    assert_eq!(comp["ok"], true);
+    assert!(h
+        .project
+        .join(".claude/skills/scene-web-standards/SKILL.md")
+        .is_file());
+    assert!(h
+        .project
+        .join(".agents/skills/scene-web-standards/SKILL.md")
+        .is_file());
+
+    // `git status --porcelain` MUST be completely clean (zero compiled artifacts shown)
+    let status = run_git(&h.project, &["status", "--porcelain"]);
+    assert!(
+        status.trim().is_empty(),
+        "Expected clean git status under local-exclude, got:\n{status}"
+    );
+
+    // Track AGENTS.md in Git and enable `agents_md: managed-block` -> MUST fail with E_TRACKED_FILE_MUTATION
+    let original_agents_md = "# Team Rules\nDo not silently modify this tracked file.\n";
+    fs::write(h.project.join("AGENTS.md"), original_agents_md).unwrap();
+    run_git(&h.project, &["add", "AGENTS.md"]);
+    run_git(&h.project, &["commit", "-m", "add tracked AGENTS.md"]);
+
+    let (code, _, _) = h.run_json(&[
+        "project",
+        "init",
+        "--name",
+        "clean-repo",
+        "--targets",
+        "claude-code,codex,antigravity",
+        "--git-strategy",
+        "local-exclude",
+        "--extends",
+        "global:web-standards",
+        "--agents-md",
+        "managed-block",
+        "--force",
+    ]);
+    assert_eq!(code, 0);
+
+    let (code, err_env, _) = h.run_json(&["compile", "--scope", "project", "--shared"]);
+    assert_ne!(code, 0);
+    assert_eq!(err_env["ok"], false);
+    assert_eq!(err_env["errors"][0]["code"], "E_TRACKED_FILE_MUTATION");
+
+    // Verify tracked AGENTS.md remained byte-for-byte untouched and AGENTS.override.md was NEVER generated
+    assert_eq!(
+        fs::read_to_string(h.project.join("AGENTS.md")).unwrap(),
+        original_agents_md
+    );
+    assert!(!h.project.join("AGENTS.override.md").exists());
+}
+
+/// Playbook 3: Tier 1 capability gate (`E_CAPABILITY_VIOLATION`) -> `scene promote --to tier0`
+/// -> hand-edit conflict (`E_TARGET_CONFLICT`) -> `--force` backup in `kept-copies/`
+/// -> `compile --check` drift detection -> `undo` atomic rollback.
+#[test]
+fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
+    let h = Harness::new();
+
+    // 1. Add pure knowledge skill + script/allowed-tools skill
+    let pure_src = h.sources.join("pure-css");
+    h.write_skill(
+        &pure_src,
+        "pure-css",
+        "Modern CSS layout and typography patterns.",
+        "",
+        "Use CSS Grid and logical properties.",
+        &[],
+    );
+    let script_src = h.sources.join("playwright-runner");
+    h.write_skill(
+        &script_src,
+        "playwright-runner",
+        "Run Playwright end-to-end tests.",
+        "allowed-tools:\n  - Bash",
+        "Execute scripts/run.sh to run tests.",
+        &[("scripts/run.sh", "#!/bin/sh\necho playwright\n")],
+    );
+
+    assert_eq!(
+        h.run_json(&["lib", "add", pure_src.to_str().unwrap()]).0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&["lib", "add", script_src.to_str().unwrap()]).0,
+        0
+    );
+
+    // 2. Create scene and add both skills -> compile MUST hit E_CAPABILITY_VIOLATION
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "create",
+            "frontend-dev",
+            "--description",
+            "Frontend CSS layout and visual craft v1."
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&["scene", "add-skill", "frontend-dev", "pure-css"]).0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&["scene", "add-skill", "frontend-dev", "playwright-runner"])
+            .0,
+        0
+    );
+
+    let (code, cap_err, _) = h.run_json(&["compile", "--scope", "global", "--target", "claude-code"]);
+    assert_ne!(code, 0);
+    assert_eq!(cap_err["ok"], false);
+    assert_eq!(cap_err["errors"][0]["code"], "E_CAPABILITY_VIOLATION");
+
+    // 3. Promote playwright-runner to Tier 0 -> removes from scene and adds to direct
+    let (code, promoted, _) = h.run_json(&[
+        "scene",
+        "promote",
+        "playwright-runner",
+        "--to",
+        "tier0",
+        "--scope",
+        "global",
+        "--reason",
+        "has-scripts",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(promoted["data"]["removed_from_scenes"][0], "frontend-dev");
+
+    // 4. Now compile succeeds
+    let (code, comp1, _) = h.run_json(&["compile", "--scope", "global", "--target", "claude-code"]);
+    assert_eq!(code, 0);
+    assert_eq!(comp1["ok"], true);
+
+    let claude_scene_md = h.user_home.join(".claude/skills/scene-frontend-dev/SKILL.md");
+    assert!(claude_scene_md.is_file());
+    assert!(h
+        .user_home
+        .join(".claude/skills/playwright-runner/SKILL.md")
+        .is_file());
+
+    // 5. `compile --check` passes when in sync
+    let (code, chk_ok, _) = h.run_json(&[
+        "compile",
+        "--scope",
+        "global",
+        "--target",
+        "claude-code",
+        "--check",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(chk_ok["ok"], true);
+    assert_eq!(chk_ok["data"]["in_sync"], true);
+
+    // 6. Hand-edit deployed Tier 1 SKILL.md -> `--check` reports drift AND compile hits E_TARGET_CONFLICT
+    let mut edited = fs::read_to_string(&claude_scene_md).unwrap();
+    edited.push_str("\n<!-- hand modified by user -->\n");
+    fs::write(&claude_scene_md, edited).unwrap();
+
+    let (code, chk_drift, _) = h.run_json(&[
+        "compile",
+        "--scope",
+        "global",
+        "--target",
+        "claude-code",
+        "--check",
+    ]);
+    assert_ne!(code, 0);
+    assert_eq!(chk_drift["ok"], false);
+    assert_eq!(chk_drift["data"]["in_sync"], false);
+    assert!(!chk_drift["data"]["drift"].as_array().unwrap().is_empty());
+
+    let (code, conflict, _) =
+        h.run_json(&["compile", "--scope", "global", "--target", "claude-code"]);
+    assert_ne!(code, 0);
+    assert_eq!(conflict["ok"], false);
+    assert_eq!(conflict["errors"][0]["code"], "E_TARGET_CONFLICT");
+
+    // 7. Re-run with `--force` -> succeeds and creates backup in kept-copies/
+    let (code, forced, _) = h.run_json(&[
+        "compile",
+        "--scope",
+        "global",
+        "--target",
+        "claude-code",
+        "--force",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(forced["ok"], true);
+    let kept = forced["data"]["kept_copies"].as_array().unwrap();
+    assert_eq!(kept.len(), 1);
+    let backup_path = PathBuf::from(kept[0]["backup_path"].as_str().unwrap());
+    assert!(backup_path.is_dir());
+    assert!(backup_path.join("SKILL.md").is_file());
+
+    // 8. Edit scene description and recompile, then verify `undo` rolls back both config and disk!
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "edit",
+            "frontend-dev",
+            "--description",
+            "Frontend CSS layout and visual craft v2."
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&["compile", "--scope", "global", "--target", "claude-code"])
+            .0,
+        0
+    );
+    assert!(fs::read_to_string(&claude_scene_md)
+        .unwrap()
+        .contains("visual craft v2."));
+
+    let (code, snaps, _) = h.run_json(&["snapshots"]);
+    assert_eq!(code, 0);
+    assert!(snaps["data"].as_array().unwrap().len() >= 2);
+
+    let (code, undone, _) = h.run_json(&["undo"]);
+    assert_eq!(code, 0);
+    assert_eq!(undone["ok"], true);
+    let restored_md = fs::read_to_string(&claude_scene_md).unwrap();
+    assert!(restored_md.contains("visual craft v1."));
+    assert!(!restored_md.contains("visual craft v2."));
+}
+
+/// Playbook 4: Tier 2 `find` (FTS5 + Chinese fallback) + `load` + `load --resource` (with `../` guard)
+/// + `status` / `doctor` / honest split `audit --json` + `bridge install --with-meta-skill`.
+#[test]
+fn playbook_4_find_load_resource_guard_inspect_audit_and_bridge() {
+    let h = Harness::new();
+
+    let next_src = h.sources.join("nextjs-app-router");
+    h.write_skill(
+        &next_src,
+        "nextjs-app-router",
+        "NextJsAppRouter server components, streaming, and route handlers.",
+        "",
+        "Use Server Components by default.",
+        &[("references/routing.md", "# App Router Checklist\nPrefer layouts.")],
+    );
+
+    let cn_src = h.sources.join("cn-design-doc");
+    h.write_skill(
+        &cn_src,
+        "cn-design-doc",
+        "撰写技术架构评审文档与分布式系统容灾设计规范。",
+        "",
+        "包含可观测性与降级检查清单。",
+        &[],
+    );
+
+    let t0_src = h.sources.join("git-helper");
+    h.write_skill(
+        &t0_src,
+        "git-helper",
+        "Conventional commits and PR workflows.",
+        "",
+        "Keep commits atomic.",
+        &[],
+    );
+
+    assert_eq!(h.run_json(&["lib", "add", next_src.to_str().unwrap()]).0, 0);
+    assert_eq!(h.run_json(&["lib", "add", cn_src.to_str().unwrap()]).0, 0);
+    assert_eq!(h.run_json(&["lib", "add", t0_src.to_str().unwrap()]).0, 0);
+
+    // Promote git-helper to Tier 0 and create two overlapping scenes (one > 256B for Codex budget warning)
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "promote",
+            "git-helper",
+            "--to",
+            "tier0",
+            "--scope",
+            "global"
+        ])
+        .0,
+        0
+    );
+    let long_desc = "Frontend React styling typography components layout accessibility performance optimization audit guidelines checklist for modern web applications and responsive design systems with extensive detail exceeding two hundred fifty six bytes so codex grouped catalog warns cleanly.";
+    assert!(long_desc.len() > 256);
+    assert_eq!(
+        h.run_json(&["scene", "create", "ui-alpha", "--description", long_desc])
+            .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "create",
+            "ui-beta",
+            "--description",
+            "Frontend React styling typography components layout accessibility design systems"
+        ])
+        .0,
+        0
+    );
+
+    // 1. Tier 2 `find` (English FTS5 + Chinese LIKE fallback)
+    let (code, en_hits, _) = h.run_json(&["find", "app router", "--limit", "5"]);
+    assert_eq!(code, 0);
+    assert_eq!(en_hits["data"][0]["id"], "nextjs-app-router");
+    assert_eq!(en_hits["data"][0]["match_source"], "fts5");
+
+    let (code, cn_hits, _) = h.run_json(&["find", "架构评审", "--limit", "5"]);
+    assert_eq!(code, 0);
+    assert_eq!(cn_hits["data"][0]["id"], "cn-design-doc");
+    assert_eq!(cn_hits["data"][0]["match_source"], "like");
+
+    // 2. Tier 2 `load` + `load --resource` + `../` traversal rejection
+    let (code, loaded, _) = h.run_json(&["load", "nextjs-app-router"]);
+    assert_eq!(code, 0);
+    assert_eq!(loaded["data"]["kind"], "skill");
+    assert!(loaded["data"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("SKILL_ROOT:"));
+
+    let (code, res, _) = h.run_json(&[
+        "load",
+        "nextjs-app-router",
+        "--resource",
+        "references/routing.md",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(res["data"]["kind"], "resource");
+    assert!(res["data"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("App Router Checklist"));
+
+    let (code, traversal_err, _) = h.run_json(&[
+        "load",
+        "nextjs-app-router",
+        "--resource",
+        "../outside-secret.txt",
+    ]);
+    assert_ne!(code, 0);
+    assert_eq!(traversal_err["ok"], false);
+    assert_eq!(traversal_err["errors"][0]["code"], "E_CAPABILITY_VIOLATION");
+
+    // 3. `status --json`
+    let (code, status, _) = h.run_json(&["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(status["data"]["library_total"], 3);
+    assert!(!status["data"]["global"]["host_budgets"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 4. `doctor --json` catches missing bridge, Codex >256B budget warning, and trigger overlap
+    let (code, doc, _) = h.run_json(&["doctor"]);
+    assert_eq!(code, 0);
+    let findings = doc["data"]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["category"] == "bridge"));
+    assert!(findings.iter().any(|f| f["category"] == "codex_budget"));
+    assert!(findings.iter().any(|f| f["category"] == "trigger_overlap"));
+
+    // 5. `audit --days 30 --json` strictly separates exact Tier 2 telemetry from static Tier 0/1 health
+    let (code, audit, _) = h.run_json(&["audit", "--days", "30"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        audit["data"]["tier2_observed"]["observability"],
+        "exact_cli_telemetry"
+    );
+    let loads = audit["data"]["tier2_observed"]["loads"].as_array().unwrap();
+    let next_stat = loads
+        .iter()
+        .find(|s| s["skill_id"] == "nextjs-app-router")
+        .expect("nextjs-app-router load stat");
+    assert_eq!(next_stat["load_count"], 1);
+    assert_eq!(next_stat["resource_load_count"], 1);
+
+    assert_eq!(
+        audit["data"]["tier0_tier1_static"]["observability"],
+        "static_health_only"
+    );
+    assert!(audit["data"]["tier0_tier1_static"]["disclaimer"]
+        .as_str()
+        .unwrap()
+        .contains("NOT fabricated"));
+
+    // 5b. Project-level Tier 1 scenes (both inherited and project-local) + patch.remove are accurately tracked in `audit`
+    assert_eq!(
+        h.run_json(&[
+            "project",
+            "init",
+            "--name",
+            "audit-proj",
+            "--targets",
+            "claude-code",
+            "--extends",
+            "global:ui-alpha"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "create",
+            "proj-docs",
+            "--description",
+            "Project documentation standards.",
+            "--scope",
+            "project"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "add-skill",
+            "proj-docs",
+            "cn-design-doc",
+            "--scope",
+            "project"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(h.run_json(&["compile", "--scope", "project"]).0, 0);
+
+    let (code, audit_proj, _) = h.run_json(&["audit", "--days", "30"]);
+    assert_eq!(code, 0);
+    let proj_static = &audit_proj["data"]["tier0_tier1_static"];
+    // Global has 2 scenes (ui-alpha, ui-beta) + Project has 2 scenes (ui-alpha via extends, proj-docs) = 4
+    assert_eq!(proj_static["tier1_scene_count"], 4);
+    let static_items = proj_static["items"].as_array().unwrap();
+    let proj_docs_item = static_items
+        .iter()
+        .find(|i| i["scope"] == "project" && i["tier"] == "tier1" && i["id"] == "scene-proj-docs")
+        .expect("project Tier 1 scene-proj-docs must appear in audit items");
+    assert!(proj_docs_item["deployed_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == "claude-code"));
+    assert!(static_items.iter().any(|i| {
+        i["scope"] == "project" && i["tier"] == "tier1" && i["id"] == "scene-ui-alpha"
+    }));
+    // `cn-design-doc` is mounted in project Tier 1, so Tier 2 pool should only hold `nextjs-app-router`
+    assert_eq!(audit_proj["data"]["tier2_observed"]["pool_total"], 1);
+
+    // Removing `cn-design-doc` from project scene returns it to Tier 2 pool in audit
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "remove-skill",
+            "proj-docs",
+            "cn-design-doc",
+            "--scope",
+            "project"
+        ])
+        .0,
+        0
+    );
+    let (code, audit_after_rem, _) = h.run_json(&["audit", "--days", "30"]);
+    assert_eq!(code, 0);
+    assert_eq!(audit_after_rem["data"]["tier2_observed"]["pool_total"], 2);
+    assert!(audit_after_rem["data"]["tier2_observed"]["zero_load_skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "cn-design-doc"));
+
+    // 6. `bridge install --with-meta-skill --promote-meta-skill` & `bridge status`
+    let (code, br_inst, _) = h.run_json(&[
+        "bridge",
+        "install",
+        "--with-meta-skill",
+        "--promote-meta-skill",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(br_inst["data"]["meta_skill_installed"], true);
+    assert_eq!(br_inst["data"]["meta_skill_promoted"], true);
+    assert!(h.ss_home.join("bin/skillscene").is_file());
+    assert!(h.ss_home.join("bin/.version").is_file());
+
+    let (code, br_stat, _) = h.run_json(&["bridge", "status"]);
+    assert_eq!(code, 0);
+    assert_eq!(br_stat["data"]["bridge"]["status"], "up_to_date");
+    assert_eq!(br_stat["data"]["meta_skill_installed"], true);
+    assert_eq!(br_stat["data"]["meta_skill_in_global_direct"], true);
+}
+
+/// Playbook 5: Upstream `lib update` held-back removals guard (`E_HELD_BACK_REMOVALS` -> `--allow-removals`),
+/// `project set-strategy` / `project sync` / `project diff`, `scene demote`, `clean`, and strict JSON errors.
+#[test]
+fn playbook_5_update_held_back_removals_project_sync_demote_clean_and_json_errors() {
+    let h = Harness::new();
+
+    // 1. Local git upstream repo to test `lib add` + `lib update` held-back removals
+    let upstream = h.sources.join("upstream-skill");
+    h.write_skill(
+        &upstream,
+        "git-tracked-skill",
+        "Upstream tracked skill v1.",
+        "",
+        "Keep both docs.",
+        &[
+            ("references/keep.md", "keep v1"),
+            ("references/old.md", "will be deleted upstream"),
+        ],
+    );
+    run_git(&upstream, &["init"]);
+    run_git(&upstream, &["add", "."]);
+    run_git(&upstream, &["commit", "-m", "v1"]);
+
+    let git_url = format!("file://{}", upstream.display());
+    let (code, added, _) = h.run_json(&["lib", "add", &git_url]);
+    assert_eq!(code, 0);
+    assert_eq!(added["data"]["record"]["id"], "git-tracked-skill");
+
+    // Upstream deletes references/old.md
+    fs::remove_file(upstream.join("references/old.md")).unwrap();
+    fs::write(upstream.join("references/keep.md"), "keep v2").unwrap();
+    run_git(&upstream, &["add", "-A"]);
+    run_git(&upstream, &["commit", "-m", "v2 removes old.md"]);
+
+    let (code, held, _) = h.run_json(&["lib", "update", "git-tracked-skill"]);
+    assert_ne!(code, 0);
+    assert_eq!(held["ok"], false);
+    assert_eq!(held["errors"][0]["code"], "E_HELD_BACK_REMOVALS");
+
+    let (code, updated, _) = h.run_json(&[
+        "lib",
+        "update",
+        "git-tracked-skill",
+        "--allow-removals",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(updated["ok"], true);
+    assert_eq!(updated["data"]["changed"], true);
+
+    // 2. Project init + promote + set-strategy + compile (writes skillscene.lock) + sync + diff + clean
+    assert_eq!(
+        h.run_json(&[
+            "project",
+            "init",
+            "--name",
+            "sync-demo",
+            "--targets",
+            "claude-code"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "promote",
+            "git-tracked-skill",
+            "--to",
+            "tier0",
+            "--scope",
+            "project"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&["project", "set-strategy", "repo-committed"]).0,
+        0
+    );
+
+    let (code, comp, _) = h.run_json(&["compile", "--scope", "project"]);
+    assert_eq!(code, 0);
+    assert_eq!(comp["data"]["lockfile_updated"], true);
+    assert!(h.project.join("skillscene.lock").is_file());
+
+    // Remove from store, then `project sync` restores it from `skillscene.lock`!
+    assert_eq!(h.run_json(&["lib", "remove", "git-tracked-skill"]).0, 0);
+    assert!(!h.ss_home.join("store/git-tracked-skill").exists());
+
+    let (code, synced, _) = h.run_json(&["project", "sync"]);
+    assert_eq!(code, 0);
+    assert_eq!(synced["data"]["installed"][0], "git-tracked-skill");
+    assert!(h.ss_home.join("store/git-tracked-skill").is_dir());
+
+    let (code, diff, _) = h.run_json(&["project", "diff"]);
+    assert_eq!(code, 0);
+    assert_eq!(diff["data"]["in_sync"], true);
+
+    // Demote to Tier 2 + clean project artifacts
+    let (code, demoted, _) = h.run_json(&[
+        "scene",
+        "demote",
+        "git-tracked-skill",
+        "--to",
+        "tier2",
+        "--scope",
+        "project",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(demoted["data"]["removed_from_direct"], true);
+
+    let (code, cleaned, _) = h.run_json(&["clean", "--scope", "project"]);
+    assert_eq!(code, 0);
+    assert_eq!(cleaned["data"]["removed"].as_array().unwrap().len(), 1);
+    assert!(!h.project.join(".claude/skills/git-tracked-skill").exists());
+
+    // 3. Invalid CLI arguments under `--json` MUST still output valid JsonEnvelope on stdout
+    let (code, bad_args, _) = h.run_json(&["scene", "create", "only-id-missing-desc"]);
+    assert_ne!(code, 0);
+    assert_eq!(bad_args["ok"], false);
+    assert_eq!(bad_args["errors"][0]["code"], "E_INVALID_CONFIG");
+}
