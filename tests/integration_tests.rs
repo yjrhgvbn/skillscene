@@ -375,14 +375,15 @@ fn playbook_2_git_repo_local_exclude_and_tracked_agents_md_guard() {
     assert!(!h.project.join("AGENTS.override.md").exists());
 }
 
-/// Playbook 3: Tier 1 capability gate (`E_CAPABILITY_VIOLATION`) -> `scene promote --to tier0`
-/// -> hand-edit conflict (`E_TARGET_CONFLICT`) -> `--force` backup in `kept-copies/`
-/// -> `compile --check` drift detection -> `undo` atomic rollback.
+/// Playbook 3: Tier 0-Stub auto-mount + `lib trust`/`untrust` hash-bound verification & tamper invalidation
+/// + explicit `--mount inline` capability gate (`E_CAPABILITY_VIOLATION`) -> `scene promote --to tier0`
+/// + hand-edit conflict (`E_TARGET_CONFLICT`) -> `--force` backup in `kept-copies/`
+/// + `compile --check` drift detection -> `undo` atomic rollback -> `scene delete`.
 #[test]
 fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
     let h = Harness::new();
 
-    // 1. Add pure knowledge skill + script/allowed-tools skill
+    // 1. Add pure knowledge skill + script/allowed-tools/fork skill (with +x script on Unix)
     let pure_src = h.sources.join("pure-css");
     h.write_skill(
         &pure_src,
@@ -397,10 +398,19 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
         &script_src,
         "playwright-runner",
         "Run Playwright end-to-end tests.",
-        "allowed-tools:\n  - Bash",
+        "allowed-tools:\n  - Bash\ncontext: fork",
         "Execute scripts/run.sh to run tests.",
         &[("scripts/run.sh", "#!/bin/sh\necho playwright\n")],
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            script_src.join("scripts/run.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
 
     assert_eq!(
         h.run_json(&["lib", "add", pure_src.to_str().unwrap()]).0,
@@ -411,7 +421,10 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
         0
     );
 
-    // 2. Create scene and add both skills -> compile MUST hit E_CAPABILITY_VIOLATION
+    let store_script_md_path = h.ss_home.join("store/playwright-runner/SKILL.md");
+    let original_store_script_md = fs::read_to_string(&store_script_md_path).unwrap();
+
+    // 2. Create scene and add both skills under default `--mount auto` (Stub policy)
     assert_eq!(
         h.run_json(&[
             "scene",
@@ -427,11 +440,222 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
         h.run_json(&["scene", "add-skill", "frontend-dev", "pure-css"]).0,
         0
     );
+    let (code, add_stub, _) = h.run_json(&[
+        "scene",
+        "add-skill",
+        "frontend-dev",
+        "playwright-runner",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(add_stub["data"]["mount"], "auto");
+    assert!(add_stub["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap_or("").contains("lib trust")));
+
+    // 2b. `scene show` renders live preview with resolved_mount (`inline` vs `stub`)
+    let (code, shown, _) = h.run_json(&["scene", "show", "frontend-dev"]);
+    assert_eq!(code, 0);
+    let preview_members = shown["data"]["preview"]["members"].as_array().unwrap();
+    let pw_member = preview_members
+        .iter()
+        .find(|m| m["skill_id"] == "playwright-runner")
+        .unwrap();
+    assert_eq!(pw_member["requested_mount"], "auto");
+    assert_eq!(pw_member["resolved_mount"], "stub");
+    assert_eq!(pw_member["trusted"], false);
+
+    // 2c. Compile under default Stub policy -> succeeds as Tier 0-Stub (native top-level copy + Via scene-...)
+    let (code, stub_comp, _) = h.run_json(&["compile", "--scope", "global", "--target", "claude-code"]);
+    assert_eq!(code, 0);
+    assert_eq!(stub_comp["ok"], true);
+    assert!(stub_comp["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap_or("").contains("lib trust")));
+
+    let claude_scene_dir = h.user_home.join(".claude/skills/scene-frontend-dev");
+    let claude_scene_md = claude_scene_dir.join("SKILL.md");
+    let claude_stub_dir = h.user_home.join(".claude/skills/playwright-runner");
+    let claude_stub_md = claude_stub_dir.join("SKILL.md");
+
+    assert!(claude_stub_md.is_file());
+    let stub_md_text = fs::read_to_string(&claude_stub_md).unwrap();
+    assert!(stub_md_text.contains("Via scene-frontend-dev"));
+    assert!(stub_md_text.contains("allowed-tools:"));
+    assert!(stub_md_text.contains("context: fork"));
+    assert!(claude_stub_dir.join("scripts/run.sh").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(claude_stub_dir.join("scripts/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "Tier 0-Stub must preserve +x on scripts");
+    }
+    let stub_manifest: Value = serde_json::from_str(
+        &fs::read_to_string(claude_stub_dir.join(".skillscene-managed.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stub_manifest["tier"], "tier0_stub");
+
+    // Central store SKILL.md MUST remain byte-for-byte untouched!
     assert_eq!(
-        h.run_json(&["scene", "add-skill", "frontend-dev", "playwright-runner"])
-            .0,
+        fs::read_to_string(&store_script_md_path).unwrap(),
+        original_store_script_md
+    );
+
+    // Scene SKILL.md marks `[Native Stub]` and MUST NOT copy stub into `references/`
+    let scene_md_text = fs::read_to_string(&claude_scene_md).unwrap();
+    assert!(scene_md_text.contains("[Native Stub]"));
+    assert!(claude_scene_dir.join("references/pure-css/guide.md").is_file());
+    assert!(!claude_scene_dir.join("references/playwright-runner").exists());
+
+    // 2d. `status`, `doctor`, and `audit` accurately report `tier0_stub` & `trusted == false`
+    let (code, st_untrusted, _) = h.run_json(&["status", "--scope", "global"]);
+    assert_eq!(code, 0);
+    assert_eq!(st_untrusted["data"]["global"]["tier0_stub_count"], 1);
+    assert_eq!(
+        st_untrusted["data"]["global"]["declared_stubs"][0]["trusted"],
+        false
+    );
+    assert_eq!(
+        st_untrusted["data"]["global"]["host_budgets"][0]["tier0_stub_count"],
+        1
+    );
+
+    let (code, doc_untrusted, _) = h.run_json(&["doctor"]);
+    assert_eq!(code, 0);
+    let doc_findings = doc_untrusted["data"]["findings"].as_array().unwrap();
+    assert!(doc_findings
+        .iter()
+        .any(|f| f["category"] == "unreviewed_script_stub" && f["severity"] == "warning"));
+    assert!(!doc_findings
+        .iter()
+        .any(|f| f["code"] == "E_CAPABILITY_VIOLATION"));
+
+    let (code, aud_untrusted, _) = h.run_json(&["audit", "--days", "30"]);
+    assert_eq!(code, 0);
+    assert_eq!(aud_untrusted["data"]["tier0_tier1_static"]["tier0_stub_count"], 1);
+    assert_eq!(
+        aud_untrusted["data"]["tier0_tier1_static"]["unreviewed_stub_script_count"],
+        1
+    );
+    let stub_audit_item = aud_untrusted["data"]["tier0_tier1_static"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["tier"] == "tier0_stub" && i["id"] == "playwright-runner")
+        .expect("tier0_stub item in audit");
+    assert_eq!(stub_audit_item["trusted"], false);
+
+    // 2e. `lib trust playwright-runner` clears unreviewed warning; script modification invalidates trust!
+    let (code, trusted_res, _) = h.run_json(&["lib", "trust", "playwright-runner"]);
+    assert_eq!(code, 0);
+    assert_eq!(trusted_res["data"]["effective_risk_level"], "scripts_reviewed");
+
+    let (code, doc_trusted, _) = h.run_json(&["doctor"]);
+    assert_eq!(code, 0);
+    assert!(!doc_trusted["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["category"] == "unreviewed_script_stub"));
+
+    let (code, aud_trusted, _) = h.run_json(&["audit", "--days", "30"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        aud_trusted["data"]["tier0_tier1_static"]["unreviewed_stub_script_count"],
         0
     );
+    let stub_trusted_item = aud_trusted["data"]["tier0_tier1_static"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["tier"] == "tier0_stub" && i["id"] == "playwright-runner")
+        .unwrap();
+    assert_eq!(stub_trusted_item["trusted"], true);
+
+    // Direct on-disk tampering inside central store MUST immediately invalidate trust in `lib list` (P0 guard)
+    let (code, trusted_before_tamper, _) = h.run_json(&["lib", "list", "--risk", "scripts_reviewed"]);
+    assert_eq!(code, 0);
+    assert!(trusted_before_tamper["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "playwright-runner" && s["trusted"] == true));
+    let trusted_sha = trusted_res["data"]["trusted_sha256"].as_str().unwrap().to_string();
+
+    let store_script_path = h.ss_home.join("store/playwright-runner/scripts/run.sh");
+    let orig_store_script = fs::read_to_string(&store_script_path).unwrap();
+    fs::write(&store_script_path, format!("{orig_store_script}# tampered\n")).unwrap();
+
+    let (code, after_tamper_list, _) = h.run_json(&["lib", "list", "--risk", "scripts_unreviewed"]);
+    assert_eq!(code, 0);
+    let tampered_rec = after_tamper_list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "playwright-runner")
+        .expect("tampered skill must appear under --risk scripts_unreviewed");
+    assert_eq!(tampered_rec["trusted"], false);
+    assert!(tampered_rec["trusted_at"].is_null());
+    assert_eq!(tampered_rec["risk_level"], "scripts_unreviewed");
+    assert_ne!(tampered_rec["content_sha256"].as_str().unwrap(), trusted_sha);
+
+    // Restore original store script before testing upstream `lib update` revocation
+    fs::write(&store_script_path, orig_store_script).unwrap();
+
+    // Modify upstream script and run `lib update` -> trust MUST automatically revoke
+    fs::write(
+        script_src.join("scripts/run.sh"),
+        "#!/bin/sh\necho playwright-v2\n",
+    )
+    .unwrap();
+    let (code, upd, _) = h.run_json(&["lib", "update", "playwright-runner"]);
+    assert_eq!(code, 0);
+    assert_eq!(upd["data"]["changed"], true);
+    let (code, listed, _) = h.run_json(&["lib", "list"]);
+    assert_eq!(code, 0);
+    let pw_rec = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "playwright-runner")
+        .unwrap();
+    assert_eq!(pw_rec["trusted"], false);
+    assert_eq!(pw_rec["risk_level"], "scripts_unreviewed");
+
+    // Re-trust then explicitly `lib untrust`
+    assert_eq!(h.run_json(&["lib", "trust", "playwright-runner"]).0, 0);
+    let (code, untrusted, _) = h.run_json(&["lib", "untrust", "playwright-runner"]);
+    assert_eq!(code, 0);
+    assert_eq!(untrusted["data"]["was_trusted"], true);
+    assert_eq!(untrusted["data"]["effective_risk_level"], "scripts_unreviewed");
+
+    // 2f. Explicit `--mount inline` on a scripted skill STILL hard-blocks with `E_CAPABILITY_VIOLATION`
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "add-skill",
+            "frontend-dev",
+            "playwright-runner",
+            "--mount",
+            "inline"
+        ])
+        .0,
+        0
+    );
+    let (code, doc_inline, _) = h.run_json(&["doctor"]);
+    assert_eq!(code, 0);
+    assert!(doc_inline["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["code"] == "E_CAPABILITY_VIOLATION" && f["severity"] == "error"));
 
     let (code, cap_err, _) = h.run_json(&["compile", "--scope", "global", "--target", "claude-code"]);
     assert_ne!(code, 0);
@@ -453,17 +677,15 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
     assert_eq!(code, 0);
     assert_eq!(promoted["data"]["removed_from_scenes"][0], "frontend-dev");
 
-    // 4. Now compile succeeds
+    // 4. Now compile succeeds with full Tier 0 + pure-knowledge Tier 1
     let (code, comp1, _) = h.run_json(&["compile", "--scope", "global", "--target", "claude-code"]);
     assert_eq!(code, 0);
     assert_eq!(comp1["ok"], true);
-
-    let claude_scene_md = h.user_home.join(".claude/skills/scene-frontend-dev/SKILL.md");
     assert!(claude_scene_md.is_file());
-    assert!(h
-        .user_home
-        .join(".claude/skills/playwright-runner/SKILL.md")
-        .is_file());
+    assert!(claude_stub_md.is_file());
+    assert!(!fs::read_to_string(&claude_stub_md)
+        .unwrap()
+        .contains("Via scene-frontend-dev"));
 
     // 5. `compile --check` passes when in sync
     let (code, chk_ok, _) = h.run_json(&[
@@ -550,6 +772,18 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
     let restored_md = fs::read_to_string(&claude_scene_md).unwrap();
     assert!(restored_md.contains("visual craft v1."));
     assert!(!restored_md.contains("visual craft v2."));
+
+    // 9. `scene delete` removes scene cleanly and records snapshot
+    let (code, deleted, _) = h.run_json(&["scene", "delete", "frontend-dev"]);
+    assert_eq!(code, 0);
+    assert_eq!(deleted["data"]["scene_id"], "frontend-dev");
+    assert!(deleted["data"]["snapshot_id"].as_str().is_some());
+    assert_eq!(
+        h.run_json(&["compile", "--scope", "global", "--target", "claude-code"])
+            .0,
+        0
+    );
+    assert!(!claude_scene_dir.exists());
 }
 
 /// Playbook 4: Tier 2 `find` (FTS5 + Chinese fallback) + `load` + `load --resource` (with `../` guard)

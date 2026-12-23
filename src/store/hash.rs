@@ -8,6 +8,16 @@ use crate::error::{AppError, Result};
 
 pub const DEFAULT_HASH_EXCLUDES: &[&str] = &[".git", ".DS_Store"];
 
+/// Generates a cryptographically secure 32-byte (64-hex-character) CSRF token
+/// backed directly by the OS CSPRNG via `getrandom`.
+pub fn generate_csrf_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| {
+        AppError::internal(format!("Failed to generate OS random CSRF token: {err}"))
+    })?;
+    Ok(hex::encode(bytes))
+}
+
 /// Computes `"sha256:<hex>"` for an arbitrary byte slice.
 pub fn hash_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -161,5 +171,15 @@ mod tests {
         fs::write(dir_b.path().join("references/a.md"), "beta").unwrap();
         let h_c = hash_directory(dir_b.path()).unwrap();
         assert_ne!(h_a, h_c);
+    }
+
+    #[test]
+    fn generates_distinct_64_hex_csrf_tokens() {
+        let t1 = generate_csrf_token().unwrap();
+        let t2 = generate_csrf_token().unwrap();
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
     }
 }

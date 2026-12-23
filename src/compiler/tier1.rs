@@ -6,11 +6,14 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::adapters::{DeployScope, ResolvedTargetDir};
-use crate::compiler::planner::{PlannedScene, PlannedSceneMember};
+use crate::compiler::planner::{
+    PlannedScene, PlannedSceneMember, PlannedTier0Stub, ResolvedMountMode,
+};
 use crate::error::{AppError, Result};
 use crate::schema::{
     find_skill_md_file, parse_skill_md_lenient, BudgetGuard, ToolTarget, TriggerMode,
 };
+use crate::store::copy_skill_dir_safely;
 use crate::store::hash::hash_directory_with_excludes;
 
 pub const COMPILER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -83,6 +86,20 @@ impl PathRewriteTarget {
         format!("{}guide.md", self.sub_skill_prefix(sub_skill_id))
     }
 
+    /// Resolves the top-level native `SKILL.md` path for a Tier 0-Stub or Tier 0 Direct skill.
+    pub fn native_skill_md_path(&self, skill_id: &str) -> String {
+        match self {
+            Self::ClaudeSkillDir => format!("${{CLAUDE_SKILL_DIR}}/../{skill_id}/SKILL.md"),
+            Self::ProjectRelative { rel_skills_dir, .. } => {
+                format!("{rel_skills_dir}/{skill_id}/SKILL.md")
+            }
+            Self::GlobalRelative { abs_scene_dir } => abs_scene_dir
+                .parent()
+                .map(|p| p.join(skill_id).join("SKILL.md").to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("../{skill_id}/SKILL.md")),
+        }
+    }
+
     pub fn sub_skill_root_display(&self, sub_skill_id: &str) -> String {
         match self {
             Self::ClaudeSkillDir => format!("`${{CLAUDE_SKILL_DIR}}/references/{sub_skill_id}/`"),
@@ -101,6 +118,175 @@ impl PathRewriteTarget {
             ),
         }
     }
+}
+
+/// Metadata produced when materializing a Tier 0-Stub copy into a staging directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializedStub {
+    pub skill_id: String,
+    pub artifact_name: String,
+    pub stub_description: String,
+    pub referenced_by_scenes: Vec<String>,
+    pub compiled_hash: String,
+    pub full_dir_hash: String,
+    pub filtered_symlinks: Vec<String>,
+}
+
+/// Rewrites ONLY the YAML frontmatter `description` field of a `SKILL.md` document to `stub_description`,
+/// preserving 100% of all other frontmatter fields (`name`, `allowed-tools`, `disallowed-tools`,
+/// `context`, `hooks`, `paths`, `globs`, `extra`, comments) and the exact Markdown body byte-for-byte.
+pub fn rewrite_stub_frontmatter_description(
+    raw_skill_md: &str,
+    skill_id: &str,
+    stub_description: &str,
+) -> String {
+    let had_bom = raw_skill_md.starts_with('\u{feff}');
+    let stripped = raw_skill_md.strip_prefix('\u{feff}').unwrap_or(raw_skill_md);
+    let normalized = stripped.replace("\r\n", "\n");
+    let desc_line = format!("description: {}", render_yaml_scalar(stub_description));
+
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    if lines.first().map(|l| l.trim()) == Some("---") {
+        if let Some(close_idx) = lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, l)| matches!(l.trim(), "---" | "..."))
+            .map(|(idx, _)| idx)
+        {
+            let fm_lines = &lines[1..close_idx];
+            let mut new_fm: Vec<String> = Vec::with_capacity(fm_lines.len() + 1);
+            let mut replaced = false;
+            let mut i = 0usize;
+
+            while i < fm_lines.len() {
+                let line = fm_lines[i];
+                let is_top_level_desc = !line.starts_with(' ')
+                    && !line.starts_with('\t')
+                    && line
+                        .strip_prefix("description")
+                        .is_some_and(|rest| rest.trim_start().starts_with(':'));
+                if is_top_level_desc {
+                    if !replaced {
+                        new_fm.push(desc_line.clone());
+                        replaced = true;
+                    }
+                    i += 1;
+                    // Skip any indented continuation lines (or blank lines inside a block scalar)
+                    while i < fm_lines.len() {
+                        let next = fm_lines[i];
+                        if next.starts_with(' ') || next.starts_with('\t') {
+                            i += 1;
+                        } else if next.trim().is_empty() {
+                            // Only consume blank lines if followed by another indented continuation line
+                            let lookahead_indented = fm_lines[i + 1..]
+                                .iter()
+                                .find(|l| !l.trim().is_empty())
+                                .is_some_and(|l| l.starts_with(' ') || l.starts_with('\t'));
+                            if lookahead_indented {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                new_fm.push(line.to_string());
+                i += 1;
+            }
+
+            if !replaced {
+                new_fm.push(desc_line);
+            }
+
+            let mut out = String::with_capacity(raw_skill_md.len() + 64);
+            if had_bom {
+                out.push('\u{feff}');
+            }
+            out.push_str(lines[0]);
+            out.push('\n');
+            for l in &new_fm {
+                out.push_str(l);
+                out.push('\n');
+            }
+            out.push_str(lines[close_idx]);
+            if close_idx + 1 < lines.len() {
+                out.push('\n');
+                out.push_str(&lines[close_idx + 1..].join("\n"));
+            } else if normalized.ends_with('\n') {
+                out.push('\n');
+            }
+            return out;
+        }
+    }
+
+    // No frontmatter existed originally: synthesize minimal valid frontmatter
+    let mut out = String::with_capacity(raw_skill_md.len() + 128);
+    if had_bom {
+        out.push('\u{feff}');
+    }
+    out.push_str("---\n");
+    out.push_str(&format!("name: {}\n", render_yaml_scalar(skill_id)));
+    out.push_str(&desc_line);
+    out.push_str("\n---\n\n");
+    out.push_str(&normalized);
+    out
+}
+
+/// Physically materializes a Tier 0-Stub copy into `staging_dir`:
+/// - Copies all source files safely (filtering `.git` & escaping symlinks, preserving script `+x` bits).
+/// - Rewrites ONLY the copy's `SKILL.md` frontmatter `description` to `"Via scene-..."`.
+/// - Preserves 100% of `name`, `allowed-tools`, `disallowed-tools`, `context: fork`, `hooks`,
+///   `paths`, `globs`, `extra`, Markdown body, `scripts/`, and `agents/openai.yaml`.
+/// - Stamps `.skillscene-managed.json` with `tier: "tier0_stub"`.
+pub fn materialize_tier0_stub_into(
+    staging_dir: &Path,
+    stub: &PlannedTier0Stub,
+) -> Result<MaterializedStub> {
+    fs::create_dir_all(staging_dir)?;
+    let copy_report = copy_skill_dir_safely(&stub.source_dir, staging_dir)?;
+
+    let skill_md_path = find_skill_md_file(staging_dir).ok_or_else(|| {
+        AppError::not_found(format!(
+            "Tier 0-Stub source '{}' missing SKILL.md",
+            stub.source_dir.display()
+        ))
+    })?;
+    let raw_md = fs::read_to_string(&skill_md_path)?;
+    let rewritten =
+        rewrite_stub_frontmatter_description(&raw_md, &stub.skill_id, &stub.stub_description);
+    fs::write(&skill_md_path, rewritten)?;
+
+    let compiled_hash =
+        hash_directory_with_excludes(staging_dir, &[".git", ".DS_Store", MANAGED_MANIFEST_FILE])?;
+
+    let mut member_hashes = BTreeMap::new();
+    member_hashes.insert(stub.skill_id.clone(), stub.content_sha256.clone());
+
+    let manifest = ManagedManifest {
+        compiler_version: COMPILER_VERSION.to_string(),
+        tier: "tier0_stub".to_string(),
+        scene_id: stub.referenced_by_scenes.join(","),
+        compiled_hash: compiled_hash.clone(),
+        member_hashes,
+    };
+    let manifest_json = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
+    fs::write(staging_dir.join(MANAGED_MANIFEST_FILE), manifest_json)?;
+
+    let full_dir_hash = hash_directory_with_excludes(staging_dir, &[".git", ".DS_Store"])?;
+
+    Ok(MaterializedStub {
+        skill_id: stub.skill_id.clone(),
+        artifact_name: stub.artifact_name.clone(),
+        stub_description: stub.stub_description.clone(),
+        referenced_by_scenes: stub.referenced_by_scenes.clone(),
+        compiled_hash,
+        full_dir_hash,
+        filtered_symlinks: copy_report.filtered_symlinks,
+    })
 }
 
 /// Metadata produced when materializing a Tier 1 scene package into a staging directory.
@@ -632,8 +818,8 @@ pub fn render_scene_entry_skill_md(
     if scene.members.is_empty() {
         body.push_str("_No sub-skills declared in this scene._\n");
     } else {
-        body.push_str("| Sub-Skill | Role | When to Read | Guide Path | Notes |\n");
-        body.push_str("| :--- | :--- | :--- | :--- | :--- |\n");
+        body.push_str("| Sub-Skill | Mount | Role | When to Read | Invocation / Path | Notes |\n");
+        body.push_str("| :--- | :--- | :--- | :--- | :--- | :--- |\n");
         for m in &scene.members {
             let role = m
                 .role
@@ -653,7 +839,28 @@ pub fn render_scene_entry_skill_md(
                         escape_md_cell(&m.analysis.description)
                     }
                 });
-            let guide_path = rewrite_target.guide_path(&m.skill_id);
+            let (mount_label, invocation_cell) = match m.resolved_mount {
+                ResolvedMountMode::Inline => (
+                    "`Inline`",
+                    format!("`{}`", rewrite_target.guide_path(&m.skill_id)),
+                ),
+                ResolvedMountMode::Stub => (
+                    "`[Native Stub]`",
+                    format!(
+                        "Activate native skill `{}` (fallback: read `{}`)",
+                        m.skill_id,
+                        rewrite_target.native_skill_md_path(&m.skill_id)
+                    ),
+                ),
+                ResolvedMountMode::DirectReference => (
+                    "`[Native Direct]`",
+                    format!(
+                        "Activate native skill `{}` (fallback: read `{}`)",
+                        m.skill_id,
+                        rewrite_target.native_skill_md_path(&m.skill_id)
+                    ),
+                ),
+            };
             let note = m
                 .note
                 .as_deref()
@@ -661,8 +868,8 @@ pub fn render_scene_entry_skill_md(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "-".to_string());
             body.push_str(&format!(
-                "| `{}` | {} | {} | `{}` | {} |\n",
-                m.skill_id, role, when, guide_path, note
+                "| `{}` | {} | {} | {} | {} | {} |\n",
+                m.skill_id, mount_label, role, when, invocation_cell, note
             ));
         }
     }
@@ -670,8 +877,9 @@ pub fn render_scene_entry_skill_md(
     body.push_str("\n## Execution Steps\n");
     body.push_str("1. Confirm the request matches this scene and is NOT excluded by **Not For**.\n");
     body.push_str("2. Select the relevant sub-skill row(s) from the routing table.\n");
-    body.push_str("3. Read each selected `Guide Path` (`guide.md`) in full before taking action.\n");
-    body.push_str("4. Load deeper references listed under each `Sub-skill Root` only on demand.\n");
+    body.push_str("3. For `Inline` rows, read each selected `guide.md` in full before taking action.\n");
+    body.push_str("4. For `[Native Stub]` / `[Native Direct]` rows, activate the host's native skill by name (preserves scripts, permissions, and forked execution); fall back to reading its listed `SKILL.md` only if native activation is unavailable.\n");
+    body.push_str("5. Load deeper references listed under each `Sub-skill Root` only on demand.\n");
 
     let body_bytes = body.len();
     let max_body_bytes = budget_guard.max_scene_body_kb * BYTES_PER_SCENE_BODY_KB;
@@ -733,9 +941,12 @@ pub fn materialize_scene_into(
     let mut all_filtered_symlinks = Vec::new();
 
     for member in &scene.members {
-        let (rewrites, filtered) = materialize_member(staging_dir, member, rewrite_target)?;
-        total_rewrites += rewrites;
-        all_filtered_symlinks.extend(filtered);
+        // NEVER copy Stub or DirectReference members into scene `references/`!
+        if member.resolved_mount == ResolvedMountMode::Inline {
+            let (rewrites, filtered) = materialize_member(staging_dir, member, rewrite_target)?;
+            total_rewrites += rewrites;
+            all_filtered_symlinks.extend(filtered);
+        }
         member_hashes.insert(member.skill_id.clone(), member.content_sha256.clone());
     }
 
@@ -836,6 +1047,9 @@ See [Hooks](./references/hooks.md) and edit `./src/App.tsx`.
             source_dir: src.clone(),
             analysis,
             content_sha256: hash_directory(&src).unwrap(),
+            requested_mount: crate::schema::SceneMountMode::Auto,
+            resolved_mount: ResolvedMountMode::Inline,
+            trusted: false,
             role: Some("core".to_string()),
             use_when: Some("Writing React components".to_string()),
             note: Some("Use React 19 patterns".to_string()),
@@ -933,6 +1147,9 @@ See [Hooks](./references/hooks.md) and edit `./src/App.tsx`.
                 source_dir: src.clone(),
                 analysis: analysis.clone(),
                 content_sha256: hash.clone(),
+                requested_mount: crate::schema::SceneMountMode::Auto,
+                resolved_mount: ResolvedMountMode::Inline,
+                trusted: false,
                 role: Some("core".to_string()),
                 use_when: Some("A".repeat(2000)),
                 note: None,
@@ -958,5 +1175,127 @@ See [Hooks](./references/hooks.md) and edit `./src/App.tsx`.
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::E_BUDGET_EXCEEDED);
+    }
+
+    #[test]
+    fn materialize_tier0_stub_rewrites_only_description_preserves_native_fields_and_leaves_source_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("store/deploy-helper");
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::create_dir_all(src.join("agents")).unwrap();
+
+        let original_skill_md = r#"---
+name: deploy-helper
+description: >-
+  Full multi-line deployment helper description.
+  Triggers on production releases and staging rollouts.
+allowed-tools: Bash(npm *) Read
+disallowed-tools:
+  - Write
+context: fork
+hooks:
+  PreToolUse:
+    - matcher: Bash
+paths:
+  - "deploy/**/*.yaml"
+globs: "*.yaml"
+disable-model-invocation: true
+argument-hint: "[env]"
+---
+# Deploy Helper
+
+Run `scripts/deploy.sh` carefully!
+"#;
+        fs::write(src.join("SKILL.md"), original_skill_md).unwrap();
+        fs::write(src.join("scripts/deploy.sh"), "#!/bin/sh\necho deploy\n").unwrap();
+        fs::write(
+            src.join("agents/openai.yaml"),
+            "policy:\n  allow_implicit_invocation: false\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                src.join("scripts/deploy.sh"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+
+        let analysis = scan_skill_dir(&src).unwrap();
+        let src_hash = hash_directory(&src).unwrap();
+        let stub = PlannedTier0Stub {
+            artifact_name: "deploy-helper".to_string(),
+            skill_id: "deploy-helper".to_string(),
+            source_dir: src.clone(),
+            analysis,
+            content_sha256: src_hash,
+            trusted: false,
+            referenced_by_scenes: vec!["ops".to_string(), "release".to_string()],
+            stub_description: "Via scene-ops, scene-release".to_string(),
+        };
+
+        let staging = tmp.path().join("out/deploy-helper");
+        let mat = materialize_tier0_stub_into(&staging, &stub).unwrap();
+
+        // Central store source MUST remain 100% untouched
+        assert_eq!(fs::read_to_string(src.join("SKILL.md")).unwrap(), original_skill_md);
+
+        // Copy SKILL.md has rewritten description while preserving EVERY other field & body
+        let copy_md = fs::read_to_string(staging.join("SKILL.md")).unwrap();
+        let parsed = crate::schema::parse_skill_md(&copy_md).unwrap();
+        assert_eq!(parsed.frontmatter.name.as_deref(), Some("deploy-helper"));
+        assert_eq!(
+            parsed.frontmatter.description.as_deref(),
+            Some("Via scene-ops, scene-release")
+        );
+        assert_eq!(
+            parsed.frontmatter.allowed_tools,
+            Some(vec!["Bash(npm".to_string(), "*)".to_string(), "Read".to_string()])
+        );
+        assert_eq!(
+            parsed.frontmatter.disallowed_tools,
+            Some(vec!["Write".to_string()])
+        );
+        assert_eq!(parsed.frontmatter.context.as_deref(), Some("fork"));
+        assert!(parsed.frontmatter.hooks.is_some());
+        assert_eq!(
+            parsed.frontmatter.paths,
+            Some(vec!["deploy/**/*.yaml".to_string()])
+        );
+        assert_eq!(parsed.frontmatter.globs, Some(vec!["*.yaml".to_string()]));
+        assert!(parsed.frontmatter.disable_model_invocation);
+        assert_eq!(
+            parsed
+                .frontmatter
+                .extra
+                .get("argument-hint")
+                .and_then(|v| v.as_str()),
+            Some("[env]")
+        );
+        assert!(parsed.body.contains("Run `scripts/deploy.sh` carefully!"));
+
+        // Supporting files + script executable permission + managed manifest preserved
+        assert!(staging.join("scripts/deploy.sh").is_file());
+        assert!(staging.join("agents/openai.yaml").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(staging.join("scripts/deploy.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "script +x permission bit must be preserved");
+        }
+
+        let manifest: ManagedManifest = serde_json::from_str(
+            &fs::read_to_string(staging.join(MANAGED_MANIFEST_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.tier, "tier0_stub");
+        assert_eq!(manifest.scene_id, "ops,release");
+        assert_eq!(manifest.compiled_hash, mat.compiled_hash);
     }
 }

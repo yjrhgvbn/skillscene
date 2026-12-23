@@ -24,11 +24,17 @@ use crate::compiler::agents_md::{
 use crate::compiler::git_exclude::{sync_git_exclude, GitExcludeResult};
 use crate::compiler::planner::{
     build_compile_plan, build_lockfile_from_plan, CompileScope, PlanRequest, PlannedDirectSkill,
-    PlannedScene, ScopePlan,
+    PlannedScene, PlannedTier0Stub, ResolvedMountMode, ScopePlan,
 };
-use crate::compiler::tier1::{materialize_scene_into, PathRewriteTarget};
+use crate::compiler::tier1::{
+    materialize_scene_into, materialize_tier0_stub_into, render_scene_entry_skill_md,
+    PathRewriteTarget, BYTES_PER_SCENE_BODY_KB,
+};
 use crate::error::{AppError, Result};
-use crate::schema::{GitStrategy, Lockfile, ProjectConfig, ToolTarget};
+use crate::schema::{
+    GitStrategy, Lockfile, ProjectConfig, RiskLevel, SceneMountMode, SkillCapability, ToolTarget,
+    TriggerMode,
+};
 use crate::store::{
     create_snapshot, hash_directory, CreateSnapshotRequest, DeploymentRecord, KeptCopyRef,
     ProcessLock, SkillScenePaths, StateDb,
@@ -42,11 +48,13 @@ pub use git_exclude::{
 };
 pub use planner::{
     build_compile_plan as plan_compile, build_lockfile_from_plan as lockfile_from_plan,
-    CompilePlan, PlannedSceneMember, PlannedSkillSource,
+    format_stub_description, CompilePlan, PlannedSceneMember, PlannedSkillSource,
+    PlannedTier0Stub as CompilerPlannedTier0Stub, ResolvedMountMode as SceneResolvedMountMode,
 };
 pub use tier1::{
-    ManagedManifest, MaterializedScene, PathRewriteTarget as Tier1PathRewriteTarget,
-    COMPILER_VERSION, MANAGED_MANIFEST_FILE,
+    materialize_tier0_stub_into as build_tier0_stub_into, rewrite_stub_frontmatter_description,
+    ManagedManifest, MaterializedScene, MaterializedStub,
+    PathRewriteTarget as Tier1PathRewriteTarget, COMPILER_VERSION, MANAGED_MANIFEST_FILE,
 };
 
 /// Options controlling `compile(...)`.
@@ -141,6 +149,58 @@ pub struct CleanReport {
     pub warnings: Vec<String>,
 }
 
+/// Member summary included in `ScenePreview` for CLI/Web UI inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenePreviewMember {
+    pub skill_id: String,
+    pub requested_mount: SceneMountMode,
+    pub resolved_mount: ResolvedMountMode,
+    pub capabilities: Vec<SkillCapability>,
+    pub risk_level: RiskLevel,
+    pub trusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_when: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stub_description: Option<String>,
+}
+
+/// Real-time read-only compilation preview of a single Tier 1 scene (shared by CLI & Web UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenePreview {
+    pub scene_id: String,
+    pub artifact_name: String,
+    pub scope: DeployScope,
+    pub target: ToolTarget,
+    pub trigger_mode: TriggerMode,
+    pub description: String,
+    pub description_chars: usize,
+    pub description_bytes: usize,
+    pub codex_warn_bytes: usize,
+    pub rendered_skill_md: String,
+    pub entry_body_bytes: usize,
+    pub max_body_bytes: usize,
+    pub members: Vec<ScenePreviewMember>,
+    pub inline_count: usize,
+    pub stub_count: usize,
+    pub direct_ref_count: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Parameters for `preview_scene(...)`.
+#[derive(Debug, Clone)]
+pub struct ScenePreviewRequest<'a> {
+    pub scene_id: &'a str,
+    pub scope: CompileScope,
+    pub project_root: Option<&'a Path>,
+    pub user_home: &'a Path,
+    pub target: Option<ToolTarget>,
+    pub allow_downgrade: bool,
+}
+
 type ArtifactGroupKey = (String, String, PathBuf, String);
 type CleanGroupMap = std::collections::BTreeMap<ArtifactGroupKey, Vec<(DeployScope, DeploymentRecord)>>;
 
@@ -159,6 +219,7 @@ struct PreparedWrite<'a> {
     expected_source: Option<PathBuf>,
     expected_hash: String,
     direct_skill: Option<&'a PlannedDirectSkill>,
+    tier0_stub: Option<&'a PlannedTier0Stub>,
     scene: Option<&'a PlannedScene>,
     rewrite_target: Option<PathRewriteTarget>,
     budget_guard: crate::schema::BudgetGuard,
@@ -276,6 +337,68 @@ fn prepare_scope_writes<'a>(
                 expected_source: Some(source_dir.to_path_buf()),
                 expected_hash: direct.content_sha256.clone(),
                 direct_skill: Some(direct),
+                tier0_stub: None,
+                scene: None,
+                rewrite_target: None,
+                budget_guard: scope_plan.budget_guard.clone(),
+            });
+        }
+
+        // Tier 0-Stub silent native skills (ALWAYS physically materialized copy; preview first)
+        for stub in &scope_plan.tier0_stubs {
+            let target_path = resolved.skills_dir.join(&stub.artifact_name);
+            ensure_dst_not_inside_src(&stub.source_dir, &target_path)?;
+
+            let preview_target = preview_root
+                .join("stub")
+                .join(resolved.primary_tool.as_str())
+                .join(&stub.artifact_name);
+            let staging = SamePartitionStaging::create_beside(&preview_target, "stub-preview")?;
+            let materialized = materialize_tier0_stub_into(staging.path(), stub)?;
+            drop(staging);
+
+            if !materialized.filtered_symlinks.is_empty() {
+                warnings.push(format!(
+                    "Filtered {} escaping symlink(s) while materializing Tier 0-Stub '{}'",
+                    materialized.filtered_symlinks.len(),
+                    stub.skill_id
+                ));
+            }
+
+            let effective_mode = decide_sync_mode(&SyncModeContext {
+                tier: ArtifactTier::Tier0Stub,
+                target: resolved.primary_tool,
+                scope: scope_plan.scope,
+                configured_mode: scope_plan.sync_mode,
+                git_strategy: scope_plan.git_strategy,
+                strict_sandbox: scope_plan.strict_sandbox,
+                has_escaping_internal_symlinks: false,
+                is_windows: cfg!(windows),
+            });
+
+            let recorded =
+                find_recorded_deployment(existing_deployments, resolved, &stub.artifact_name);
+            let policy = build_replace_policy(recorded, opts.force);
+
+            for tool in &resolved.owner_tools {
+                planned_keys.insert((tool.as_str().to_string(), stub.artifact_name.clone()));
+            }
+
+            writes.push(PreparedWrite {
+                scope: scope_plan.scope,
+                project_root_str: project_root_str.clone(),
+                resolved,
+                artifact_name: stub.artifact_name.clone(),
+                target_path,
+                tier: ArtifactTier::Tier0Stub,
+                mode: effective_mode,
+                policy,
+                source_skill_id: Some(stub.skill_id.clone()),
+                scene_id: Some(stub.referenced_by_scenes.join(",")),
+                expected_source: None,
+                expected_hash: materialized.full_dir_hash,
+                direct_skill: None,
+                tier0_stub: Some(stub),
                 scene: None,
                 rewrite_target: None,
                 budget_guard: scope_plan.budget_guard.clone(),
@@ -335,6 +458,7 @@ fn prepare_scope_writes<'a>(
                 expected_source: None,
                 expected_hash: materialized.full_dir_hash,
                 direct_skill: None,
+                tier0_stub: None,
                 scene: Some(scene),
                 rewrite_target: Some(rewrite_target),
                 budget_guard: scope_plan.budget_guard.clone(),
@@ -461,6 +585,14 @@ fn collect_anchor_summaries(scope_plan: &ScopePlan) -> Vec<AnchorSceneSummary> {
         .collect()
 }
 
+fn expected_src_for_deployment(paths: &SkillScenePaths, dep: &DeploymentRecord) -> Option<PathBuf> {
+    if dep.tier == ArtifactTier::Tier0.as_str() {
+        dep.source_skill_id.as_deref().map(|id| paths.skill_dir(id))
+    } else {
+        None
+    }
+}
+
 fn collect_project_exclude_entries(
     scope_plan: &ScopePlan,
     agents_md_results: &[AgentsMdResult],
@@ -472,6 +604,9 @@ fn collect_project_exclude_entries(
         };
         for direct in &scope_plan.direct_skills {
             entries.push(format!("{rel_dir}/{}", direct.artifact_name));
+        }
+        for stub in &scope_plan.tier0_stubs {
+            entries.push(format!("{rel_dir}/{}", stub.artifact_name));
         }
         for scene in &scope_plan.scenes {
             entries.push(format!("{rel_dir}/{}", scene.artifact_name));
@@ -604,11 +739,7 @@ pub fn compile(
             }
         }
         if mutating {
-            let expected_src = stale
-                .record
-                .source_skill_id
-                .as_deref()
-                .map(|id| paths.skill_dir(id));
+            let expected_src = expected_src_for_deployment(paths, &stale.record);
             verify_replace_policy(&stale.target_path, expected_src.as_deref(), &stale.policy)?;
         }
     }
@@ -858,6 +989,32 @@ pub fn compile(
                     &w.policy,
                 )?
             }
+            ArtifactTier::Tier0Stub => {
+                let existing_state = inspect_target_state(&w.target_path, None)?;
+                let already_same = existing_state == TargetState::RealDir
+                    && hash_directory(&w.target_path)? == w.expected_hash;
+                if already_same {
+                    crate::adapters::SyncOutcome {
+                        mode: EffectiveSyncMode::Copy,
+                        action: "unchanged".to_string(),
+                        content_sha256: w.expected_hash.clone(),
+                        kept_copy: None,
+                        filtered_symlinks: Vec::new(),
+                    }
+                } else {
+                    let stub = w.tier0_stub.expect("tier0_stub must carry tier0_stub");
+                    let mut staging =
+                        SamePartitionStaging::create_beside(&w.target_path, "tier0-stub")?;
+                    materialize_tier0_stub_into(staging.path(), stub)?;
+                    commit_staged_dir(
+                        paths,
+                        &mut staging,
+                        &w.target_path,
+                        w.resolved.primary_tool.as_str(),
+                        &w.policy,
+                    )?
+                }
+            }
             ArtifactTier::Tier1 => {
                 let existing_state = inspect_target_state(&w.target_path, None)?;
                 let already_same = existing_state == TargetState::RealDir
@@ -962,11 +1119,7 @@ pub fn compile(
             EffectiveSyncMode::parse(&group[0].record.sync_mode).unwrap_or(EffectiveSyncMode::Copy);
         let content_sha256 = group[0].record.content_sha256.clone();
         let policy = group[0].policy.clone();
-        let expected_src = group[0]
-            .record
-            .source_skill_id
-            .as_deref()
-            .map(|id| paths.skill_dir(id));
+        let expected_src = expected_src_for_deployment(paths, &group[0].record);
         let owner_tools: Vec<ToolTarget> = group.iter().map(|s| s.tool).collect();
 
         for tool in &owner_tools {
@@ -1189,7 +1342,7 @@ pub fn clean(
                 .count();
             if remaining_other_owners == 0 {
                 let policy = build_replace_policy(Some(dep), opts.force);
-                let expected_src = dep.source_skill_id.as_deref().map(|id| paths.skill_dir(id));
+                let expected_src = expected_src_for_deployment(paths, dep);
                 verify_replace_policy(&target_path, expected_src.as_deref(), &policy)?;
             }
         }
@@ -1276,7 +1429,7 @@ pub fn clean(
         }
 
         let policy = build_replace_policy(Some(rep), opts.force);
-        let expected_src = rep.source_skill_id.as_deref().map(|id| paths.skill_dir(id));
+        let expected_src = expected_src_for_deployment(paths, rep);
         let outcome = remove_deployed_artifact(
             paths,
             &target_path,
@@ -1326,6 +1479,131 @@ pub fn clean(
         git_exclude: git_exclude_res,
         kept_copies,
         warnings,
+    })
+}
+
+/// Read-only real-time scene compilation preview (shared by CLI & Web UI).
+/// Uses the exact same planner + `render_scene_entry_skill_md` pipeline as `compile(...)`
+/// without touching any target directories or `StateDb`.
+pub fn preview_scene(
+    paths: &SkillScenePaths,
+    db: &StateDb,
+    req: &ScenePreviewRequest<'_>,
+) -> Result<ScenePreview> {
+    let target_filter = req.target.map(|t| vec![t]);
+    let plan = build_compile_plan(
+        paths,
+        db,
+        &PlanRequest {
+            scope: req.scope,
+            project_root: req.project_root,
+            user_home: req.user_home,
+            target_filter: target_filter.as_deref(),
+            allow_downgrade: req.allow_downgrade,
+        },
+    )?;
+
+    // Prefer project scope when present and contains the scene; otherwise fall back to global scope.
+    let (scope_plan, scene) = match (plan.project.as_ref(), plan.global.as_ref()) {
+        (Some(p), _) if p.scenes.iter().any(|s| s.scene_id == req.scene_id) => {
+            let sc = p
+                .scenes
+                .iter()
+                .find(|s| s.scene_id == req.scene_id)
+                .unwrap();
+            (p, sc)
+        }
+        (_, Some(g)) if g.scenes.iter().any(|s| s.scene_id == req.scene_id) => {
+            let sc = g
+                .scenes
+                .iter()
+                .find(|s| s.scene_id == req.scene_id)
+                .unwrap();
+            (g, sc)
+        }
+        _ => {
+            return Err(AppError::not_found(format!(
+                "Scene '{}' not found in requested scope ({})",
+                req.scene_id,
+                req.scope.as_str()
+            )));
+        }
+    };
+
+    let resolved = req
+        .target
+        .and_then(|t| {
+            scope_plan
+                .targets
+                .iter()
+                .find(|r| r.owner_tools.contains(&t) || r.primary_tool == t)
+        })
+        .or_else(|| scope_plan.targets.first())
+        .ok_or_else(|| AppError::invalid_config("No target host configured for scene preview"))?;
+
+    let target = req.target.unwrap_or(resolved.primary_tool);
+    let rewrite_target =
+        PathRewriteTarget::from_resolved(scope_plan.scope, resolved, &scene.artifact_name);
+
+    let (rendered_skill_md, entry_body_bytes) =
+        render_scene_entry_skill_md(scene, &rewrite_target, &scope_plan.budget_guard)?;
+
+    let mut stub_desc_by_skill = std::collections::BTreeMap::new();
+    for stub in &scope_plan.tier0_stubs {
+        stub_desc_by_skill.insert(stub.skill_id.as_str(), stub.stub_description.clone());
+    }
+
+    let mut inline_count = 0usize;
+    let mut stub_count = 0usize;
+    let mut direct_ref_count = 0usize;
+    let mut members = Vec::with_capacity(scene.members.len());
+
+    for m in &scene.members {
+        match m.resolved_mount {
+            ResolvedMountMode::Inline => inline_count += 1,
+            ResolvedMountMode::Stub => stub_count += 1,
+            ResolvedMountMode::DirectReference => direct_ref_count += 1,
+        }
+        let effective_risk = db
+            .effective_risk_level(&m.skill_id, m.analysis.risk_level, &m.content_sha256)
+            .unwrap_or(m.analysis.risk_level);
+        members.push(ScenePreviewMember {
+            skill_id: m.skill_id.clone(),
+            requested_mount: m.requested_mount,
+            resolved_mount: m.resolved_mount,
+            capabilities: m.analysis.capabilities.clone(),
+            risk_level: effective_risk,
+            trusted: m.trusted,
+            role: m.role.clone(),
+            use_when: m.use_when.clone(),
+            note: m.note.clone(),
+            stub_description: if m.resolved_mount == ResolvedMountMode::Stub {
+                stub_desc_by_skill.get(m.skill_id.as_str()).cloned()
+            } else {
+                None
+            },
+        });
+    }
+
+    let desc = scene.trigger.description.trim();
+    Ok(ScenePreview {
+        scene_id: scene.scene_id.clone(),
+        artifact_name: scene.artifact_name.clone(),
+        scope: scope_plan.scope,
+        target,
+        trigger_mode: scene.trigger.mode,
+        description: desc.to_string(),
+        description_chars: desc.chars().count(),
+        description_bytes: desc.len(),
+        codex_warn_bytes: scope_plan.budget_guard.codex_desc_warn_bytes,
+        rendered_skill_md,
+        entry_body_bytes,
+        max_body_bytes: scope_plan.budget_guard.max_scene_body_kb * BYTES_PER_SCENE_BODY_KB,
+        members,
+        inline_count,
+        stub_count,
+        direct_ref_count,
+        warnings: plan.warnings,
     })
 }
 
@@ -1950,5 +2228,234 @@ direct:
         );
         assert!(meta.is_dir());
         assert!(deployed.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn tier0_stub_end_to_end_compile_dedup_direct_precedence_preview_check_and_clean() {
+        let tmp = TempDir::new().unwrap();
+        let user_home = tmp.path().join("fake-home");
+        let ss_home = user_home.join(".skillscene");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["config", "user.email", "test@skillscene.dev"]);
+        run_git(&repo, &["config", "user.name", "SkillScene Test"]);
+
+        let paths = SkillScenePaths::from_home(&ss_home);
+        paths.ensure_layout().unwrap();
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        // 1. Pure knowledge skill (Inline)
+        seed_store_skill(&paths, "react-rules", false, Some("references/hooks.md"));
+
+        // 2. Elevated script + context:fork skill (auto -> Tier 0-Stub)
+        let fork_dir = paths.skill_dir("playwright-runner");
+        fs::create_dir_all(fork_dir.join("scripts")).unwrap();
+        let original_fork_md = "---\nname: playwright-runner\ndescription: Full original E2E description.\ncontext: fork\nallowed-tools: Bash(npx playwright *)\n---\n# Playwright Runner\n\nRun scripts/e2e.sh.\n";
+        fs::write(fork_dir.join("SKILL.md"), original_fork_md).unwrap();
+        fs::write(fork_dir.join("scripts/e2e.sh"), "#!/bin/sh\necho e2e\n").unwrap();
+
+        // 3. Skill mounted directly in Tier 0 AND referenced by scene -> DirectReference (NEVER overwritten by stub!)
+        let direct_dir = paths.skill_dir("git-workflow");
+        fs::create_dir_all(&direct_dir).unwrap();
+        let original_direct_md =
+            "---\nname: git-workflow\ndescription: Full Git workflow rules.\nallowed-tools: Bash(git *)\n---\n# Git\n";
+        fs::write(direct_dir.join("SKILL.md"), original_direct_md).unwrap();
+
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [claude-code, codex, antigravity]
+scenes:
+  frontend:
+    trigger:
+      mode: explicit
+      description: "Frontend craft & E2E verification."
+    skills:
+      - id: react-rules
+        use_when: "Writing React components"
+      - id: playwright-runner
+        use_when: "Running browser E2E checks"
+      - id: git-workflow
+        use_when: "Committing UI snapshots"
+  qa:
+    trigger:
+      mode: explicit
+      description: "QA automation suite."
+    skills:
+      - id: playwright-runner
+        use_when: "Running full regression E2E"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            repo.join(".skillscene.yaml"),
+            r#"
+version: 1
+project: web-app
+extends:
+  - global:frontend
+  - global:qa
+git_strategy: local-exclude
+targets: [claude-code, codex, antigravity]
+agents_md: off
+direct:
+  add:
+    - id: git-workflow
+"#,
+        )
+        .unwrap();
+
+        // Preview scene BEFORE compile -> must match compiled output byte-for-byte
+        let preview = preview_scene(
+            &paths,
+            &db,
+            &ScenePreviewRequest {
+                scene_id: "frontend",
+                scope: CompileScope::Project,
+                project_root: Some(&repo),
+                user_home: &user_home,
+                target: Some(ToolTarget::Codex),
+                allow_downgrade: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.inline_count, 1);
+        assert_eq!(preview.stub_count, 1);
+        assert_eq!(preview.direct_ref_count, 1);
+        assert!(preview.rendered_skill_md.contains("`[Native Stub]`"));
+        assert!(preview.rendered_skill_md.contains("`[Native Direct]`"));
+        assert!(preview.rendered_skill_md.contains("`Inline`"));
+        let stub_preview_member = preview
+            .members
+            .iter()
+            .find(|m| m.skill_id == "playwright-runner")
+            .unwrap();
+        assert_eq!(
+            stub_preview_member.stub_description.as_deref(),
+            Some("Via scene-frontend, scene-qa")
+        );
+
+        // Compile project scope with --shared
+        let res = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Project,
+                project_root: Some(repo.clone()),
+                user_home: user_home.clone(),
+                targets: None,
+                dry_run: false,
+                check: false,
+                force: false,
+                shared: true,
+                allow_downgrade: false,
+                write_lockfile: true,
+            },
+        )
+        .unwrap();
+        assert!(res.in_sync);
+
+        // 1. Central store source is 100% untouched
+        assert_eq!(
+            fs::read_to_string(fork_dir.join("SKILL.md")).unwrap(),
+            original_fork_md
+        );
+
+        // 2. Top-level Tier 0-Stub materialized as physical Copy (NOT symlink) in both `.claude/skills` and `.agents/skills`
+        for base in [repo.join(".claude/skills"), repo.join(".agents/skills")] {
+            let stub_dir = base.join("playwright-runner");
+            let meta = fs::symlink_metadata(&stub_dir).unwrap();
+            assert!(!meta.file_type().is_symlink(), "Tier 0-Stub must be Copy");
+            assert!(stub_dir.join("scripts/e2e.sh").is_file());
+
+            let stub_md = fs::read_to_string(stub_dir.join("SKILL.md")).unwrap();
+            let parsed = crate::schema::parse_skill_md(&stub_md).unwrap();
+            assert_eq!(
+                parsed.frontmatter.description.as_deref(),
+                Some("Via scene-frontend, scene-qa")
+            );
+            assert_eq!(parsed.frontmatter.context.as_deref(), Some("fork"));
+            assert!(parsed.frontmatter.allowed_tools.is_some());
+
+            let manifest: ManagedManifest = serde_json::from_str(
+                &fs::read_to_string(stub_dir.join(MANAGED_MANIFEST_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest.tier, "tier0_stub");
+
+            // Stub and DirectReference members MUST NOT be copied into scene `references/`!
+            let scene_refs = base.join("scene-frontend/references");
+            assert!(scene_refs.join("react-rules/guide.md").is_file());
+            assert!(!scene_refs.join("playwright-runner").exists());
+            assert!(!scene_refs.join("git-workflow").exists());
+
+            // Full Tier 0 `git-workflow` kept its original full description (NOT overwritten by stub)
+            let direct_md = fs::read_to_string(base.join("git-workflow/SKILL.md")).unwrap();
+            let parsed_direct = crate::schema::parse_skill_md(&direct_md).unwrap();
+            assert_eq!(
+                parsed_direct.frontmatter.description.as_deref(),
+                Some("Full Git workflow rules.")
+            );
+        }
+
+        // Preview rendered SKILL.md matches compiled `.agents/skills/scene-frontend/SKILL.md` byte-for-byte
+        assert_eq!(
+            fs::read_to_string(repo.join(".agents/skills/scene-frontend/SKILL.md")).unwrap(),
+            preview.rendered_skill_md
+        );
+
+        // .git/info/exclude includes Tier 0-Stub entries and git status is clean
+        let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains(".agents/skills/playwright-runner"));
+        assert!(exclude.contains(".claude/skills/playwright-runner"));
+
+        // Lockfile includes Tier 0-Stub
+        let lock = Lockfile::load(&repo.join("skillscene.lock")).unwrap();
+        assert!(lock.skills.contains_key("playwright-runner"));
+
+        // `--check` reports in_sync == true
+        let chk = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Project,
+                project_root: Some(repo.clone()),
+                user_home: user_home.clone(),
+                targets: None,
+                dry_run: false,
+                check: true,
+                force: false,
+                shared: true,
+                allow_downgrade: false,
+                write_lockfile: false,
+            },
+        )
+        .unwrap();
+        assert!(chk.in_sync, "unexpected drift: {:?}", chk.drift);
+
+        // Clean removes Tier 0-Stubs cleanly too
+        let cleaned = clean(
+            &paths,
+            &mut db,
+            &CleanOptions {
+                scope: CompileScope::Project,
+                project_root: Some(repo.clone()),
+                user_home,
+                targets: None,
+                dry_run: false,
+                force: false,
+                shared: true,
+            },
+        )
+        .unwrap();
+        assert!(cleaned.retained_shared.is_empty());
+        assert!(!repo.join(".agents/skills/playwright-runner").exists());
+        assert!(!repo.join(".claude/skills/playwright-runner").exists());
     }
 }

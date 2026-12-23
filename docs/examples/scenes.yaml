@@ -1,11 +1,11 @@
 # SkillScene 全局声明式配置示例
 # 落盘路径：~/.skillscene/scenes.yaml（支持通过 SKILLSCENE_HOME 或 --home 覆写）
-# 注意：请通过 `skillscene` CLI 修改此文件，避免手工破坏 Schema 或跳过预算与能力校验。
+# 注意：请通过 `skillscene` CLI 或本地 Web UI (`skillscene ui`) 修改此文件，避免破坏 Schema 或跳过门禁。
 
 version: 1
 
 defaults:
-  # MVP-0 首批支持 3 大主力工具；MVP-1 扩展至 grok-build（原 Cursor）与 gemini-cli
+  # Top 5 主力工具均已内置支持（默认启前 3 个，按需启用 grok-build / gemini-cli）
   targets:
     - claude-code
     - codex
@@ -13,22 +13,24 @@ defaults:
     # - grok-build
     # - gemini-cli
 
-  # auto = 按宿主能力矩阵自动选择顶层 symlink 或物理 copy（Tier 1 场景包恒为物理物化）
+  # auto = 按宿主能力矩阵自动选择顶层 symlink 或物理 copy（Tier 0-Stub 与 Tier 1 恒为物理物化）
   sync_mode: auto
 
   # 严苛沙箱开关：设为 true 时，Tier 0 原生直挂也一律降级为物理 Copy，避免工作区外读取拦截
   strict_sandbox: false
 
-  # 编译期三级预算与能力门禁（统一遵循跨工具最低公分母）
+  # 编译期三级预算与四层能力门禁（统一遵循跨工具最低公分母）
   budget_guard:
     max_desc_chars: 1024                 # 硬门禁：Agent Skills 标准 / Roo / Copilot 上限
     codex_desc_warn_bytes: 256           # 警戒线：Codex 分组目录预算约 256B（前 220B 须放核心路由词）
     max_scene_body_kb: 24                # 硬门禁：防止 Antigravity 24 KB 预加载截断
-    enforce_tier1_capability_gate: true  # 硬门禁：拦截含 scripts/allowed-tools/fork/hooks/paths 者进 Tier 1
+    enforce_tier1_capability_gate: true  # 开启场景成员能力检查
+    tier1_capability_policy: stub        # stub（默认：高权限/脚本成员自动静默原生挂载为 Tier 0-Stub）| block（硬拦截）
+    max_stub_entries_warn: 15            # direct + tier0_stubs 超此阈值告警（防 Codex ENTRY_TOKENS=100 底噪）
 
 # ==============================================================================
 # Tier 0：全局原生直挂（建议 <= 8 个）
-# 适用：高频通用、/slash 快捷命令、重脚本、或依赖独立权限 / context: fork / 压缩重附的技能
+# 适用：高频通用、/slash 快捷命令、跨场景基座，需要完整顶层描述以支持 1-hop 隐式触发
 # ==============================================================================
 direct:
   - id: git-workflow
@@ -39,11 +41,14 @@ direct:
     reason: control-plane                # 唯一常驻管理用 Meta-Skill（<= 80 行，零常驻 MCP 税）
 
 # ==============================================================================
-# Tier 1：物化自包含场景包（仅承载纯知识 / 规范 / 评审清单型子技能）
+# Tier 1 + Tier 0-Stub：物化自包含场景包与静默原生挂载
 # 约束：
 #   1. <scene-id> 必须满足 ^[a-z0-9]+(-[a-z0-9]+)*$ 且 <= 58 字符（确保 scene-<id> <= 64）
 #   2. 单源 description（无 short_desc）：前 220 字节放高区分度核心路由词，总长 <= 1024 字符
-#   3. 跨场景共享仅引用中央库同一 id，零实体拷贝、零版本漂移
+#   3. 成员 mount 可选：
+#      - auto（默认）：纯知识内联进 references/<id>/guide.md；含脚本/fork/权限按 policy 走 Tier 0-Stub
+#      - inline：强制内联（含脚本/高阶能力会触发 E_CAPABILITY_VIOLATION 硬阻断）
+#      - stub：显式静默原生挂载（物理复制至顶层 <id>/，仅副本描述改为 "Via scene-<id>"，不改中央库）
 # ==============================================================================
 scenes:
   frontend-craft:
@@ -57,13 +62,16 @@ scenes:
     skills:
       - id: react-best-practices
         role: core-standard
+        mount: auto
         use_when: "Writing or refactoring React components, hooks, rendering paths, or state"
       - id: web-accessibility-audit
         role: review-checklist
+        mount: auto
         use_when: "Building modals, forms, keyboard navigation, focus traps, or ARIA markup"
         note: "优先按 WCAG 2.1 AA 逐条核对键盘可达性与语义角色"
       - id: design-taste-frontend
         role: visual-direction
+        mount: inline
         use_when: "Creating landing pages, typography hierarchy, or polishing visual aesthetics"
 
   tech-writing:
@@ -77,14 +85,16 @@ scenes:
     skills:
       - id: architecture-rfc
         role: core-standard
+        mount: auto
         use_when: "Drafting design docs, technical proposals, or Architecture Decision Records"
       - id: web-accessibility-audit      # 跨场景复用同一中央库真源，编译期附带会话级去重提示
         role: reference
+        mount: auto
         use_when: "Documenting frontend component specs that require accessibility criteria"
 
 # ==============================================================================
 # Tier 2：长尾检索池（零系统提示词常驻开销）
-# 所有已入库但未挂载进 Tier 0 / Tier 1 的技能自动归入 SQLite FTS5/BM25 检索池，
+# 所有已入库但未挂载进 Tier 0 / Tier 0-Stub / Tier 1 的技能自动归入 SQLite FTS5/BM25 检索池，
 # 运行时通过 `skillscene find "<query>" --limit 5` 与 `skillscene load <id>` 按需加载。
 # ==============================================================================
 tier2:

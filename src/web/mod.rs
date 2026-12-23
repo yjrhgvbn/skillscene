@@ -1,0 +1,2396 @@
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use serde::{Deserialize, Serialize};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use crate::adapters::all_adapters;
+use crate::cli::commands::{
+    add_skill_to_scene_impl, create_scene_impl, delete_scene_impl, demote_skill_impl,
+    edit_scene_impl, handle_clean, handle_compile, handle_lib, promote_skill_impl,
+    remove_skill_from_scene_impl, run_undo_impl, set_project_strategy_impl, trust_skill_impl,
+    untrust_skill_impl,
+};
+use crate::cli::inspect::{
+    compute_audit, compute_doctor, compute_status, AuditReport, DoctorReport, HostBudgetSummary,
+    StatusReport,
+};
+use crate::cli::{
+    CleanArgs, CliContext, CommandOutput, CompileArgs, DemoteTierArg, LibCommand, PromoteTierArg,
+    ScopeArg, SingleScopeArg,
+};
+use crate::compiler::planner::CompileScope;
+use crate::compiler::{preview_scene, ScenePreview, ScenePreviewRequest};
+use crate::error::{AppError, ErrorCode, ErrorDetail, JsonEnvelope, Result};
+use crate::schema::{
+    find_skill_md_file, parse_skill_md_lenient, scan_skill_dir_lenient, validate_skill_id,
+    AgentsMdMode, GitStrategy, GlobalConfig, ProjectConfig, RiskLevel, SceneMountMode,
+    SceneSkillEntry, SceneTrigger, SkillCapability, Tier1CapabilityPolicy, ToolTarget, TriggerMode,
+    DEFAULT_MAX_SCENE_BODY_KB,
+};
+use crate::search::{find, load, sync_index};
+use crate::store::{
+    generate_csrf_token, hash_directory, list_skills, list_snapshots, ListSkillsFilter,
+    SkillRecord, SkillScenePaths, StateDb,
+};
+
+const INDEX_HTML: &str = include_str!("../../ui/index.html");
+const STYLES_CSS: &str = include_str!("../../ui/styles.css");
+const APP_JS: &str = include_str!("../../ui/app.js");
+const CSRF_PLACEHOLDER: &str = "__SKILLSCENE_CSRF_TOKEN__";
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const ANTIGRAVITY_TOKENS_BUDGET: usize = 20_000;
+
+/// Launch configuration for the embedded local Web UI server.
+#[derive(Debug, Clone, Copy)]
+pub struct ServeOptions {
+    /// Local TCP port on `127.0.0.1` (`0` requests an ephemeral OS-assigned port).
+    pub port: u16,
+    /// Whether to open the default system browser after binding.
+    pub open_browser: bool,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        Self {
+            port: 17320,
+            open_browser: true,
+        }
+    }
+}
+
+/// Handle to a background local Web UI server (used by tests and programmatic callers).
+pub struct RunningWebServer {
+    port: u16,
+    csrf_token: String,
+    shutdown: Arc<AtomicBool>,
+    server: Arc<Server>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunningWebServer {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn csrf_token(&self) -> &str {
+        &self.csrf_token
+    }
+
+    /// Gracefully signals the server loop to exit and joins the background thread.
+    pub fn stop(mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.server.unblock();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RunningWebServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.server.unblock();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ServerState {
+    ctx: CliContext,
+    port: u16,
+    csrf_token: String,
+}
+
+/// Starts the embedded Web UI server on a background thread (strictly bound to `127.0.0.1`).
+pub fn start_server(ctx: CliContext, port: u16) -> Result<RunningWebServer> {
+    ctx.paths.ensure_layout()?;
+    let server = Server::http(("127.0.0.1", port)).map_err(|e| {
+        AppError::io_msg(format!(
+            "Failed to bind local Web UI server on 127.0.0.1:{}: {}",
+            port, e
+        ))
+    })?;
+    let actual_port = server
+        .server_addr()
+        .to_ip()
+        .map(|addr| addr.port())
+        .unwrap_or(port);
+    let csrf_token = generate_csrf_token()?;
+
+    let server = Arc::new(server);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let state = ServerState {
+        ctx,
+        port: actual_port,
+        csrf_token: csrf_token.clone(),
+    };
+
+    let bg_server = Arc::clone(&server);
+    let bg_shutdown = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        serve_loop(&bg_server, &state, &bg_shutdown);
+    });
+
+    Ok(RunningWebServer {
+        port: actual_port,
+        csrf_token,
+        shutdown,
+        server,
+        handle: Some(handle),
+    })
+}
+
+/// Runs the embedded local Web UI server synchronously on `127.0.0.1:<port>` until stopped.
+/// Returns the actual bound TCP port.
+pub fn serve(ctx: &CliContext, opts: ServeOptions) -> Result<u16> {
+    ctx.paths.ensure_layout()?;
+    let server = Server::http(("127.0.0.1", opts.port)).map_err(|e| {
+        AppError::io_msg(format!(
+            "Failed to bind local Web UI server on 127.0.0.1:{}: {}",
+            opts.port, e
+        ))
+    })?;
+    let actual_port = server
+        .server_addr()
+        .to_ip()
+        .map(|addr| addr.port())
+        .unwrap_or(opts.port);
+    let csrf_token = generate_csrf_token()?;
+    let url = format!("http://127.0.0.1:{actual_port}");
+
+    println!("SkillScene UI running at {url} (press Ctrl+C to stop)");
+    if opts.open_browser {
+        open_in_browser(&url);
+    }
+
+    let state = ServerState {
+        ctx: ctx.clone(),
+        port: actual_port,
+        csrf_token,
+    };
+    let shutdown = AtomicBool::new(false);
+    serve_loop(&server, &state, &shutdown);
+    Ok(actual_port)
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+}
+
+fn serve_loop(server: &Server, state: &ServerState, shutdown: &AtomicBool) {
+    for request in server.incoming_requests() {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        handle_request(request, state);
+    }
+}
+
+// ============================================================================
+// HTTP Response, Security Guardrails & URL Helpers
+// ============================================================================
+
+struct HttpPayload {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+    extra_headers: Vec<(&'static str, String)>,
+}
+
+impl HttpPayload {
+    fn json_envelope<T: Serialize>(status: u16, envelope: &JsonEnvelope<T>) -> Self {
+        let body = serde_json::to_vec(envelope).unwrap_or_else(|_| {
+            br#"{"ok":false,"warnings":[],"errors":[{"code":"E_INTERNAL","message":"JSON serialization failure"}],"next_actions":[]}"#.to_vec()
+        });
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body,
+            extra_headers: vec![
+                ("Cache-Control", "no-store".to_string()),
+                ("X-Content-Type-Options", "nosniff".to_string()),
+                ("X-Frame-Options", "DENY".to_string()),
+            ],
+        }
+    }
+
+    fn ok<T: Serialize>(data: T) -> Self {
+        Self::json_envelope(200, &JsonEnvelope::success(data))
+    }
+
+    fn ok_with_meta<T: Serialize>(
+        data: T,
+        warnings: Vec<String>,
+        next_actions: Vec<String>,
+    ) -> Self {
+        let env = JsonEnvelope::success(data)
+            .with_warnings(warnings)
+            .with_next_actions(next_actions);
+        Self::json_envelope(200, &env)
+    }
+
+    fn from_command_output(out: CommandOutput) -> Self {
+        if let Some((_, errors)) = out.custom_failure {
+            let status = errors
+                .first()
+                .map(|e| error_code_http_status(e.code))
+                .unwrap_or(409);
+            let env = JsonEnvelope {
+                ok: false,
+                data: Some(out.json_data),
+                warnings: out.warnings,
+                errors,
+                next_actions: out.next_actions,
+            };
+            return Self::json_envelope(status, &env);
+        }
+        Self::ok_with_meta(out.json_data, out.warnings, out.next_actions)
+    }
+
+    fn from_error(err: &AppError) -> Self {
+        let status = error_code_http_status(err.code());
+        let mut env: JsonEnvelope<serde_json::Value> = JsonEnvelope::failure(err);
+        if let Some(hint) = err.hint() {
+            env.next_actions.push(hint.to_string());
+        }
+        Self::json_envelope(status, &env)
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        let detail = ErrorDetail::new(ErrorCode::E_INVALID_CONFIG, message)
+            .with_hint("Reload the SkillScene Web UI from http://127.0.0.1 and retry.");
+        let env: JsonEnvelope<serde_json::Value> = JsonEnvelope::failure_with_details(vec![detail]);
+        Self::json_envelope(403, &env)
+    }
+
+    fn method_not_allowed(method: &Method, path: &str) -> Self {
+        let detail = ErrorDetail::new(
+            ErrorCode::E_INVALID_CONFIG,
+            format!("HTTP method {} is not allowed for '{}'", method, path),
+        );
+        let env: JsonEnvelope<serde_json::Value> = JsonEnvelope::failure_with_details(vec![detail]);
+        Self::json_envelope(405, &env)
+    }
+
+    fn static_asset(content_type: &'static str, body: Vec<u8>, csp: Option<&str>) -> Self {
+        let mut headers = vec![
+            ("Cache-Control", "no-store".to_string()),
+            ("X-Content-Type-Options", "nosniff".to_string()),
+            ("X-Frame-Options", "DENY".to_string()),
+        ];
+        if let Some(policy) = csp {
+            headers.push(("Content-Security-Policy", policy.to_string()));
+        }
+        Self {
+            status: 200,
+            content_type,
+            body,
+            extra_headers: headers,
+        }
+    }
+}
+
+fn error_code_http_status(code: ErrorCode) -> u16 {
+    match code {
+        ErrorCode::E_NOT_FOUND => 404,
+        ErrorCode::E_INVALID_CONFIG => 400,
+        ErrorCode::E_TARGET_CONFLICT
+        | ErrorCode::E_SHARED_DIR_IMPACT
+        | ErrorCode::E_CAPABILITY_VIOLATION
+        | ErrorCode::E_BUDGET_EXCEEDED
+        | ErrorCode::E_TRACKED_FILE_MUTATION
+        | ErrorCode::E_HELD_BACK_REMOVALS => 409,
+        ErrorCode::E_IO | ErrorCode::E_INTERNAL => 500,
+    }
+}
+
+fn respond_payload(request: Request, payload: HttpPayload) {
+    let mut response = Response::from_data(payload.body)
+        .with_status_code(StatusCode(payload.status));
+    if let Ok(ct) = Header::from_bytes("Content-Type", payload.content_type) {
+        response = response.with_header(ct);
+    }
+    for (name, val) in payload.extra_headers {
+        if let Ok(h) = Header::from_bytes(name.as_bytes(), val.as_bytes()) {
+            response = response.with_header(h);
+        }
+    }
+    let _ = request.respond(response);
+}
+
+fn find_header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().trim())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == format!("127.0.0.1:{port}")
+        || lower == format!("localhost:{port}")
+        || lower == "127.0.0.1"
+        || lower == "localhost"
+}
+
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    lower == format!("http://127.0.0.1:{port}") || lower == format!("http://localhost:{port}")
+}
+
+fn is_mutating_method(method: &Method) -> bool {
+    matches!(
+        method,
+        Method::Post | Method::Put | Method::Delete | Method::Patch
+    )
+}
+
+fn verify_security(request: &Request, state: &ServerState) -> std::result::Result<(), HttpPayload> {
+    // 1. Strict Host header check (DNS Rebinding protection)
+    match find_header(request, "Host") {
+        Some(host) if is_allowed_host(host, state.port) => {}
+        Some(other) => {
+            return Err(HttpPayload::forbidden(format!(
+                "Rejected request with disallowed Host header '{}'; only 127.0.0.1 or localhost is permitted",
+                other
+            )));
+        }
+        None => {
+            return Err(HttpPayload::forbidden(
+                "Missing required Host header on local SkillScene UI server",
+            ));
+        }
+    }
+
+    // 2. CSRF token + Origin same-origin check on all mutating endpoints
+    if is_mutating_method(request.method()) {
+        if let Some(origin) = find_header(request, "Origin") {
+            if !is_allowed_origin(origin, state.port) {
+                return Err(HttpPayload::forbidden(format!(
+                    "Rejected cross-origin mutation from Origin '{}'",
+                    origin
+                )));
+            }
+        }
+
+        match find_header(request, "X-SkillScene-Token") {
+            Some(tok) if constant_time_eq(tok.as_bytes(), state.csrf_token.as_bytes()) => {}
+            _ => {
+                return Err(HttpPayload::forbidden(
+                    "Missing or invalid X-SkillScene-Token CSRF header",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn percent_decode(raw: &str, plus_as_space: bool) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(AppError::invalid_config(format!(
+                        "Invalid percent-encoding in URL '{}'",
+                        raw
+                    )));
+                }
+                let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
+                    AppError::invalid_config(format!("Invalid percent-encoding in URL '{}'", raw))
+                })?;
+                let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
+                    AppError::invalid_config(format!("Invalid percent-encoding in URL '{}'", raw))
+                })?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| AppError::invalid_config("Invalid UTF-8 sequence in URL encoding"))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_url(raw_url: &str) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let (raw_path, raw_query) = match raw_url.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_url, None),
+    };
+
+    let mut segments = Vec::new();
+    for seg in raw_path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        segments.push(percent_decode(seg, false)?);
+    }
+
+    let mut query = BTreeMap::new();
+    if let Some(q) = raw_query {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            let k = percent_decode(k_raw, true)?;
+            let v = percent_decode(v_raw, true)?;
+            query.insert(k, v);
+        }
+    }
+
+    Ok((segments, query))
+}
+
+fn read_json_body<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Result<T> {
+    let mut buf = Vec::new();
+    let reader = request.as_reader().take((MAX_BODY_BYTES + 1) as u64);
+    let mut limited = reader;
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > MAX_BODY_BYTES {
+        return Err(AppError::invalid_config(format!(
+            "Request body exceeds maximum allowed size ({} bytes)",
+            MAX_BODY_BYTES
+        )));
+    }
+    if buf.is_empty() {
+        return serde_json::from_slice(b"{}").map_err(Into::into);
+    }
+    serde_json::from_slice(&buf).map_err(|e| {
+        AppError::invalid_config(format!("Malformed JSON request body: {}", e))
+    })
+}
+
+fn parse_single_scope(raw: Option<&str>) -> Result<SingleScopeArg> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("global") => Ok(SingleScopeArg::Global),
+        Some("project") => Ok(SingleScopeArg::Project),
+        Some(other) => Err(AppError::invalid_config(format!(
+            "Invalid scope '{}'; expected 'global' or 'project'",
+            other
+        ))),
+    }
+}
+
+fn parse_scope_arg(raw: Option<&str>) -> Result<ScopeArg> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("all") => Ok(ScopeArg::All),
+        Some("global") => Ok(ScopeArg::Global),
+        Some("project") => Ok(ScopeArg::Project),
+        Some(other) => Err(AppError::invalid_config(format!(
+            "Invalid scope '{}'; expected 'global', 'project', or 'all'",
+            other
+        ))),
+    }
+}
+
+fn clean_opt_string(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+// ============================================================================
+// Request Dispatcher
+// ============================================================================
+
+fn handle_request(mut request: Request, state: &ServerState) {
+    if let Err(err_payload) = verify_security(&request, state) {
+        respond_payload(request, err_payload);
+        return;
+    }
+
+    let method = request.method().clone();
+    let raw_url = request.url().to_string();
+
+    let (segments, query) = match parse_url(&raw_url) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            respond_payload(request, HttpPayload::from_error(&err));
+            return;
+        }
+    };
+
+    let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let payload = match dispatch(&mut request, &method, &seg_refs, &query, state) {
+        Ok(p) => p,
+        Err(err) => HttpPayload::from_error(&err),
+    };
+    respond_payload(request, payload);
+}
+
+fn dispatch(
+    request: &mut Request,
+    method: &Method,
+    segments: &[&str],
+    query: &BTreeMap<String, String>,
+    state: &ServerState,
+) -> Result<HttpPayload> {
+    let ctx = &state.ctx;
+
+    // ---- Static Embedded Frontend Assets ----
+    match (method, segments) {
+        (Method::Get, []) | (Method::Get, ["index.html"]) => {
+            let rendered = INDEX_HTML.replace(CSRF_PLACEHOLDER, &state.csrf_token);
+            return Ok(HttpPayload::static_asset(
+                "text/html; charset=utf-8",
+                rendered.into_bytes(),
+                Some("default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"),
+            ));
+        }
+        (Method::Get, ["styles.css"]) => {
+            return Ok(HttpPayload::static_asset(
+                "text/css; charset=utf-8",
+                STYLES_CSS.as_bytes().to_vec(),
+                None,
+            ));
+        }
+        (Method::Get, ["app.js"]) => {
+            return Ok(HttpPayload::static_asset(
+                "application/javascript; charset=utf-8",
+                APP_JS.as_bytes().to_vec(),
+                None,
+            ));
+        }
+        _ => {}
+    }
+
+    // ---- JSON API Endpoints ----
+    match (method, segments) {
+        // 1. Overview (Status + Doctor + Audit + Enriched Host Budgets)
+        (Method::Get, ["api", "overview"]) => api_overview(ctx, query),
+
+        // 2. Central Library
+        (Method::Get, ["api", "library"]) => api_library_list(ctx),
+        (Method::Post, ["api", "library", "scan"]) => {
+            let out = handle_lib(ctx, LibCommand::Scan)?;
+            Ok(HttpPayload::from_command_output(out))
+        }
+        (Method::Post, ["api", "library", "adopt"]) => {
+            let body: AdoptBody = read_json_body(request)?;
+            let out = handle_lib(
+                ctx,
+                LibCommand::Adopt {
+                    target: body.target,
+                    id: clean_opt_string(body.id),
+                    overwrite: body.overwrite,
+                },
+            )?;
+            Ok(HttpPayload::from_command_output(out))
+        }
+        (Method::Post, ["api", "library", "add"]) => {
+            let body: AddSkillBody = read_json_body(request)?;
+            let out = handle_lib(
+                ctx,
+                LibCommand::Add {
+                    source: body.source,
+                    id: clean_opt_string(body.id),
+                    subpath: clean_opt_string(body.subpath),
+                    git_ref: clean_opt_string(body.git_ref),
+                    overwrite: body.overwrite,
+                },
+            )?;
+            Ok(HttpPayload::from_command_output(out))
+        }
+        (Method::Get, ["api", "library", skill_id]) => api_library_detail(ctx, skill_id),
+        (Method::Post, ["api", "library", skill_id, "trust"]) => {
+            let body: TrustBody = read_json_body(request)?;
+            api_library_trust(ctx, skill_id, body.trusted)
+        }
+        (Method::Delete, ["api", "library", skill_id]) => {
+            let out = handle_lib(
+                ctx,
+                LibCommand::Remove {
+                    id: (*skill_id).to_string(),
+                },
+            )?;
+            Ok(HttpPayload::from_command_output(out))
+        }
+
+        // 3. Config & Direct Tier 0
+        (Method::Get, ["api", "config"]) => api_config(ctx),
+        (Method::Post, ["api", "direct", "promote"]) => {
+            let body: PromoteBody = read_json_body(request)?;
+            api_direct_promote(ctx, body)
+        }
+        (Method::Post, ["api", "direct", "demote"]) => {
+            let body: DemoteBody = read_json_body(request)?;
+            api_direct_demote(ctx, body)
+        }
+
+        // 4. Scenes Orchestration & Live Preview
+        (Method::Post, ["api", "scenes"]) => {
+            let body: CreateSceneBody = read_json_body(request)?;
+            api_scene_create(ctx, body)
+        }
+        (Method::Put, ["api", "scenes", scene_id]) => {
+            let body: EditSceneBody = read_json_body(request)?;
+            api_scene_edit(ctx, scene_id, body)
+        }
+        (Method::Delete, ["api", "scenes", scene_id]) => {
+            let scope = parse_single_scope(query.get("scope").map(String::as_str))?;
+            let (res, warnings) = delete_scene_impl(ctx, scene_id, scope)?;
+            Ok(HttpPayload::ok_with_meta(res, warnings, Vec::new()))
+        }
+        (Method::Post, ["api", "scenes", scene_id, "skills"]) => {
+            let body: AddSceneSkillBody = read_json_body(request)?;
+            api_scene_add_skill(ctx, scene_id, body)
+        }
+        (Method::Delete, ["api", "scenes", scene_id, "skills", skill_id]) => {
+            let scope = parse_single_scope(query.get("scope").map(String::as_str))?;
+            let (snapshot_id, warnings) =
+                remove_skill_from_scene_impl(ctx, scene_id, skill_id, scope)?;
+            let payload = serde_json::json!({
+                "scope": scope.as_str(),
+                "scene_id": scene_id,
+                "skill_id": skill_id,
+                "snapshot_id": snapshot_id,
+            });
+            Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+        }
+        (Method::Get, ["api", "scenes", scene_id, "preview"]) => {
+            api_scene_preview(ctx, scene_id, query)
+        }
+
+        // 5. Project Strategy, Compile, Clean, Snapshots & Undo
+        (Method::Post, ["api", "project", "strategy"]) => {
+            let body: ProjectStrategyBody = read_json_body(request)?;
+            let (res, warnings) =
+                set_project_strategy_impl(ctx, body.git_strategy, body.agents_md)?;
+            Ok(HttpPayload::ok_with_meta(res, warnings, Vec::new()))
+        }
+        (Method::Post, ["api", "compile"]) => {
+            let body: CompileBody = read_json_body(request)?;
+            let scope = parse_scope_arg(body.scope.as_deref())?;
+            let out = handle_compile(
+                ctx,
+                CompileArgs {
+                    scope,
+                    targets: body.targets.unwrap_or_default(),
+                    dry_run: body.dry_run.unwrap_or(true),
+                    check: body.check.unwrap_or(false),
+                    force: body.force.unwrap_or(false),
+                    shared: body.shared.unwrap_or(false),
+                    allow_downgrade: body.allow_downgrade.unwrap_or(false),
+                    write_lockfile: body.write_lockfile.unwrap_or(false),
+                },
+            )?;
+            Ok(HttpPayload::from_command_output(out))
+        }
+        (Method::Post, ["api", "clean"]) => {
+            let body: CleanBody = read_json_body(request)?;
+            let scope = parse_scope_arg(body.scope.as_deref())?;
+            let out = handle_clean(
+                ctx,
+                CleanArgs {
+                    scope,
+                    targets: body.targets.unwrap_or_default(),
+                    dry_run: body.dry_run.unwrap_or(true),
+                    force: body.force.unwrap_or(false),
+                    shared: body.shared.unwrap_or(false),
+                },
+            )?;
+            Ok(HttpPayload::from_command_output(out))
+        }
+        (Method::Get, ["api", "snapshots"]) => {
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(30)
+                .clamp(1, 200);
+            ctx.paths.ensure_layout()?;
+            let db = StateDb::open(&ctx.paths.state_db())?;
+            let snapshots = list_snapshots(&db, Some(limit))?;
+            Ok(HttpPayload::ok(serde_json::json!({
+                "snapshots": snapshots,
+            })))
+        }
+        (Method::Post, ["api", "undo"]) => {
+            let body: UndoBody = read_json_body(request)?;
+            let (report, warnings) = run_undo_impl(
+                ctx,
+                clean_opt_string(body.snapshot_id).as_deref(),
+                body.dry_run.unwrap_or(false),
+                body.force.unwrap_or(false),
+                body.shared.unwrap_or(false),
+                body.allow_downgrade.unwrap_or(false),
+            )?;
+            Ok(HttpPayload::ok_with_meta(report, warnings, Vec::new()))
+        }
+
+        // 6. Tier 2 Search Playground
+        (Method::Get, ["api", "search"]) => api_search(ctx, query),
+        (Method::Get, ["api", "load", skill_id]) => api_load(ctx, skill_id, query),
+
+        // Fallback
+        (_, ["api", ..]) => {
+            if matches!(
+                segments,
+                ["api", "overview"]
+                    | ["api", "library"]
+                    | ["api", "config"]
+                    | ["api", "snapshots"]
+                    | ["api", "search"]
+                    | ["api", "compile"]
+                    | ["api", "clean"]
+                    | ["api", "undo"]
+            ) {
+                Ok(HttpPayload::method_not_allowed(
+                    method,
+                    &format!("/{}", segments.join("/")),
+                ))
+            } else {
+                Err(AppError::not_found(format!(
+                    "Unknown API endpoint: {} /{}",
+                    method,
+                    segments.join("/")
+                )))
+            }
+        }
+        _ => Err(AppError::not_found(format!(
+            "Not found: /{}",
+            segments.join("/")
+        ))),
+    }
+}
+
+// ============================================================================
+// Request DTOs & Endpoint Implementations
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct AdoptBody {
+    target: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddSkillBody {
+    source: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    subpath: Option<String>,
+    #[serde(default)]
+    git_ref: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrustBody {
+    trusted: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromoteBody {
+    skill_id: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    scene: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DemoteBody {
+    skill_id: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    scene: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSceneBody {
+    id: String,
+    description: String,
+    #[serde(default)]
+    mode: TriggerMode,
+    #[serde(default)]
+    not_for: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EditSceneBody {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    mode: Option<TriggerMode>,
+    #[serde(default)]
+    not_for: Option<String>,
+    #[serde(default)]
+    clear_not_for: bool,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddSceneSkillBody {
+    skill_id: String,
+    #[serde(default)]
+    use_when: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    mount: SceneMountMode,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectStrategyBody {
+    git_strategy: GitStrategy,
+    #[serde(default)]
+    agents_md: Option<AgentsMdMode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompileBody {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    targets: Option<Vec<String>>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    check: Option<bool>,
+    #[serde(default)]
+    force: Option<bool>,
+    #[serde(default)]
+    shared: Option<bool>,
+    #[serde(default)]
+    allow_downgrade: Option<bool>,
+    #[serde(default)]
+    write_lockfile: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CleanBody {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    targets: Option<Vec<String>>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    force: Option<bool>,
+    #[serde(default)]
+    shared: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UndoBody {
+    #[serde(default)]
+    snapshot_id: Option<String>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    force: Option<bool>,
+    #[serde(default)]
+    shared: Option<bool>,
+    #[serde(default)]
+    allow_downgrade: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct OverviewCounts {
+    library_total: usize,
+    tier0_count: usize,
+    tier0_stub_count: usize,
+    tier1_scene_count: usize,
+    tier2_pool_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct EnrichedHostBudget {
+    #[serde(flatten)]
+    base: HostBudgetSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_scene_body_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_scene_body_limit_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    antigravity_tokens_est: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    antigravity_tokens_budget: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct OverviewResponse {
+    project_root: String,
+    has_project: bool,
+    home: String,
+    version: String,
+    counts: OverviewCounts,
+    status: StatusReport,
+    doctor: DoctorReport,
+    audit: AuditReport,
+    host_budgets: Vec<EnrichedHostBudget>,
+}
+
+fn compute_max_scene_body_bytes(
+    ctx: &CliContext,
+    scope: CompileScope,
+    status: &StatusReport,
+) -> (usize, usize) {
+    let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml()).unwrap_or_default();
+    let max_limit = global_cfg
+        .defaults
+        .budget_guard
+        .max_scene_body_kb
+        .max(DEFAULT_MAX_SCENE_BODY_KB)
+        * 1000;
+    let Ok(db) = StateDb::open(&ctx.paths.state_db()) else {
+        return (0, max_limit);
+    };
+    let project_opt = if ctx.project_root.join(".skillscene.yaml").is_file() {
+        Some(ctx.project_root.as_path())
+    } else {
+        None
+    };
+
+    let mut max_bytes = 0usize;
+    for sec in [&status.global, &status.project].into_iter().flatten() {
+        for sc in &sec.declared_scenes {
+            let preview_scope = if sec.scope == "project" {
+                CompileScope::Project
+            } else {
+                scope
+            };
+            if let Ok(prev) = preview_scene(
+                &ctx.paths,
+                &db,
+                &ScenePreviewRequest {
+                    scene_id: &sc.scene_id,
+                    scope: preview_scope,
+                    project_root: project_opt,
+                    user_home: &ctx.user_home,
+                    target: Some(ToolTarget::Antigravity),
+                    allow_downgrade: true,
+                },
+            ) {
+                max_bytes = max_bytes.max(prev.entry_body_bytes);
+            }
+        }
+    }
+    (max_bytes, max_limit)
+}
+
+fn aggregate_host_budgets(
+    status: &StatusReport,
+    max_scene_body_bytes: usize,
+    max_scene_body_limit_bytes: usize,
+) -> Vec<EnrichedHostBudget> {
+    let mut by_tool: BTreeMap<String, HostBudgetSummary> = BTreeMap::new();
+    let mut tool_order: Vec<String> = Vec::new();
+
+    for sec in [&status.global, &status.project].into_iter().flatten() {
+        for hb in &sec.host_budgets {
+            if let Some(existing) = by_tool.get_mut(&hb.tool) {
+                existing.tier0_count += hb.tier0_count;
+                existing.tier0_stub_count += hb.tier0_stub_count;
+                existing.tier1_scene_count += hb.tier1_scene_count;
+                existing.deployed_count += hb.deployed_count;
+                existing.description_chars += hb.description_chars;
+                existing.description_bytes += hb.description_bytes;
+                existing.stub_description_bytes += hb.stub_description_bytes;
+                existing.codex_over_256b_count += hb.codex_over_256b_count;
+                existing.stub_noise_exceeded = existing.stub_noise_exceeded
+                    || existing.tier0_count + existing.tier0_stub_count
+                        > existing.max_stub_entries_warn;
+                let used = if existing.reference_unit == "B" {
+                    existing.description_bytes
+                } else {
+                    existing.description_chars
+                };
+                existing.utilization_pct = if existing.reference_budget == 0 {
+                    0.0
+                } else {
+                    ((used as f64 / existing.reference_budget as f64) * 1000.0).round() / 10.0
+                };
+            } else {
+                tool_order.push(hb.tool.clone());
+                by_tool.insert(hb.tool.clone(), hb.clone());
+            }
+        }
+    }
+
+    tool_order
+        .into_iter()
+        .filter_map(|key| by_tool.remove(&key))
+        .map(|hb| {
+            let is_antigravity = hb.tool == "antigravity";
+            let antigravity_tokens_est = if is_antigravity {
+                Some((hb.description_chars + max_scene_body_bytes).div_ceil(4))
+            } else {
+                None
+            };
+            EnrichedHostBudget {
+                base: hb,
+                max_scene_body_bytes: is_antigravity.then_some(max_scene_body_bytes),
+                max_scene_body_limit_bytes: is_antigravity.then_some(max_scene_body_limit_bytes),
+                antigravity_tokens_est,
+                antigravity_tokens_budget: is_antigravity.then_some(ANTIGRAVITY_TOKENS_BUDGET),
+            }
+        })
+        .collect()
+}
+
+fn api_overview(ctx: &CliContext, query: &BTreeMap<String, String>) -> Result<HttpPayload> {
+    let scope_arg = parse_scope_arg(query.get("scope").map(String::as_str))?;
+    let scope: CompileScope = scope_arg.into();
+
+    let (status, warnings) = compute_status(ctx, scope)?;
+    let doctor = compute_doctor(ctx)?;
+    let audit = compute_audit(ctx, 30)?;
+
+    let mut tier0_count = 0usize;
+    let mut tier0_stub_count = 0usize;
+    let mut tier1_scene_count = 0usize;
+    for sec in [&status.global, &status.project].into_iter().flatten() {
+        tier0_count += sec.declared_direct.len();
+        tier0_stub_count += sec.tier0_stub_count;
+        tier1_scene_count += sec.declared_scenes.len();
+    }
+
+    let (max_scene_body_bytes, max_scene_body_limit_bytes) =
+        compute_max_scene_body_bytes(ctx, scope, &status);
+    let host_budgets =
+        aggregate_host_budgets(&status, max_scene_body_bytes, max_scene_body_limit_bytes);
+
+    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
+    let payload = OverviewResponse {
+        project_root: ctx.project_root.to_string_lossy().into_owned(),
+        has_project,
+        home: status.home.clone(),
+        version: status.version.clone(),
+        counts: OverviewCounts {
+            library_total: status.library_total,
+            tier0_count,
+            tier0_stub_count,
+            tier1_scene_count,
+            tier2_pool_count: status.tier2_pool_count,
+        },
+        status,
+        doctor,
+        audit,
+        host_budgets,
+    };
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+#[derive(Debug, Serialize)]
+struct SkillSceneMountRef {
+    scene_id: String,
+    scope: String,
+    mount: SceneMountMode,
+    resolved_mode: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillMountsInfo {
+    direct_scopes: Vec<String>,
+    scenes: Vec<SkillSceneMountRef>,
+}
+
+#[derive(Debug, Serialize)]
+struct LibrarySkillItem {
+    #[serde(flatten)]
+    record: crate::store::SkillRecord,
+    script_files: Vec<String>,
+    mounts: SkillMountsInfo,
+}
+
+fn resolve_member_mount_mode(
+    is_pure: bool,
+    is_direct: bool,
+    mount: SceneMountMode,
+    policy: Option<Tier1CapabilityPolicy>,
+) -> &'static str {
+    if is_direct {
+        return "direct_reference";
+    }
+    match mount {
+        SceneMountMode::Stub => "stub",
+        SceneMountMode::Inline => {
+            if !is_pure && policy.is_some() {
+                "blocked"
+            } else {
+                "inline"
+            }
+        }
+        SceneMountMode::Auto => {
+            if is_pure {
+                "inline"
+            } else {
+                match policy {
+                    Some(Tier1CapabilityPolicy::Stub) => "stub",
+                    Some(Tier1CapabilityPolicy::Block) => "blocked",
+                    None => "inline",
+                }
+            }
+        }
+    }
+}
+
+fn compute_skill_mounts(
+    skill_id: &str,
+    is_pure: bool,
+    global_cfg: &GlobalConfig,
+    project_cfg: Option<&ProjectConfig>,
+) -> SkillMountsInfo {
+    let mut direct_scopes = Vec::new();
+    let mut scenes = Vec::new();
+    let policy = global_cfg.defaults.budget_guard.effective_tier1_policy();
+
+    let is_global_direct = global_cfg.direct.iter().any(|d| d.id == skill_id);
+    if is_global_direct {
+        direct_scopes.push("global".to_string());
+    }
+    for (scene_id, sc) in &global_cfg.scenes {
+        if let Some(member) = sc.skills.iter().find(|m| m.id == skill_id) {
+            let resolved_mode =
+                resolve_member_mount_mode(is_pure, is_global_direct, member.mount, policy);
+            scenes.push(SkillSceneMountRef {
+                scene_id: scene_id.clone(),
+                scope: "global".to_string(),
+                mount: member.mount,
+                resolved_mode: resolved_mode.to_string(),
+            });
+        }
+    }
+
+    if let Some(proj) = project_cfg {
+        let is_proj_direct = proj.direct.add.iter().any(|d| d.id == skill_id)
+            && !proj.direct.exclude.iter().any(|ex| ex == skill_id);
+        if is_proj_direct {
+            direct_scopes.push("project".to_string());
+        }
+        for (scene_id, patch) in &proj.scenes {
+            if let Some(member) = patch.add.iter().find(|m| m.id == skill_id) {
+                let resolved_mode =
+                    resolve_member_mount_mode(is_pure, is_proj_direct, member.mount, policy);
+                scenes.push(SkillSceneMountRef {
+                    scene_id: scene_id.clone(),
+                    scope: "project".to_string(),
+                    mount: member.mount,
+                    resolved_mode: resolved_mode.to_string(),
+                });
+            }
+        }
+    }
+
+    SkillMountsInfo {
+        direct_scopes,
+        scenes,
+    }
+}
+
+/// Verifies live on-disk directory SHA-256 against `trusted_scripts` so tampering with
+/// a previously trusted skill immediately invalidates `trusted` and downgrades `risk_level`.
+fn reconcile_live_skill_trust(paths: &SkillScenePaths, db: &StateDb, record: &mut SkillRecord) {
+    let needs_check = record.trusted
+        || matches!(
+            record.risk_level,
+            RiskLevel::ScriptsReviewed | RiskLevel::ScriptsUnreviewed
+        )
+        || record.capabilities.iter().any(|c| {
+            matches!(
+                c,
+                SkillCapability::HasScripts | SkillCapability::DynamicCommandPreprocess
+            )
+        });
+    if !needs_check {
+        return;
+    }
+
+    let skill_dir = paths.skill_dir(&record.id);
+    let Ok(live_sha) = hash_directory(&skill_dir) else {
+        return;
+    };
+    record.content_sha256 = live_sha.clone();
+
+    let live_trusted = db.is_skill_trusted(&record.id, &live_sha).unwrap_or(false);
+    let effective_risk = db
+        .effective_risk_level(&record.id, record.risk_level, &live_sha)
+        .unwrap_or(record.risk_level);
+
+    record.trusted = live_trusted;
+    record.risk_level = effective_risk;
+    if live_trusted {
+        if record.trusted_at.is_none() {
+            record.trusted_at = db
+                .get_script_trust(&record.id)
+                .ok()
+                .flatten()
+                .map(|t| t.trusted_at);
+        }
+    } else {
+        record.trusted_at = None;
+    }
+}
+
+fn api_library_list(ctx: &CliContext) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let records = list_skills(&db, &ListSkillsFilter::default())?;
+    let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    let project_cfg = if ctx.project_root.join(".skillscene.yaml").is_file() {
+        ProjectConfig::load_with_local(&ctx.project_root)
+            .ok()
+            .map(|l| l.config)
+    } else {
+        None
+    };
+
+    let items: Vec<LibrarySkillItem> = records
+        .into_iter()
+        .map(|mut rec| {
+            reconcile_live_skill_trust(&ctx.paths, &db, &mut rec);
+            let is_pure = rec.capabilities.is_empty()
+                || (rec.capabilities.len() == 1
+                    && rec.capabilities[0] == SkillCapability::PureKnowledge);
+            let script_files = scan_skill_dir_lenient(&ctx.paths.skill_dir(&rec.id))
+                .map(|(a, _)| a.script_files)
+                .unwrap_or_default();
+            let mounts = compute_skill_mounts(&rec.id, is_pure, &global_cfg, project_cfg.as_ref());
+            LibrarySkillItem {
+                record: rec,
+                script_files,
+                mounts,
+            }
+        })
+        .collect();
+
+    Ok(HttpPayload::ok(serde_json::json!({
+        "total": items.len(),
+        "skills": items,
+    })))
+}
+
+fn api_library_detail(ctx: &CliContext, skill_id: &str) -> Result<HttpPayload> {
+    validate_skill_id(skill_id)?;
+    ctx.paths.ensure_layout()?;
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let mut record = db
+        .get_skill(skill_id)?
+        .ok_or_else(|| AppError::not_found(format!("Skill '{}' not found in library", skill_id)))?;
+    let skill_dir = ctx.paths.skill_dir(skill_id);
+    if !skill_dir.is_dir() {
+        return Err(AppError::not_found(format!(
+            "Skill directory missing for '{}': {}",
+            skill_id,
+            skill_dir.display()
+        )));
+    }
+
+    reconcile_live_skill_trust(&ctx.paths, &db, &mut record);
+    let (mut analysis, warnings) = scan_skill_dir_lenient(&skill_dir)?;
+    analysis.risk_level = record.risk_level;
+    let raw_skill_md = find_skill_md_file(&skill_dir)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let (parsed, _) = parse_skill_md_lenient(&raw_skill_md);
+
+    let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    let project_cfg = if ctx.project_root.join(".skillscene.yaml").is_file() {
+        ProjectConfig::load_with_local(&ctx.project_root)
+            .ok()
+            .map(|l| l.config)
+    } else {
+        None
+    };
+    let is_pure = analysis.capabilities.is_empty()
+        || (analysis.capabilities.len() == 1
+            && analysis.capabilities[0] == SkillCapability::PureKnowledge);
+    let mounts = compute_skill_mounts(skill_id, is_pure, &global_cfg, project_cfg.as_ref());
+
+    let payload = serde_json::json!({
+        "record": record,
+        "analysis": analysis,
+        "raw_skill_md": raw_skill_md,
+        "body": parsed.body,
+        "frontmatter": parsed.frontmatter,
+        "trusted": record.trusted,
+        "trusted_at": record.trusted_at,
+        "script_files": analysis.script_files,
+        "resource_files": analysis.resource_files,
+        "mounts": mounts,
+        "skill_root": skill_dir.canonicalize().unwrap_or(skill_dir).to_string_lossy().into_owned(),
+    });
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+fn api_library_trust(ctx: &CliContext, skill_id: &str, trusted: bool) -> Result<HttpPayload> {
+    if trusted {
+        let res = trust_skill_impl(ctx, skill_id)?;
+        let payload = serde_json::json!({
+            "skill_id": res.skill_id,
+            "trusted": true,
+            "trusted_sha256": res.trusted_sha256,
+            "trusted_at": res.trusted_at,
+            "risk_level": res.effective_risk_level,
+            "effective_risk_level": res.effective_risk_level,
+            "previous_risk_level": res.previous_risk_level,
+        });
+        Ok(HttpPayload::ok(payload))
+    } else {
+        let res = untrust_skill_impl(ctx, skill_id)?;
+        let payload = serde_json::json!({
+            "skill_id": res.skill_id,
+            "trusted": false,
+            "was_trusted": res.was_trusted,
+            "risk_level": res.effective_risk_level,
+            "effective_risk_level": res.effective_risk_level,
+        });
+        Ok(HttpPayload::ok(payload))
+    }
+}
+
+fn api_config(ctx: &CliContext) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let global = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
+    let (project, has_local_override, warnings) = if has_project {
+        match ProjectConfig::load_with_local(&ctx.project_root) {
+            Ok(loaded) => (Some(loaded.config), loaded.has_local_override, loaded.warnings),
+            Err(err) => (
+                None,
+                false,
+                vec![format!("Project config could not be loaded: {}", err)],
+            ),
+        }
+    } else {
+        (None, false, Vec::new())
+    };
+
+    let available_tools: Vec<serde_json::Value> = all_adapters()
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "key": a.key,
+                "display_name": a.display_name,
+                "global_rel_dir": format!("~/{}", a.global_rel_dir),
+                "project_native_rel_dir": a.project_native_rel_dir,
+                "supports_shared_agents_dir": a.supports_shared_agents_dir,
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "project_root": ctx.project_root.to_string_lossy().into_owned(),
+        "has_project": has_project,
+        "has_local_override": has_local_override,
+        "global": global,
+        "project": project,
+        "available_tools": available_tools,
+    });
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+fn api_direct_promote(ctx: &CliContext, body: PromoteBody) -> Result<HttpPayload> {
+    let scope = parse_single_scope(body.scope.as_deref())?;
+    let (to, scene) = match body.to.as_deref().map(str::trim) {
+        None | Some("") | Some("tier0") => (PromoteTierArg::Tier0, clean_opt_string(body.scene)),
+        Some("tier1") => (PromoteTierArg::Tier1, clean_opt_string(body.scene)),
+        Some(rest) if rest.starts_with("scene:") => (
+            PromoteTierArg::Tier1,
+            clean_opt_string(Some(rest.trim_start_matches("scene:").to_string())),
+        ),
+        Some(other) => {
+            return Err(AppError::invalid_config(format!(
+                "Invalid promote target '{}'; expected 'tier0', 'tier1', or 'scene:<id>'",
+                other
+            )));
+        }
+    };
+
+    let res = promote_skill_impl(
+        ctx,
+        body.skill_id.trim(),
+        to,
+        scope,
+        clean_opt_string(body.reason),
+        scene,
+    )?;
+    let warnings = res.warnings.clone();
+    Ok(HttpPayload::ok_with_meta(res, warnings, Vec::new()))
+}
+
+fn api_direct_demote(ctx: &CliContext, body: DemoteBody) -> Result<HttpPayload> {
+    let scope = parse_single_scope(body.scope.as_deref())?;
+    let (to, scene) = match body.to.as_deref().map(str::trim) {
+        None | Some("") | Some("tier2") => (DemoteTierArg::Tier2, clean_opt_string(body.scene)),
+        Some("tier1") => (DemoteTierArg::Tier1, clean_opt_string(body.scene)),
+        Some(rest) if rest.starts_with("scene:") => (
+            DemoteTierArg::Tier1,
+            clean_opt_string(Some(rest.trim_start_matches("scene:").to_string())),
+        ),
+        Some(other) => {
+            return Err(AppError::invalid_config(format!(
+                "Invalid demote target '{}'; expected 'tier2', 'tier1', or 'scene:<id>'",
+                other
+            )));
+        }
+    };
+
+    let res = demote_skill_impl(ctx, body.skill_id.trim(), to, scope, scene)?;
+    let warnings = res.warnings.clone();
+    Ok(HttpPayload::ok_with_meta(res, warnings, Vec::new()))
+}
+
+fn api_scene_create(ctx: &CliContext, body: CreateSceneBody) -> Result<HttpPayload> {
+    let scope = parse_single_scope(body.scope.as_deref())?;
+    let trigger = SceneTrigger {
+        mode: body.mode,
+        description: body.description.trim().to_string(),
+        not_for: clean_opt_string(body.not_for),
+    };
+    let (snapshot_id, warnings) = create_scene_impl(ctx, body.id.trim(), trigger, scope)?;
+    let payload = serde_json::json!({
+        "scope": scope.as_str(),
+        "scene_id": body.id.trim(),
+        "snapshot_id": snapshot_id,
+    });
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+fn api_scene_edit(ctx: &CliContext, scene_id: &str, body: EditSceneBody) -> Result<HttpPayload> {
+    let scope = parse_single_scope(body.scope.as_deref())?;
+    let (not_for, clear_not_for) = if body.clear_not_for {
+        (None, true)
+    } else if let Some(ref nf) = body.not_for {
+        if nf.trim().is_empty() {
+            (None, true)
+        } else {
+            (Some(nf.trim().to_string()), false)
+        }
+    } else {
+        (None, false)
+    };
+
+    let (snapshot_id, warnings) = edit_scene_impl(
+        ctx,
+        scene_id,
+        body.description,
+        body.mode,
+        not_for,
+        clear_not_for,
+        scope,
+    )?;
+    let payload = serde_json::json!({
+        "scope": scope.as_str(),
+        "scene_id": scene_id,
+        "snapshot_id": snapshot_id,
+    });
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+fn api_scene_add_skill(
+    ctx: &CliContext,
+    scene_id: &str,
+    body: AddSceneSkillBody,
+) -> Result<HttpPayload> {
+    let scope = parse_single_scope(body.scope.as_deref())?;
+    let entry = SceneSkillEntry {
+        id: body.skill_id.trim().to_string(),
+        role: clean_opt_string(body.role),
+        use_when: clean_opt_string(body.use_when),
+        note: clean_opt_string(body.note),
+        mount: body.mount,
+    };
+    let (snapshot_id, warnings) = add_skill_to_scene_impl(ctx, scene_id, entry, scope)?;
+    let payload = serde_json::json!({
+        "scope": scope.as_str(),
+        "scene_id": scene_id,
+        "skill_id": body.skill_id.trim(),
+        "snapshot_id": snapshot_id,
+    });
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+#[derive(Debug, Serialize)]
+struct WebScenePreview {
+    #[serde(flatten)]
+    preview: ScenePreview,
+    /// Convenience aliases kept in sync with `rendered_skill_md` & `entry_body_bytes`.
+    skill_md: String,
+    body_bytes: usize,
+    stub_entries: Vec<serde_json::Value>,
+}
+
+fn api_scene_preview(
+    ctx: &CliContext,
+    scene_id: &str,
+    query: &BTreeMap<String, String>,
+) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let scope: CompileScope = parse_scope_arg(
+        query
+            .get("scope")
+            .map(String::as_str)
+            .or(Some("global")),
+    )?
+    .into();
+    let target = match query.get("target").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(raw.parse::<ToolTarget>()?),
+        None => None,
+    };
+    let allow_downgrade = query
+        .get("allow_downgrade")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let project_root = if scope.includes_project()
+        && (scope == CompileScope::Project || ctx.project_root.join(".skillscene.yaml").is_file())
+    {
+        Some(ctx.project_root.as_path())
+    } else {
+        None
+    };
+
+    let prev = preview_scene(
+        &ctx.paths,
+        &db,
+        &ScenePreviewRequest {
+            scene_id,
+            scope,
+            project_root,
+            user_home: &ctx.user_home,
+            target,
+            allow_downgrade,
+        },
+    )?;
+
+    let warnings = prev.warnings.clone();
+    let skill_md = prev.rendered_skill_md.clone();
+    let body_bytes = prev.entry_body_bytes;
+    let stub_entries: Vec<serde_json::Value> = prev
+        .members
+        .iter()
+        .filter(|m| m.resolved_mount.as_str() == "stub")
+        .map(|m| {
+            serde_json::json!({
+                "skill_id": m.skill_id,
+                "artifact_name": m.skill_id,
+                "stub_description": m.stub_description,
+                "trusted": m.trusted,
+            })
+        })
+        .collect();
+
+    let payload = WebScenePreview {
+        preview: prev,
+        skill_md,
+        body_bytes,
+        stub_entries,
+    };
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+fn api_search(ctx: &CliContext, query: &BTreeMap<String, String>) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let _ = sync_index(&ctx.paths, &db);
+    let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    let q = query.get("q").map(String::as_str).unwrap_or("");
+    let scene = query
+        .get("scene")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(10)
+        .clamp(1, 50);
+
+    let hits = find(&db, Some(&global_cfg), q, scene, limit)?;
+    let payload = serde_json::json!({
+        "query": q,
+        "total": hits.len(),
+        "hits": hits,
+    });
+    Ok(HttpPayload::ok(payload))
+}
+
+fn api_load(
+    ctx: &CliContext,
+    skill_id: &str,
+    query: &BTreeMap<String, String>,
+) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let resource = query
+        .get("resource")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let proj_opt = if ctx.project_root.join(".skillscene.yaml").is_file() {
+        Some(ctx.project_root.as_path())
+    } else {
+        None
+    };
+    let result = load(&ctx.paths, &db, skill_id, resource, proj_opt)?;
+    Ok(HttpPayload::ok(result))
+}
+
+// ============================================================================
+// End-to-End HTTP Integration Tests (100% TempDir & 127.0.0.1:0 Isolated)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::net::TcpStream;
+    use std::path::Path;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    struct RawHttpResponse {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        body: String,
+    }
+
+    impl RawHttpResponse {
+        fn json(&self) -> serde_json::Value {
+            serde_json::from_str(&self.body)
+                .unwrap_or_else(|e| panic!("Expected JSON body, got error {e}: {}", self.body))
+        }
+    }
+
+    fn http_request(
+        port: u16,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> RawHttpResponse {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let has_host = extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Host"));
+        let body_bytes = body.unwrap_or("").as_bytes();
+
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        if !has_host {
+            req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+        }
+        req.push_str("Connection: close\r\n");
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        }
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+
+        stream.write_all(req.as_bytes()).unwrap();
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).unwrap();
+        }
+        stream.flush().unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let raw_str = String::from_utf8(raw).expect("utf8 http response");
+        let (head, raw_body) = raw_str
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("Malformed HTTP response: {raw_str}"));
+
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status");
+
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        let body = if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            decode_chunked(raw_body)
+        } else {
+            raw_body.to_string()
+        };
+
+        RawHttpResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    fn decode_chunked(input: &str) -> String {
+        let mut out = String::new();
+        let mut rest = input;
+        while let Some((size_hex, after_size)) = rest.split_once("\r\n") {
+            let size = usize::from_str_radix(size_hex.trim(), 16).unwrap_or(0);
+            if size == 0 {
+                break;
+            }
+            if after_size.len() < size {
+                out.push_str(after_size);
+                break;
+            }
+            out.push_str(&after_size[..size]);
+            rest = after_size[size..].strip_prefix("\r\n").unwrap_or("");
+        }
+        out
+    }
+
+    fn create_test_skill(dir: &Path, name: &str, frontmatter: &str, body: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\n{frontmatter}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    fn isolated_ctx(tmp: &TempDir) -> CliContext {
+        let home = tmp.path().join("ss-home");
+        let user_home = tmp.path().join("user-home");
+        let project_root = tmp.path().join("workspace");
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(&project_root).unwrap();
+        CliContext {
+            paths: crate::store::SkillScenePaths::from_home(home),
+            user_home,
+            project_root,
+            json: true,
+        }
+    }
+
+    #[test]
+    fn static_assets_and_security_guardrails_enforced() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+
+        // 1. GET /, /styles.css, /app.js return 200 with injected CSRF token & Cache-Control: no-store
+        let idx = http_request(port, "GET", "/", &[], None);
+        assert_eq!(idx.status, 200);
+        assert_eq!(idx.headers.get("cache-control").map(String::as_str), Some("no-store"));
+        assert!(!idx.body.contains(CSRF_PLACEHOLDER));
+        assert!(idx.body.contains(&token));
+
+        let css = http_request(port, "GET", "/styles.css", &[], None);
+        assert_eq!(css.status, 200);
+        assert!(css.headers.get("content-type").unwrap().contains("text/css"));
+        assert!(css.body.contains("--bg-canvas"));
+
+        let js = http_request(port, "GET", "/app.js", &[], None);
+        assert_eq!(js.status, 200);
+        assert!(js.headers.get("content-type").unwrap().contains("javascript"));
+        assert!(js.body.contains("X-SkillScene-Token"));
+
+        // 2. Missing X-SkillScene-Token on POST -> 403
+        let no_tok = http_request(
+            port,
+            "POST",
+            "/api/scenes",
+            &[],
+            Some(r#"{"id":"x","description":"y"}"#),
+        );
+        assert_eq!(no_tok.status, 403);
+        assert_eq!(no_tok.json()["ok"], false);
+
+        // 3. Wrong X-SkillScene-Token on POST -> 403
+        let bad_tok = http_request(
+            port,
+            "POST",
+            "/api/scenes",
+            &[("X-SkillScene-Token", "deadbeef")],
+            Some(r#"{"id":"x","description":"y"}"#),
+        );
+        assert_eq!(bad_tok.status, 403);
+
+        // 4. Evil Origin even with valid CSRF token -> 403
+        let evil_origin = http_request(
+            port,
+            "POST",
+            "/api/scenes",
+            &[
+                ("X-SkillScene-Token", token.as_str()),
+                ("Origin", "https://evil.example"),
+            ],
+            Some(r#"{"id":"x","description":"y"}"#),
+        );
+        assert_eq!(evil_origin.status, 403);
+
+        // 5. Evil Host header (DNS Rebinding) even on GET -> 403
+        let evil_host = http_request(
+            port,
+            "GET",
+            "/api/overview",
+            &[("Host", "evil.example:17320")],
+            None,
+        );
+        assert_eq!(evil_host.status, 403);
+
+        server.stop();
+    }
+
+    #[test]
+    fn full_http_business_loop_with_stub_trust_preview_compile_search_and_undo() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let user_home = ctx.user_home.clone();
+
+        // Prepare two source skills in TempDir:
+        // (1) Pure knowledge skill with an extra reference resource
+        let pure_src = tmp.path().join("src-react-craft");
+        create_test_skill(
+            &pure_src,
+            "react-craft",
+            "description: React component composition and hooks guidelines.",
+            "# React Craft\n\nPrefer derived state over effects.",
+        );
+        fs::create_dir_all(pure_src.join("references")).unwrap();
+        fs::write(
+            pure_src.join("references/hooks.md"),
+            "# Hooks Guide\nKeep effects pure.\n",
+        )
+        .unwrap();
+
+        // (2) Scripted + context:fork skill (should resolve to Tier 0-Stub inside a scene)
+        let script_src = tmp.path().join("src-deploy-helper");
+        create_test_skill(
+            &script_src,
+            "deploy-helper",
+            "description: Automated release checker.\ncontext: fork\nallowed-tools: Read, Bash(git:*)",
+            "# Deploy Helper\n\nRun scripts/check.sh before tagging.",
+        );
+        fs::create_dir_all(script_src.join("scripts")).unwrap();
+        fs::write(script_src.join("scripts/check.sh"), "#!/bin/sh\necho ok\n").unwrap();
+
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_headers = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // 1. Initial GET /api/overview
+        let ov0 = http_request(port, "GET", "/api/overview?scope=all", &[], None);
+        assert_eq!(ov0.status, 200);
+        let ov0_json = ov0.json();
+        assert_eq!(ov0_json["ok"], true);
+        assert_eq!(ov0_json["data"]["counts"]["library_total"], 0);
+
+        // 2. POST /api/library/add (both pure & scripted skills)
+        let add1_body = serde_json::json!({
+            "source": pure_src.to_string_lossy(),
+            "id": "react-craft"
+        })
+        .to_string();
+        let add1 = http_request(port, "POST", "/api/library/add", &auth_headers, Some(&add1_body));
+        assert_eq!(add1.status, 200, "add1 failed: {}", add1.body);
+        assert_eq!(add1.json()["data"]["record"]["id"], "react-craft");
+
+        let add2_body = serde_json::json!({
+            "source": script_src.to_string_lossy(),
+            "id": "deploy-helper"
+        })
+        .to_string();
+        let add2 = http_request(port, "POST", "/api/library/add", &auth_headers, Some(&add2_body));
+        assert_eq!(add2.status, 200, "add2 failed: {}", add2.body);
+        assert_eq!(add2.json()["data"]["record"]["risk_level"], "scripts_unreviewed");
+
+        // 3. GET /api/library/:id detail check
+        let detail = http_request(port, "GET", "/api/library/deploy-helper", &[], None);
+        assert_eq!(detail.status, 200);
+        let detail_json = detail.json();
+        assert_eq!(detail_json["data"]["trusted"], false);
+        assert!(detail_json["data"]["raw_skill_md"]
+            .as_str()
+            .unwrap()
+            .contains("context: fork"));
+
+        // 4. POST /api/library/:id/trust -> upgrades to scripts_reviewed
+        let trust = http_request(
+            port,
+            "POST",
+            "/api/library/deploy-helper/trust",
+            &auth_headers,
+            Some(r#"{"trusted":true}"#),
+        );
+        assert_eq!(trust.status, 200, "trust failed: {}", trust.body);
+        assert_eq!(trust.json()["data"]["trusted"], true);
+        assert_eq!(trust.json()["data"]["risk_level"], "scripts_reviewed");
+
+        // 5. POST /api/scenes -> create frontend-suite
+        let create_scene = http_request(
+            port,
+            "POST",
+            "/api/scenes",
+            &auth_headers,
+            Some(r#"{"id":"frontend-suite","description":"Frontend React and release engineering workflows.","mode":"explicit"}"#),
+        );
+        assert_eq!(create_scene.status, 200, "create scene failed: {}", create_scene.body);
+
+        // 6. POST /api/scenes/:id/skills -> add both skills with mount: auto
+        let add_m1 = http_request(
+            port,
+            "POST",
+            "/api/scenes/frontend-suite/skills",
+            &auth_headers,
+            Some(r#"{"skill_id":"react-craft","mount":"auto","use_when":"Building React UI"}"#),
+        );
+        assert_eq!(add_m1.status, 200, "add_m1 failed: {}", add_m1.body);
+
+        let add_m2 = http_request(
+            port,
+            "POST",
+            "/api/scenes/frontend-suite/skills",
+            &auth_headers,
+            Some(r#"{"skill_id":"deploy-helper","mount":"auto","use_when":"Running pre-release checks"}"#),
+        );
+        assert_eq!(add_m2.status, 200, "add_m2 failed: {}", add_m2.body);
+
+        // 7. GET /api/scenes/:id/preview -> verifies Inline + Tier 0-Stub resolution & SKILL.md
+        let prev = http_request(
+            port,
+            "GET",
+            "/api/scenes/frontend-suite/preview?scope=global",
+            &[],
+            None,
+        );
+        assert_eq!(prev.status, 200, "preview failed: {}", prev.body);
+        let prev_json = prev.json();
+        assert_eq!(prev_json["data"]["inline_count"], 1);
+        assert_eq!(prev_json["data"]["stub_count"], 1);
+        assert!(prev_json["data"]["rendered_skill_md"]
+            .as_str()
+            .unwrap()
+            .contains("[Native Stub]"));
+        assert_eq!(prev_json["data"]["stub_entries"].as_array().unwrap().len(), 1);
+        assert_eq!(prev_json["data"]["stub_entries"][0]["skill_id"], "deploy-helper");
+
+        // 8. POST /api/compile (dry-run then apply)
+        let dry = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"global","targets":["claude-code"],"dry_run":true}"#),
+        );
+        assert_eq!(dry.status, 200, "dry compile failed: {}", dry.body);
+        assert_eq!(dry.json()["data"]["dry_run"], true);
+
+        let apply = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"global","targets":["claude-code"],"dry_run":false}"#),
+        );
+        assert_eq!(apply.status, 200, "apply compile failed: {}", apply.body);
+        assert_eq!(apply.json()["data"]["dry_run"], false);
+        assert!(user_home
+            .join(".claude/skills/scene-frontend-suite/SKILL.md")
+            .is_file());
+        let stub_md = fs::read_to_string(
+            user_home.join(".claude/skills/deploy-helper/SKILL.md"),
+        )
+        .expect("tier0-stub deployed");
+        assert!(stub_md.contains("Via scene-frontend-suite"));
+        assert!(stub_md.contains("context: fork"));
+
+        // 9. GET /api/search & GET /api/load/:id (+ resource)
+        let search = http_request(port, "GET", "/api/search?q=react&limit=5", &[], None);
+        assert_eq!(search.status, 200, "search failed: {}", search.body);
+        let hits = search.json()["data"]["hits"].as_array().unwrap().clone();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0]["id"], "react-craft");
+
+        let loaded = http_request(port, "GET", "/api/load/react-craft", &[], None);
+        assert_eq!(loaded.status, 200, "load failed: {}", loaded.body);
+        let loaded_json = loaded.json();
+        assert_eq!(loaded_json["data"]["kind"], "skill");
+        assert!(loaded_json["data"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("SKILL_ROOT:"));
+
+        let res = http_request(
+            port,
+            "GET",
+            "/api/load/react-craft?resource=references%2Fhooks.md",
+            &[],
+            None,
+        );
+        assert_eq!(res.status, 200, "load resource failed: {}", res.body);
+        let res_json = res.json();
+        assert_eq!(res_json["data"]["kind"], "resource");
+        assert!(res_json["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Keep effects pure"));
+
+        // 10. Overview reflects 4-tier counts and observed Tier 2 load telemetry
+        let ov1 = http_request(port, "GET", "/api/overview?scope=all", &[], None);
+        assert_eq!(ov1.status, 200);
+        let ov1_json = ov1.json();
+        assert_eq!(ov1_json["data"]["counts"]["library_total"], 2);
+        assert_eq!(ov1_json["data"]["counts"]["tier0_stub_count"], 1);
+        assert_eq!(ov1_json["data"]["counts"]["tier1_scene_count"], 1);
+        assert!(
+            ov1_json["data"]["audit"]["tier2_observed"]["active_count"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+
+        // 11. Mutate scene, list snapshots, then POST /api/undo to revert
+        let edit = http_request(
+            port,
+            "PUT",
+            "/api/scenes/frontend-suite",
+            &auth_headers,
+            Some(r#"{"description":"Temporarily mutated description."}"#),
+        );
+        assert_eq!(edit.status, 200, "edit failed: {}", edit.body);
+
+        let snaps = http_request(port, "GET", "/api/snapshots", &[], None);
+        assert_eq!(snaps.status, 200);
+        let snap_list = snaps.json()["data"]["snapshots"].as_array().unwrap().clone();
+        assert!(!snap_list.is_empty());
+
+        let undo = http_request(port, "POST", "/api/undo", &auth_headers, Some("{}"));
+        assert_eq!(undo.status, 200, "undo failed: {}", undo.body);
+        assert_eq!(undo.json()["ok"], true);
+
+        let cfg_after = http_request(port, "GET", "/api/config", &[], None);
+        assert_eq!(cfg_after.status, 200);
+        assert_eq!(
+            cfg_after.json()["data"]["global"]["scenes"]["frontend-suite"]["trigger"]["description"],
+            "Frontend React and release engineering workflows."
+        );
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_scan_adopt_promote_demote_strategy_shared_gate_clean_and_delete() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let user_home = ctx.user_home.clone();
+        let project_root = ctx.project_root.clone();
+
+        // Seed an unmanaged local skill under isolated ~/.claude/skills/ for scan & adopt
+        let local_claude_skill = user_home.join(".claude/skills/perf-checklist");
+        create_test_skill(
+            &local_claude_skill,
+            "perf-checklist",
+            "description: Profiling and latency checklist.",
+            "# Perf Checklist\nMeasure first.",
+        );
+
+        // Seed a minimal project `.skillscene.yaml` targeting codex + antigravity (shared `.agents/skills`)
+        fs::write(
+            project_root.join(".skillscene.yaml"),
+            "version: 1\nproject: web-demo\ngit_strategy: local-exclude\ntargets:\n  - codex\n  - antigravity\nagents_md: off\n",
+        )
+        .unwrap();
+
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_headers = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // 1. Scan & Adopt
+        let scan = http_request(port, "POST", "/api/library/scan", &auth_headers, Some("{}"));
+        assert_eq!(scan.status, 200, "scan failed: {}", scan.body);
+        assert_eq!(scan.json()["data"]["discovered"][0]["suggested_id"], "perf-checklist");
+
+        let adopt = http_request(
+            port,
+            "POST",
+            "/api/library/adopt",
+            &auth_headers,
+            Some(r#"{"target":"perf-checklist"}"#),
+        );
+        assert_eq!(adopt.status, 200, "adopt failed: {}", adopt.body);
+        assert_eq!(adopt.json()["data"]["record"]["id"], "perf-checklist");
+
+        // 2. Promote to Tier 0 (project) -> compile without shared triggers 409 E_SHARED_DIR_IMPACT
+        let promo = http_request(
+            port,
+            "POST",
+            "/api/direct/promote",
+            &auth_headers,
+            Some(r#"{"skill_id":"perf-checklist","scope":"project","reason":"always-on"}"#),
+        );
+        assert_eq!(promo.status, 200, "promote failed: {}", promo.body);
+
+        let blocked = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"project","dry_run":false,"shared":false}"#),
+        );
+        assert_eq!(blocked.status, 409, "expected 409 shared gate: {}", blocked.body);
+        assert_eq!(blocked.json()["errors"][0]["code"], "E_SHARED_DIR_IMPACT");
+
+        // Confirm --shared succeeds and writes to .agents/skills/perf-checklist
+        let applied = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"project","dry_run":false,"shared":true}"#),
+        );
+        assert_eq!(applied.status, 200, "shared compile failed: {}", applied.body);
+        assert!(project_root.join(".agents/skills/perf-checklist/SKILL.md").is_file());
+
+        // 3. Project strategy switch
+        let strat = http_request(
+            port,
+            "POST",
+            "/api/project/strategy",
+            &auth_headers,
+            Some(r#"{"git_strategy":"repo-committed","agents_md":"managed-block"}"#),
+        );
+        assert_eq!(strat.status, 200, "strategy failed: {}", strat.body);
+        assert_eq!(strat.json()["data"]["git_strategy"], "repo-committed");
+        assert_eq!(strat.json()["data"]["agents_md"], "managed-block");
+
+        // 4. Clean project with shared=true
+        let cleaned = http_request(
+            port,
+            "POST",
+            "/api/clean",
+            &auth_headers,
+            Some(r#"{"scope":"project","dry_run":false,"shared":true}"#),
+        );
+        assert_eq!(cleaned.status, 200, "clean failed: {}", cleaned.body);
+
+        // 5. Demote to tier2, scene member delete, scene delete, and library delete
+        let demote = http_request(
+            port,
+            "POST",
+            "/api/direct/demote",
+            &auth_headers,
+            Some(r#"{"skill_id":"perf-checklist","scope":"project","to":"tier2"}"#),
+        );
+        assert_eq!(demote.status, 200, "demote failed: {}", demote.body);
+
+        let sc = http_request(
+            port,
+            "POST",
+            "/api/scenes",
+            &auth_headers,
+            Some(r#"{"id":"perf-ops","description":"Performance diagnostics.","mode":"explicit"}"#),
+        );
+        assert_eq!(sc.status, 200);
+        let add_mem = http_request(
+            port,
+            "POST",
+            "/api/scenes/perf-ops/skills",
+            &auth_headers,
+            Some(r#"{"skill_id":"perf-checklist","mount":"inline"}"#),
+        );
+        assert_eq!(add_mem.status, 200);
+        let del_mem = http_request(
+            port,
+            "DELETE",
+            "/api/scenes/perf-ops/skills/perf-checklist",
+            &auth_headers,
+            None,
+        );
+        assert_eq!(del_mem.status, 200);
+        let del_scene = http_request(port, "DELETE", "/api/scenes/perf-ops", &auth_headers, None);
+        assert_eq!(del_scene.status, 200);
+        let del_lib = http_request(
+            port,
+            "DELETE",
+            "/api/library/perf-checklist",
+            &auth_headers,
+            None,
+        );
+        assert_eq!(del_lib.status, 200);
+
+        server.stop();
+    }
+
+    #[test]
+    fn library_endpoints_detect_live_disk_script_tampering_and_revoke_trust() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let store_dir = ctx.paths.store_dir();
+
+        let script_src = tmp.path().join("src-tamper-skill");
+        create_test_skill(
+            &script_src,
+            "tamper-skill",
+            "description: Security audit helper.",
+            "# Tamper Skill\nRuns scripts/audit.sh",
+        );
+        fs::create_dir_all(script_src.join("scripts")).unwrap();
+        fs::write(script_src.join("scripts/audit.sh"), "#!/bin/sh\necho clean\n").unwrap();
+
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_headers = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // 1. Add and trust the scripted skill
+        let add_body = serde_json::json!({
+            "source": script_src.to_string_lossy(),
+            "id": "tamper-skill"
+        })
+        .to_string();
+        assert_eq!(
+            http_request(port, "POST", "/api/library/add", &auth_headers, Some(&add_body)).status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/library/tamper-skill/trust",
+                &auth_headers,
+                Some(r#"{"trusted":true}"#),
+            )
+            .status,
+            200
+        );
+
+        let before_detail = http_request(port, "GET", "/api/library/tamper-skill", &[], None).json();
+        assert_eq!(before_detail["data"]["trusted"], true);
+        assert_eq!(before_detail["data"]["record"]["risk_level"], "scripts_reviewed");
+        let original_sha = before_detail["data"]["record"]["content_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Tamper directly with the script on disk inside ~/.skillscene/store/
+        fs::write(
+            store_dir.join("tamper-skill/scripts/audit.sh"),
+            "#!/bin/sh\necho TAMPERED\n",
+        )
+        .unwrap();
+
+        // 3. Both GET /api/library and GET /api/library/:id must IMMEDIATELY revoke trust & update hash
+        let after_list = http_request(port, "GET", "/api/library", &[], None).json();
+        let item = after_list["data"]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "tamper-skill")
+            .expect("tamper-skill in list");
+        assert_eq!(item["trusted"], false);
+        assert!(item["trusted_at"].is_null());
+        assert_eq!(item["risk_level"], "scripts_unreviewed");
+        assert_ne!(item["content_sha256"].as_str().unwrap(), original_sha);
+
+        let after_detail = http_request(port, "GET", "/api/library/tamper-skill", &[], None).json();
+        assert_eq!(after_detail["data"]["trusted"], false);
+        assert!(after_detail["data"]["trusted_at"].is_null());
+        assert_eq!(after_detail["data"]["record"]["trusted"], false);
+        assert_eq!(after_detail["data"]["record"]["risk_level"], "scripts_unreviewed");
+        assert_eq!(after_detail["data"]["analysis"]["risk_level"], "scripts_unreviewed");
+        assert_ne!(
+            after_detail["data"]["record"]["content_sha256"].as_str().unwrap(),
+            original_sha
+        );
+
+        server.stop();
+    }
+}

@@ -16,6 +16,7 @@ pub const MAX_SKILL_ID_LEN: usize = 64;
 pub const DEFAULT_MAX_DESC_CHARS: usize = 1024;
 pub const DEFAULT_CODEX_DESC_WARN_BYTES: usize = 256;
 pub const DEFAULT_MAX_SCENE_BODY_KB: usize = 24;
+pub const DEFAULT_MAX_STUB_ENTRIES_WARN: usize = 15;
 pub const CLAUDE_COMBINED_DESC_LIMIT_CHARS: usize = 1536;
 pub const MANAGED_BLOCK_MAX_BYTES: usize = 1536;
 
@@ -37,6 +38,10 @@ fn default_codex_desc_warn_bytes() -> usize {
 
 fn default_max_scene_body_kb() -> usize {
     DEFAULT_MAX_SCENE_BODY_KB
+}
+
+fn default_max_stub_entries_warn() -> usize {
+    DEFAULT_MAX_STUB_ENTRIES_WARN
 }
 
 fn default_targets() -> Vec<ToolTarget> {
@@ -140,6 +145,93 @@ pub enum AgentsMdMode {
     #[default]
     Off,
     ManagedBlock,
+}
+
+/// Controls how a member skill inside a Tier 1 scene is compiled and mounted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneMountMode {
+    /// Pure-knowledge skills inline into `references/<id>/guide.md`;
+    /// elevated/script skills follow `BudgetGuard::tier1_capability_policy` (default: Tier 0-Stub).
+    #[default]
+    Auto,
+    /// Inline into `references/<id>/guide.md` (requires pure knowledge or `--allow-downgrade`).
+    Inline,
+    /// Mount silently as a native Tier 0-Stub alongside the Tier 1 scene pack.
+    Stub,
+}
+
+impl SceneMountMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Inline => "inline",
+            Self::Stub => "stub",
+        }
+    }
+}
+
+impl fmt::Display for SceneMountMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SceneMountMode {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "inline" => Ok(Self::Inline),
+            "stub" => Ok(Self::Stub),
+            other => Err(AppError::invalid_config(format!(
+                "Unknown mount mode '{}'. Valid values: auto, inline, stub",
+                other
+            ))),
+        }
+    }
+}
+
+/// Compiler policy when an elevated/script skill appears inside a Tier 1 scene with `mount: auto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier1CapabilityPolicy {
+    /// Automatically mount elevated/script members as silent native Tier 0-Stubs (default).
+    #[default]
+    Stub,
+    /// Hard-reject elevated/script members in Tier 1 with `E_CAPABILITY_VIOLATION`.
+    Block,
+}
+
+impl Tier1CapabilityPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stub => "stub",
+            Self::Block => "block",
+        }
+    }
+}
+
+impl fmt::Display for Tier1CapabilityPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Tier1CapabilityPolicy {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stub" => Ok(Self::Stub),
+            "block" => Ok(Self::Block),
+            other => Err(AppError::invalid_config(format!(
+                "Unknown tier1_capability_policy '{}'. Valid values: stub, block",
+                other
+            ))),
+        }
+    }
 }
 
 /// Checks whether a skill or directory name collides with Claude Code reserved names.
@@ -326,6 +418,10 @@ pub struct BudgetGuard {
     pub max_scene_body_kb: usize,
     #[serde(default = "default_true")]
     pub enforce_tier1_capability_gate: bool,
+    #[serde(default)]
+    pub tier1_capability_policy: Tier1CapabilityPolicy,
+    #[serde(default = "default_max_stub_entries_warn")]
+    pub max_stub_entries_warn: usize,
 }
 
 impl Default for BudgetGuard {
@@ -335,6 +431,21 @@ impl Default for BudgetGuard {
             codex_desc_warn_bytes: DEFAULT_CODEX_DESC_WARN_BYTES,
             max_scene_body_kb: DEFAULT_MAX_SCENE_BODY_KB,
             enforce_tier1_capability_gate: true,
+            tier1_capability_policy: Tier1CapabilityPolicy::Stub,
+            max_stub_entries_warn: DEFAULT_MAX_STUB_ENTRIES_WARN,
+        }
+    }
+}
+
+impl BudgetGuard {
+    /// Effective Tier 1 capability policy:
+    /// - When `enforce_tier1_capability_gate == false`, returns `None` (legacy downgrade allowed).
+    /// - When `enforce_tier1_capability_gate == true`, returns `Some(tier1_capability_policy)` (`Stub` or `Block`).
+    pub const fn effective_tier1_policy(&self) -> Option<Tier1CapabilityPolicy> {
+        if !self.enforce_tier1_capability_gate {
+            None
+        } else {
+            Some(self.tier1_capability_policy)
         }
     }
 }
@@ -376,6 +487,8 @@ pub struct SceneSkillEntry {
     pub use_when: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default)]
+    pub mount: SceneMountMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1099,6 +1212,18 @@ scenes:
             let cfg = GlobalConfig::load(&scenes_example).unwrap();
             assert_eq!(cfg.version, 1);
             assert!(cfg.scenes.contains_key("frontend-craft"));
+            assert_eq!(
+                cfg.defaults.budget_guard.tier1_capability_policy,
+                Tier1CapabilityPolicy::Stub
+            );
+            assert_eq!(
+                cfg.defaults.budget_guard.max_stub_entries_warn,
+                DEFAULT_MAX_STUB_ENTRIES_WARN
+            );
+            assert_eq!(
+                cfg.scenes["frontend-craft"].skills[0].mount,
+                SceneMountMode::Auto
+            );
         }
         let project_example = manifest_dir.join("docs/examples/.skillscene.yaml");
         if project_example.is_file() {
@@ -1107,5 +1232,72 @@ scenes:
             assert_eq!(cfg.git_strategy, GitStrategy::LocalExclude);
             assert_eq!(cfg.agents_md, AgentsMdMode::Off);
         }
+    }
+
+    #[test]
+    fn parses_scene_mount_modes_and_tier1_capability_policy() {
+        let yaml = r#"
+version: 1
+defaults:
+  targets: [claude-code, codex]
+  budget_guard:
+    enforce_tier1_capability_gate: true
+    tier1_capability_policy: block
+    max_stub_entries_warn: 10
+scenes:
+  qa:
+    trigger:
+      mode: explicit
+      description: "QA workflows and testing guidelines."
+    skills:
+      - id: playwright-e2e
+        mount: stub
+      - id: react-testing
+        mount: inline
+      - id: unit-patterns
+"#;
+        let cfg: GlobalConfig = serde_yaml::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.defaults.budget_guard.tier1_capability_policy,
+            Tier1CapabilityPolicy::Block
+        );
+        assert_eq!(
+            cfg.defaults.budget_guard.effective_tier1_policy(),
+            Some(Tier1CapabilityPolicy::Block)
+        );
+        assert_eq!(cfg.defaults.budget_guard.max_stub_entries_warn, 10);
+
+        let skills = &cfg.scenes["qa"].skills;
+        assert_eq!(skills[0].mount, SceneMountMode::Stub);
+        assert_eq!(skills[1].mount, SceneMountMode::Inline);
+        assert_eq!(skills[2].mount, SceneMountMode::Auto);
+
+        // Legacy enforce_tier1_capability_gate: false disables policy gate
+        let mut legacy = BudgetGuard::default();
+        assert_eq!(
+            legacy.effective_tier1_policy(),
+            Some(Tier1CapabilityPolicy::Stub)
+        );
+        legacy.enforce_tier1_capability_gate = false;
+        assert_eq!(legacy.effective_tier1_policy(), None);
+
+        assert_eq!("auto".parse::<SceneMountMode>().unwrap(), SceneMountMode::Auto);
+        assert_eq!(
+            "inline".parse::<SceneMountMode>().unwrap(),
+            SceneMountMode::Inline
+        );
+        assert_eq!("stub".parse::<SceneMountMode>().unwrap(), SceneMountMode::Stub);
+        assert!("invalid".parse::<SceneMountMode>().is_err());
+
+        assert_eq!(
+            "stub".parse::<Tier1CapabilityPolicy>().unwrap(),
+            Tier1CapabilityPolicy::Stub
+        );
+        assert_eq!(
+            "block".parse::<Tier1CapabilityPolicy>().unwrap(),
+            Tier1CapabilityPolicy::Block
+        );
+        assert!("invalid".parse::<Tier1CapabilityPolicy>().is_err());
     }
 }

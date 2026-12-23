@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::schema::{RiskLevel, SkillCapability, TierRestriction};
 
-const DB_SCHEMA_VERSION: i32 = 1;
+const DB_SCHEMA_VERSION: i32 = 2;
 
-/// Row stored in the `skills` table of `state.db`.
+/// Row stored in the `skills` table of `state.db`, enriched with live script-trust state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRecord {
     pub id: String,
@@ -29,6 +29,20 @@ pub struct SkillRecord {
     pub resource_files: Vec<String>,
     pub installed_at: String,
     pub updated_at: String,
+    /// True iff `trusted_scripts` has a row matching `content_sha256`.
+    #[serde(default)]
+    pub trusted: bool,
+    /// Timestamp when the current `content_sha256` was explicitly trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_at: Option<String>,
+}
+
+/// Row stored in `trusted_scripts` pinning trust strictly to an exact `content_sha256`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedScriptRecord {
+    pub skill_id: String,
+    pub trusted_sha256: String,
+    pub trusted_at: String,
 }
 
 /// Row stored in the `deployments` table of `state.db`.
@@ -221,6 +235,12 @@ impl StateDb {
                 deployments_json TEXT NOT NULL DEFAULT '[]',
                 kept_copies_json TEXT NOT NULL DEFAULT '[]'
             );
+
+            CREATE TABLE IF NOT EXISTS trusted_scripts (
+                skill_id TEXT PRIMARY KEY,
+                trusted_sha256 TEXT NOT NULL,
+                trusted_at TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -280,10 +300,13 @@ impl StateDb {
 
     pub fn get_skill(&self, skill_id: &str) -> Result<Option<SkillRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, description, source_type, source_uri, resolved_commit,
-                    content_sha256, capabilities_json, risk_level, tier_restriction,
-                    body_bytes, body_preview, resource_files_json, installed_at, updated_at
-             FROM skills WHERE id = ?1",
+            "SELECT s.id, s.name, s.description, s.source_type, s.source_uri, s.resolved_commit,
+                    s.content_sha256, s.capabilities_json, s.risk_level, s.tier_restriction,
+                    s.body_bytes, s.body_preview, s.resource_files_json, s.installed_at, s.updated_at,
+                    t.trusted_sha256, t.trusted_at
+             FROM skills s
+             LEFT JOIN trusted_scripts t ON t.skill_id = s.id
+             WHERE s.id = ?1",
         )?;
         let row = stmt
             .query_row(params![skill_id], Self::row_to_skill_record)
@@ -293,10 +316,13 @@ impl StateDb {
 
     pub fn list_skills(&self) -> Result<Vec<SkillRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, description, source_type, source_uri, resolved_commit,
-                    content_sha256, capabilities_json, risk_level, tier_restriction,
-                    body_bytes, body_preview, resource_files_json, installed_at, updated_at
-             FROM skills ORDER BY id ASC",
+            "SELECT s.id, s.name, s.description, s.source_type, s.source_uri, s.resolved_commit,
+                    s.content_sha256, s.capabilities_json, s.risk_level, s.tier_restriction,
+                    s.body_bytes, s.body_preview, s.resource_files_json, s.installed_at, s.updated_at,
+                    t.trusted_sha256, t.trusted_at
+             FROM skills s
+             LEFT JOIN trusted_scripts t ON t.skill_id = s.id
+             ORDER BY s.id ASC",
         )?;
         let rows = stmt.query_map([], Self::row_to_skill_record)?;
         let mut out = Vec::new();
@@ -308,6 +334,7 @@ impl StateDb {
 
     pub fn delete_skill(&self, skill_id: &str) -> Result<bool> {
         self.delete_skill_fts(skill_id)?;
+        let _ = self.remove_script_trust(skill_id)?;
         let affected = self
             .conn
             .execute("DELETE FROM skills WHERE id = ?1", params![skill_id])?;
@@ -315,19 +342,26 @@ impl StateDb {
     }
 
     fn row_to_skill_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {
+        let content_sha256: String = row.get(6)?;
         let caps_json: String = row.get(7)?;
         let risk_str: String = row.get(8)?;
         let tier_str: String = row.get(9)?;
         let body_bytes: i64 = row.get(10)?;
         let resources_json: String = row.get(12)?;
+        let trusted_sha256: Option<String> = row.get(15)?;
+        let raw_trusted_at: Option<String> = row.get(16)?;
 
         let capabilities: Vec<SkillCapability> =
             serde_json::from_str(&caps_json).unwrap_or_default();
-        let risk_level: RiskLevel =
+        let raw_risk: RiskLevel =
             serde_json::from_str(&format!("\"{risk_str}\"")).unwrap_or(RiskLevel::Clean);
         let tier_restriction: TierRestriction =
             serde_json::from_str(&format!("\"{tier_str}\"")).unwrap_or(TierRestriction::Any);
         let resource_files: Vec<String> = serde_json::from_str(&resources_json).unwrap_or_default();
+
+        let trusted = trusted_sha256.as_deref() == Some(content_sha256.as_str());
+        let risk_level = resolve_effective_risk(raw_risk, trusted);
+        let trusted_at = if trusted { raw_trusted_at } else { None };
 
         Ok(SkillRecord {
             id: row.get(0)?,
@@ -336,7 +370,7 @@ impl StateDb {
             source_type: row.get(3)?,
             source_uri: row.get(4)?,
             resolved_commit: row.get(5)?,
-            content_sha256: row.get(6)?,
+            content_sha256,
             capabilities,
             risk_level,
             tier_restriction,
@@ -345,7 +379,95 @@ impl StateDb {
             resource_files,
             installed_at: row.get(13)?,
             updated_at: row.get(14)?,
+            trusted,
+            trusted_at,
         })
+    }
+
+    // ---- Script trust (hash-pinned supply-chain guard) ----
+
+    pub fn set_script_trust(
+        &self,
+        skill_id: &str,
+        trusted_sha256: &str,
+    ) -> Result<TrustedScriptRecord> {
+        let trusted_at = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO trusted_scripts (skill_id, trusted_sha256, trusted_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(skill_id) DO UPDATE SET
+                trusted_sha256 = excluded.trusted_sha256,
+                trusted_at = excluded.trusted_at",
+            params![skill_id, trusted_sha256, trusted_at],
+        )?;
+        Ok(TrustedScriptRecord {
+            skill_id: skill_id.to_string(),
+            trusted_sha256: trusted_sha256.to_string(),
+            trusted_at,
+        })
+    }
+
+    pub fn remove_script_trust(&self, skill_id: &str) -> Result<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM trusted_scripts WHERE skill_id = ?1",
+            params![skill_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn get_script_trust(&self, skill_id: &str) -> Result<Option<TrustedScriptRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT skill_id, trusted_sha256, trusted_at
+             FROM trusted_scripts WHERE skill_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![skill_id], |r| {
+                Ok(TrustedScriptRecord {
+                    skill_id: r.get(0)?,
+                    trusted_sha256: r.get(1)?,
+                    trusted_at: r.get(2)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_script_trusts(&self) -> Result<Vec<TrustedScriptRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT skill_id, trusted_sha256, trusted_at
+             FROM trusted_scripts ORDER BY skill_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TrustedScriptRecord {
+                skill_id: r.get(0)?,
+                trusted_sha256: r.get(1)?,
+                trusted_at: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` iff `skill_id` has an active trust entry pinned to the exact `current_sha256`.
+    pub fn is_skill_trusted(&self, skill_id: &str, current_sha256: &str) -> Result<bool> {
+        Ok(self
+            .get_script_trust(skill_id)?
+            .is_some_and(|rec| rec.trusted_sha256 == current_sha256))
+    }
+
+    /// Computes effective `RiskLevel` for `skill_id` against a live `current_sha256`.
+    /// Upgrades `ScriptsUnreviewed` -> `ScriptsReviewed` only when `trusted_sha256 == current_sha256`.
+    pub fn effective_risk_level(
+        &self,
+        skill_id: &str,
+        raw_risk: RiskLevel,
+        current_sha256: &str,
+    ) -> Result<RiskLevel> {
+        let trusted = self.is_skill_trusted(skill_id, current_sha256)?;
+        Ok(resolve_effective_risk(raw_risk, trusted))
     }
 
     // ---- FTS5 index maintenance ----
@@ -728,6 +850,14 @@ impl StateDb {
     }
 }
 
+fn resolve_effective_risk(raw_risk: RiskLevel, trusted: bool) -> RiskLevel {
+    match (raw_risk, trusted) {
+        (RiskLevel::ScriptsUnreviewed, true) => RiskLevel::ScriptsReviewed,
+        (RiskLevel::ScriptsReviewed, false) => RiskLevel::ScriptsUnreviewed,
+        (other, _) => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +892,8 @@ mod tests {
             resource_files: vec!["references/hooks.md".to_string()],
             installed_at: now.clone(),
             updated_at: now.clone(),
+            trusted: false,
+            trusted_at: None,
         };
         db.upsert_skill(&skill).unwrap();
         db.upsert_skill_fts(
@@ -807,5 +939,62 @@ mod tests {
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].load_count, 1);
         assert_eq!(stats[0].resource_load_count, 1);
+    }
+
+    #[test]
+    fn script_trust_pins_to_exact_sha256_and_auto_revokes_on_hash_change() {
+        let db = StateDb::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let hash_v1 = format!("sha256:{}", "a".repeat(64));
+        let hash_v2 = format!("sha256:{}", "b".repeat(64));
+
+        let mut skill = SkillRecord {
+            id: "e2e-runner".to_string(),
+            name: "e2e-runner".to_string(),
+            description: "Playwright script skill".to_string(),
+            source_type: "local".to_string(),
+            source_uri: "/tmp/e2e".to_string(),
+            resolved_commit: None,
+            content_sha256: hash_v1.clone(),
+            capabilities: vec![SkillCapability::HasScripts],
+            risk_level: RiskLevel::ScriptsUnreviewed,
+            tier_restriction: TierRestriction::Tier0Only,
+            body_bytes: 80,
+            body_preview: "Run tests".to_string(),
+            resource_files: vec!["scripts/run.sh".to_string()],
+            installed_at: now.clone(),
+            updated_at: now.clone(),
+            trusted: false,
+            trusted_at: None,
+        };
+        db.upsert_skill(&skill).unwrap();
+
+        let fetched = db.get_skill("e2e-runner").unwrap().unwrap();
+        assert!(!fetched.trusted);
+        assert_eq!(fetched.risk_level, RiskLevel::ScriptsUnreviewed);
+        assert!(!db.is_skill_trusted("e2e-runner", &hash_v1).unwrap());
+
+        // Trust pinned to hash_v1
+        db.set_script_trust("e2e-runner", &hash_v1).unwrap();
+        assert!(db.is_skill_trusted("e2e-runner", &hash_v1).unwrap());
+        assert!(!db.is_skill_trusted("e2e-runner", &hash_v2).unwrap());
+
+        let trusted_rec = db.get_skill("e2e-runner").unwrap().unwrap();
+        assert!(trusted_rec.trusted);
+        assert!(trusted_rec.trusted_at.is_some());
+        assert_eq!(trusted_rec.risk_level, RiskLevel::ScriptsReviewed);
+
+        // Once skill content hash changes to hash_v2, trust automatically fails & risk reverts!
+        skill.content_sha256 = hash_v2.clone();
+        db.upsert_skill(&skill).unwrap();
+        let mutated_rec = db.get_skill("e2e-runner").unwrap().unwrap();
+        assert!(!mutated_rec.trusted);
+        assert!(mutated_rec.trusted_at.is_none());
+        assert_eq!(mutated_rec.risk_level, RiskLevel::ScriptsUnreviewed);
+        assert_eq!(
+            db.effective_risk_level("e2e-runner", RiskLevel::ScriptsUnreviewed, &hash_v2)
+                .unwrap(),
+            RiskLevel::ScriptsUnreviewed
+        );
     }
 }

@@ -237,6 +237,8 @@ pub fn index_skill(db: &StateDb, skill_id: &str, skill_dir: &Path) -> Result<boo
             .map(|r| r.installed_at.clone())
             .unwrap_or_else(|| now.clone()),
         updated_at: now,
+        trusted: false,
+        trusted_at: None,
     };
     db.upsert_skill(&record)?;
 
@@ -774,6 +776,7 @@ mod tests {
                     role: None,
                     use_when: None,
                     note: None,
+                    mount: crate::schema::SceneMountMode::Auto,
                 }],
             },
         );

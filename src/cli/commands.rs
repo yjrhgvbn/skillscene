@@ -7,23 +7,28 @@ use serde::Serialize;
 use crate::cli::{
     parse_tool_targets, BridgeCommand, CleanArgs, CliContext, CommandOutput, CompileArgs,
     DemoteTierArg, FindArgs, LibCommand, LoadArgs, ProjectCommand, PromoteTierArg, SceneCommand,
-    ScopeArg, SingleScopeArg, SnapshotsArgs, UndoArgs,
+    ScopeArg, SingleScopeArg, SnapshotsArgs, UiArgs, UndoArgs,
 };
 use crate::compiler::planner::CompileScope;
-use crate::compiler::{clean, compile, CleanOptions, CompileOptions, CompileReport};
+use crate::compiler::{
+    clean, compile, preview_scene, CleanOptions, CompileOptions, CompileReport, ScenePreview,
+    ScenePreviewRequest,
+};
 use crate::error::{AppError, ErrorCode, ErrorDetail, Result};
 use crate::schema::{
     validate_extends_entry, validate_project_skill_ref, validate_scene_id, validate_skill_id,
-    DirectSkillEntry, GitStrategy, GlobalConfig, Lockfile, ProjectConfig, ProjectDirectEntry,
-    ProjectDirectPatch, ProjectScenePatch, SceneConfig, SceneSkillEntry, SceneTrigger,
-    TriggerMode, SCHEMA_VERSION,
+    AgentsMdMode, DirectSkillEntry, GitStrategy, GlobalConfig, Lockfile, ProjectConfig,
+    ProjectDirectEntry, ProjectDirectPatch, ProjectScenePatch, RiskLevel, SceneConfig,
+    SceneMountMode, SceneSkillEntry, SceneTrigger, SkillCapability, Tier1CapabilityPolicy,
+    TierRestriction, TriggerMode, SCHEMA_VERSION,
 };
 use crate::search::{find, load, sync_index, LoadSkillResult};
 use crate::store::{
     add_skill, adopt_skill, create_snapshot, default_tool_roots_for_home, get_snapshot,
     hash_directory, is_git_source, latest_snapshot, list_skills, list_snapshots, remove_skill,
-    scan_tools, update_skill, AddSkillOptions, BridgeStatus, CreateSnapshotRequest, KeptCopyRef,
-    ListSkillsFilter, ProcessLock, SnapshotRecord, StateDb,
+    scan_tools, trust_skill_verified, untrust_skill, update_skill, AddSkillOptions, BridgeStatus,
+    CreateSnapshotRequest, KeptCopyRef, ListSkillsFilter, ProcessLock, SkillRecord,
+    SkillScenePaths, SnapshotRecord, StateDb, TrustSkillResult, UntrustSkillResult,
 };
 
 const BUNDLED_META_SKILL_MD: &str =
@@ -64,6 +69,1075 @@ fn take_config_snapshot(
     Ok(snap.id)
 }
 
+fn load_project_base(ctx: &CliContext) -> Result<(PathBuf, ProjectConfig)> {
+    let path = ctx.project_root.join(".skillscene.yaml");
+    if !path.is_file() {
+        return Err(AppError::with_hint(
+            ErrorCode::E_NOT_FOUND,
+            format!("Project config not found: {}", path.display()),
+            "Run `skillscene project init` first.",
+        ));
+    }
+    let cfg = ProjectConfig::load(&path)?;
+    Ok((path, cfg))
+}
+
+// ============================================================================
+// Reusable public business logic helpers (shared by CLI & Web UI `src/web/mod.rs`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SceneDeleteResult {
+    pub scope: String,
+    pub scene_id: String,
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromoteSkillResult {
+    pub scope: String,
+    pub skill_id: String,
+    pub to: String,
+    pub removed_from_scenes: Vec<String>,
+    pub snapshot_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DemoteSkillResult {
+    pub scope: String,
+    pub skill_id: String,
+    pub to: String,
+    pub removed_from_direct: bool,
+    pub removed_from_scenes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene_id: Option<String>,
+    pub snapshot_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SceneShowOutput {
+    pub scope: String,
+    pub scene_id: String,
+    pub artifact_name: String,
+    pub extends_global: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene: Option<SceneConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<ProjectScenePatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<ScenePreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectStrategyResult {
+    pub project: String,
+    pub git_strategy: GitStrategy,
+    pub agents_md: AgentsMdMode,
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UndoReport {
+    pub snapshot_id: String,
+    pub reason: String,
+    pub scope: String,
+    pub dry_run: bool,
+    pub restored_files: Vec<String>,
+    pub kept_copies_available: Vec<KeptCopyRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compile_report: Option<CompileReport>,
+}
+
+/// Re-hashes the on-disk central store directory for a skill record and reconciles
+/// `content_sha256`, `trusted`, `trusted_at`, and `risk_level` against `trusted_scripts`.
+/// Prevents stale SQLite hashes from reporting `trusted: true` after direct on-disk tampering.
+pub fn verify_live_skill_trust(
+    paths: &SkillScenePaths,
+    db: &StateDb,
+    record: &mut SkillRecord,
+) -> Result<()> {
+    let needs_live_check = record.trusted
+        || record.risk_level == RiskLevel::ScriptsReviewed
+        || record.capabilities.contains(&SkillCapability::HasScripts);
+    if !needs_live_check {
+        return Ok(());
+    }
+
+    let base_raw_risk = if record.risk_level == RiskLevel::ScriptsReviewed {
+        RiskLevel::ScriptsUnreviewed
+    } else {
+        record.risk_level
+    };
+
+    let skill_dir = paths.skill_dir(&record.id);
+    if !skill_dir.is_dir() {
+        record.trusted = false;
+        record.trusted_at = None;
+        record.risk_level = base_raw_risk;
+        return Ok(());
+    }
+
+    let live_sha = hash_directory(&skill_dir)?;
+    let live_trusted = db.is_skill_trusted(&record.id, &live_sha)?;
+    let live_risk = db.effective_risk_level(&record.id, base_raw_risk, &live_sha)?;
+    record.content_sha256 = live_sha;
+    record.trusted = live_trusted;
+    if !live_trusted {
+        record.trusted_at = None;
+    }
+    record.risk_level = live_risk;
+    Ok(())
+}
+
+/// Verifies on-disk SHA-256 and marks `skill_id` as hash-bound trusted (`scripts_reviewed`).
+pub fn trust_skill_impl(ctx: &CliContext, skill_id: &str) -> Result<TrustSkillResult> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    trust_skill_verified(&ctx.paths, &db, skill_id)
+}
+
+/// Revokes script trust for `skill_id`.
+pub fn untrust_skill_impl(ctx: &CliContext, skill_id: &str) -> Result<UntrustSkillResult> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    untrust_skill(&db, skill_id)
+}
+
+/// Loads scene declaration and live `compiler::preview_scene` resolution for CLI/Web inspection.
+pub fn show_scene_impl(
+    ctx: &CliContext,
+    id: &str,
+    scope: SingleScopeArg,
+) -> Result<SceneShowOutput> {
+    validate_scene_id(id)?;
+    let db = open_db(ctx)?;
+
+    let (extends_global, scene_opt, patch_opt, compile_scope, project_root_opt) = match scope {
+        SingleScopeArg::Global => {
+            let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+            let scene = global_cfg
+                .scenes
+                .get(id)
+                .cloned()
+                .ok_or_else(|| AppError::not_found(format!("Global scene '{}' not found", id)))?;
+            (false, Some(scene), None, CompileScope::Global, None)
+        }
+        SingleScopeArg::Project => {
+            let loaded = ProjectConfig::load_with_local(&ctx.project_root)?;
+            let patch = loaded.config.scenes.get(id).cloned();
+            let extended = loaded
+                .config
+                .extends
+                .iter()
+                .any(|e| e == &format!("global:{id}"));
+            if patch.is_none() && !extended {
+                return Err(AppError::not_found(format!(
+                    "Project scene '{}' not found",
+                    id
+                )));
+            }
+            (
+                extended,
+                None,
+                patch,
+                CompileScope::Project,
+                Some(ctx.project_root.as_path()),
+            )
+        }
+    };
+
+    let (preview, preview_error) = match preview_scene(
+        &ctx.paths,
+        &db,
+        &ScenePreviewRequest {
+            scene_id: id,
+            scope: compile_scope,
+            project_root: project_root_opt,
+            user_home: &ctx.user_home,
+            target: None,
+            allow_downgrade: true,
+        },
+    ) {
+        Ok(p) => (Some(p), None),
+        Err(err) => (None, Some(err.to_string())),
+    };
+
+    Ok(SceneShowOutput {
+        scope: scope.as_str().to_string(),
+        scene_id: id.to_string(),
+        artifact_name: format!("scene-{id}"),
+        extends_global,
+        scene: scene_opt,
+        patch: patch_opt,
+        preview,
+        preview_error,
+    })
+}
+
+/// Creates a new scene in global or project scope with pre-mutation snapshot.
+pub fn create_scene_impl(
+    ctx: &CliContext,
+    id: &str,
+    trigger: SceneTrigger,
+    scope: SingleScopeArg,
+) -> Result<(String, Vec<String>)> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    validate_scene_id(id)?;
+
+    match scope {
+        SingleScopeArg::Global => {
+            let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+            if cfg.scenes.contains_key(id) {
+                return Err(AppError::target_conflict(
+                    format!("Global scene '{}' already exists", id),
+                    format!("Use `skillscene scene edit {}` to update it.", id),
+                ));
+            }
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-create", "global", false)?;
+            cfg.scenes.insert(
+                id.to_string(),
+                SceneConfig {
+                    trigger,
+                    skills: Vec::new(),
+                },
+            );
+            let warnings = cfg.validate()?;
+            cfg.save(&ctx.paths.scenes_yaml())?;
+            Ok((snap, warnings))
+        }
+        SingleScopeArg::Project => {
+            let (path, mut proj) = load_project_base(ctx)?;
+            if proj.scenes.contains_key(id) {
+                return Err(AppError::target_conflict(
+                    format!("Project scene '{}' already exists", id),
+                    format!(
+                        "Use `skillscene scene edit {} --scope project` to update it.",
+                        id
+                    ),
+                ));
+            }
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-create", "project", true)?;
+            proj.scenes.insert(
+                id.to_string(),
+                ProjectScenePatch {
+                    trigger: Some(trigger),
+                    add: Vec::new(),
+                    remove: Vec::new(),
+                },
+            );
+            let warnings = proj.validate()?;
+            proj.save(&path)?;
+            Ok((snap, warnings))
+        }
+    }
+}
+
+/// Edits an existing scene's trigger fields in global or project scope.
+pub fn edit_scene_impl(
+    ctx: &CliContext,
+    id: &str,
+    description: Option<String>,
+    mode: Option<TriggerMode>,
+    not_for: Option<String>,
+    clear_not_for: bool,
+    scope: SingleScopeArg,
+) -> Result<(String, Vec<String>)> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    validate_scene_id(id)?;
+    if description.is_none() && mode.is_none() && not_for.is_none() && !clear_not_for {
+        return Err(AppError::invalid_config(
+            "Provide at least one of --description, --mode, --not-for, or --clear-not-for",
+        ));
+    }
+
+    match scope {
+        SingleScopeArg::Global => {
+            let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+            if !cfg.scenes.contains_key(id) {
+                return Err(AppError::not_found(format!(
+                    "Global scene '{}' not found",
+                    id
+                )));
+            }
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-edit", "global", false)?;
+            let sc = cfg.scenes.get_mut(id).expect("checked exists");
+            if let Some(d) = description {
+                sc.trigger.description = d.trim().to_string();
+            }
+            if let Some(m) = mode {
+                sc.trigger.mode = m;
+            }
+            if clear_not_for {
+                sc.trigger.not_for = None;
+            } else if let Some(nf) = not_for {
+                sc.trigger.not_for = Some(nf.trim().to_string());
+            }
+            let warnings = cfg.validate()?;
+            cfg.save(&ctx.paths.scenes_yaml())?;
+            Ok((snap, warnings))
+        }
+        SingleScopeArg::Project => {
+            let (path, mut proj) = load_project_base(ctx)?;
+            let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+            let base_trigger = proj
+                .scenes
+                .get(id)
+                .and_then(|p| p.trigger.clone())
+                .or_else(|| global_cfg.scenes.get(id).map(|s| s.trigger.clone()))
+                .ok_or_else(|| {
+                    AppError::not_found(format!("Project scene '{}' not found", id))
+                })?;
+
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-edit", "project", true)?;
+            let mut trigger = base_trigger;
+            if let Some(d) = description {
+                trigger.description = d.trim().to_string();
+            }
+            if let Some(m) = mode {
+                trigger.mode = m;
+            }
+            if clear_not_for {
+                trigger.not_for = None;
+            } else if let Some(nf) = not_for {
+                trigger.not_for = Some(nf.trim().to_string());
+            }
+            proj.scenes.entry(id.to_string()).or_default().trigger = Some(trigger);
+            let warnings = proj.validate()?;
+            proj.save(&path)?;
+            Ok((snap, warnings))
+        }
+    }
+}
+
+/// Deletes a scene declaration in global or project scope (records pre-delete snapshot).
+pub fn delete_scene_impl(
+    ctx: &CliContext,
+    id: &str,
+    scope: SingleScopeArg,
+) -> Result<(SceneDeleteResult, Vec<String>)> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    validate_scene_id(id)?;
+
+    match scope {
+        SingleScopeArg::Global => {
+            let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+            if !cfg.scenes.contains_key(id) {
+                return Err(AppError::not_found(format!(
+                    "Global scene '{}' not found",
+                    id
+                )));
+            }
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-delete", "global", false)?;
+            cfg.scenes.remove(id);
+            let warnings = cfg.validate()?;
+            cfg.save(&ctx.paths.scenes_yaml())?;
+            Ok((
+                SceneDeleteResult {
+                    scope: "global".to_string(),
+                    scene_id: id.to_string(),
+                    snapshot_id: snap,
+                },
+                warnings,
+            ))
+        }
+        SingleScopeArg::Project => {
+            let (path, mut proj) = load_project_base(ctx)?;
+            let ext_entry = format!("global:{id}");
+            let had_patch = proj.scenes.contains_key(id);
+            let had_ext = proj.extends.iter().any(|e| e == &ext_entry);
+            if !had_patch && !had_ext {
+                return Err(AppError::not_found(format!(
+                    "Project scene '{}' not found",
+                    id
+                )));
+            }
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-delete", "project", true)?;
+            proj.scenes.remove(id);
+            proj.extends.retain(|e| e != &ext_entry);
+            let warnings = proj.validate()?;
+            proj.save(&path)?;
+            Ok((
+                SceneDeleteResult {
+                    scope: "project".to_string(),
+                    scene_id: id.to_string(),
+                    snapshot_id: snap,
+                },
+                warnings,
+            ))
+        }
+    }
+}
+
+/// Adds or updates a skill entry inside a scene, emitting policy-aware mount advisories.
+pub fn add_skill_to_scene_impl(
+    ctx: &CliContext,
+    scene_id: &str,
+    entry: SceneSkillEntry,
+    scope: SingleScopeArg,
+) -> Result<(String, Vec<String>)> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    validate_scene_id(scene_id)?;
+    validate_skill_id(&entry.id)?;
+
+    let global_cfg_for_policy = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    let policy = global_cfg_for_policy
+        .defaults
+        .budget_guard
+        .effective_tier1_policy();
+
+    let mut warnings = Vec::new();
+    if let Some(rec) = db.get_skill(&entry.id)? {
+        if !rec.tier_restriction.allows_tier1() {
+            let has_scripts = rec.capabilities.contains(&SkillCapability::HasScripts);
+            match (entry.mount, policy) {
+                (SceneMountMode::Inline, Some(_)) => {
+                    warnings.push(format!(
+                        "Skill '{}' requires native capabilities ({:?}); explicit --mount inline will trigger E_CAPABILITY_VIOLATION at compile time unless --allow-downgrade is set (use --mount stub or promote --to tier0)",
+                        entry.id, rec.capabilities
+                    ));
+                }
+                (SceneMountMode::Auto, Some(Tier1CapabilityPolicy::Block)) => {
+                    warnings.push(format!(
+                        "Skill '{}' requires native capabilities ({:?}); tier1_capability_policy=block will trigger E_CAPABILITY_VIOLATION at compile time",
+                        entry.id, rec.capabilities
+                    ));
+                }
+                (SceneMountMode::Stub, _)
+                | (SceneMountMode::Auto, Some(Tier1CapabilityPolicy::Stub)) => {
+                    if has_scripts && !rec.trusted {
+                        warnings.push(format!(
+                            "Skill '{}' will mount as Tier 0-Stub (native top-level copy with 'Via scene-{}') and contains unreviewed scripts; review and run `skillscene lib trust {}`.",
+                            entry.id, scene_id, entry.id
+                        ));
+                    }
+                }
+                (_, None) => {}
+            }
+        }
+    } else if !ctx.paths.skill_dir(&entry.id).is_dir() {
+        warnings.push(format!(
+            "Skill '{}' is not yet in central store; install or adopt it before compiling",
+            entry.id
+        ));
+    }
+
+    match scope {
+        SingleScopeArg::Global => {
+            let mut cfg = global_cfg_for_policy;
+            if !cfg.scenes.contains_key(scene_id) {
+                return Err(AppError::not_found(format!(
+                    "Global scene '{}' not found",
+                    scene_id
+                )));
+            }
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-add-skill", "global", false)?;
+            let sc = cfg.scenes.get_mut(scene_id).expect("checked exists");
+            if let Some(existing) = sc.skills.iter_mut().find(|s| s.id == entry.id) {
+                *existing = entry;
+            } else {
+                sc.skills.push(entry);
+            }
+            warnings.extend(cfg.validate()?);
+            cfg.save(&ctx.paths.scenes_yaml())?;
+            Ok((snap, warnings))
+        }
+        SingleScopeArg::Project => {
+            let (path, mut proj) = load_project_base(ctx)?;
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-add-skill", "project", true)?;
+            let patch = proj.scenes.entry(scene_id.to_string()).or_default();
+            patch.remove.retain(|r| r != &entry.id);
+            if let Some(existing) = patch.add.iter_mut().find(|s| s.id == entry.id) {
+                *existing = entry;
+            } else {
+                patch.add.push(entry);
+            }
+            warnings.extend(proj.validate()?);
+            proj.save(&path)?;
+            Ok((snap, warnings))
+        }
+    }
+}
+
+/// Removes a skill from a scene in global or project scope.
+pub fn remove_skill_from_scene_impl(
+    ctx: &CliContext,
+    scene_id: &str,
+    skill_id: &str,
+    scope: SingleScopeArg,
+) -> Result<(String, Vec<String>)> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    validate_scene_id(scene_id)?;
+    validate_skill_id(skill_id)?;
+
+    match scope {
+        SingleScopeArg::Global => {
+            let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+            let exists = cfg
+                .scenes
+                .get(scene_id)
+                .map(|s| s.skills.iter().any(|m| m.id == skill_id))
+                .ok_or_else(|| {
+                    AppError::not_found(format!("Global scene '{}' not found", scene_id))
+                })?;
+            if !exists {
+                return Err(AppError::not_found(format!(
+                    "Skill '{}' is not a member of global scene '{}'",
+                    skill_id, scene_id
+                )));
+            }
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-remove-skill", "global", false)?;
+            let sc = cfg.scenes.get_mut(scene_id).expect("checked");
+            sc.skills.retain(|m| m.id != skill_id);
+            let warnings = cfg.validate()?;
+            cfg.save(&ctx.paths.scenes_yaml())?;
+            Ok((snap, warnings))
+        }
+        SingleScopeArg::Project => {
+            let (path, mut proj) = load_project_base(ctx)?;
+            let snap = take_config_snapshot(ctx, &db, "pre-scene-remove-skill", "project", true)?;
+            let patch = proj.scenes.entry(scene_id.to_string()).or_default();
+            let removed_from_add = patch.add.iter().any(|s| s.id == skill_id);
+            patch.add.retain(|s| s.id != skill_id);
+            let is_extended = proj
+                .extends
+                .iter()
+                .any(|e| e == &format!("global:{scene_id}"));
+            if is_extended && !patch.remove.iter().any(|r| r == skill_id) {
+                patch.remove.push(skill_id.to_string());
+            } else if !removed_from_add && !is_extended {
+                return Err(AppError::not_found(format!(
+                    "Skill '{}' is not present in project scene '{}'",
+                    skill_id, scene_id
+                )));
+            }
+            let warnings = proj.validate()?;
+            proj.save(&path)?;
+            Ok((snap, warnings))
+        }
+    }
+}
+
+/// Promotes a skill to Tier 0 direct mount (or Tier 1 scene) with pre-mutation snapshot.
+pub fn promote_skill_impl(
+    ctx: &CliContext,
+    skill_id: &str,
+    to: PromoteTierArg,
+    scope: SingleScopeArg,
+    reason: Option<String>,
+    scene: Option<String>,
+) -> Result<PromoteSkillResult> {
+    match to {
+        PromoteTierArg::Tier0 => {
+            let _lock = acquire_write_lock(ctx)?;
+            let db = open_db(ctx)?;
+            match scope {
+                SingleScopeArg::Global => {
+                    validate_skill_id(skill_id)?;
+                    let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+                    let snap =
+                        take_config_snapshot(ctx, &db, "pre-scene-promote", "global", false)?;
+
+                    let mut removed_from_scenes = Vec::new();
+                    for (sid, sc) in &mut cfg.scenes {
+                        let before = sc.skills.len();
+                        sc.skills.retain(|m| m.id != skill_id);
+                        if sc.skills.len() != before {
+                            removed_from_scenes.push(sid.clone());
+                        }
+                    }
+                    if let Some(existing) = cfg.direct.iter_mut().find(|d| d.id == skill_id) {
+                        if reason.is_some() {
+                            existing.reason = reason.clone();
+                        }
+                    } else {
+                        cfg.direct.push(DirectSkillEntry {
+                            id: skill_id.to_string(),
+                            reason,
+                        });
+                    }
+                    cfg.tier2.exclude_from_search.retain(|e| e != skill_id);
+                    let warnings = cfg.validate()?;
+                    cfg.save(&ctx.paths.scenes_yaml())?;
+
+                    Ok(PromoteSkillResult {
+                        scope: "global".to_string(),
+                        skill_id: skill_id.to_string(),
+                        to: "tier0".to_string(),
+                        removed_from_scenes,
+                        snapshot_id: snap,
+                        warnings,
+                    })
+                }
+                SingleScopeArg::Project => {
+                    validate_project_skill_ref(skill_id)?;
+                    let (path, mut proj) = load_project_base(ctx)?;
+                    let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+                    let snap =
+                        take_config_snapshot(ctx, &db, "pre-scene-promote", "project", true)?;
+
+                    proj.direct.exclude.retain(|e| e != skill_id);
+                    if let Some(existing) = proj.direct.add.iter_mut().find(|d| d.id == skill_id) {
+                        if reason.is_some() {
+                            existing.reason = reason.clone();
+                        }
+                    } else {
+                        proj.direct.add.push(ProjectDirectEntry {
+                            id: skill_id.to_string(),
+                            reason,
+                        });
+                    }
+
+                    let mut removed_from_scenes = Vec::new();
+                    if !skill_id.starts_with("./") {
+                        for (sid, patch) in &mut proj.scenes {
+                            let before = patch.add.len();
+                            patch.add.retain(|s| s.id != skill_id);
+                            if patch.add.len() != before {
+                                removed_from_scenes.push(sid.clone());
+                            }
+                        }
+                        for ext in &proj.extends {
+                            if let Ok(sid) = validate_extends_entry(ext) {
+                                if global_cfg
+                                    .scenes
+                                    .get(&sid)
+                                    .is_some_and(|s| s.skills.iter().any(|m| m.id == skill_id))
+                                {
+                                    let patch = proj.scenes.entry(sid.clone()).or_default();
+                                    if !patch.remove.iter().any(|r| r == skill_id) {
+                                        patch.remove.push(skill_id.to_string());
+                                    }
+                                    if !removed_from_scenes.contains(&sid) {
+                                        removed_from_scenes.push(sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let warnings = proj.validate()?;
+                    proj.save(&path)?;
+
+                    Ok(PromoteSkillResult {
+                        scope: "project".to_string(),
+                        skill_id: skill_id.to_string(),
+                        to: "tier0".to_string(),
+                        removed_from_scenes,
+                        snapshot_id: snap,
+                        warnings,
+                    })
+                }
+            }
+        }
+        PromoteTierArg::Tier1 => {
+            let target_scene = scene.ok_or_else(|| {
+                AppError::invalid_config("Promoting `--to tier1` requires `--scene <scene-id>`")
+            })?;
+            let (snap, warnings) = add_skill_to_scene_impl(
+                ctx,
+                &target_scene,
+                SceneSkillEntry {
+                    id: skill_id.to_string(),
+                    role: None,
+                    use_when: None,
+                    note: reason,
+                    mount: SceneMountMode::Auto,
+                },
+                scope,
+            )?;
+            Ok(PromoteSkillResult {
+                scope: scope.as_str().to_string(),
+                skill_id: skill_id.to_string(),
+                to: "tier1".to_string(),
+                removed_from_scenes: Vec::new(),
+                snapshot_id: snap,
+                warnings,
+            })
+        }
+    }
+}
+
+/// Demotes a skill to Tier 2 library pool (or Tier 1 scene) with pre-mutation snapshot.
+pub fn demote_skill_impl(
+    ctx: &CliContext,
+    skill_id: &str,
+    to: DemoteTierArg,
+    scope: SingleScopeArg,
+    scene: Option<String>,
+) -> Result<DemoteSkillResult> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    validate_skill_id(skill_id)?;
+
+    match to {
+        DemoteTierArg::Tier2 => match scope {
+            SingleScopeArg::Global => {
+                let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+                let snap = take_config_snapshot(ctx, &db, "pre-scene-demote", "global", false)?;
+
+                let was_direct = cfg.direct.iter().any(|d| d.id == skill_id);
+                cfg.direct.retain(|d| d.id != skill_id);
+                let mut removed_from_scenes = Vec::new();
+                for (sid, sc) in &mut cfg.scenes {
+                    let before = sc.skills.len();
+                    sc.skills.retain(|m| m.id != skill_id);
+                    if sc.skills.len() != before {
+                        removed_from_scenes.push(sid.clone());
+                    }
+                }
+                cfg.tier2.exclude_from_search.retain(|e| e != skill_id);
+                let warnings = cfg.validate()?;
+                cfg.save(&ctx.paths.scenes_yaml())?;
+
+                Ok(DemoteSkillResult {
+                    scope: "global".to_string(),
+                    skill_id: skill_id.to_string(),
+                    to: "tier2".to_string(),
+                    removed_from_direct: was_direct,
+                    removed_from_scenes,
+                    scene_id: None,
+                    snapshot_id: snap,
+                    warnings,
+                })
+            }
+            SingleScopeArg::Project => {
+                let (path, mut proj) = load_project_base(ctx)?;
+                let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+                let snap = take_config_snapshot(ctx, &db, "pre-scene-demote", "project", true)?;
+
+                let was_direct = proj.direct.add.iter().any(|d| d.id == skill_id);
+                proj.direct.add.retain(|d| d.id != skill_id);
+                let mut removed_from_scenes = Vec::new();
+                for (sid, patch) in &mut proj.scenes {
+                    let before = patch.add.len();
+                    patch.add.retain(|s| s.id != skill_id);
+                    if patch.add.len() != before {
+                        removed_from_scenes.push(sid.clone());
+                    }
+                }
+                for ext in &proj.extends {
+                    if let Ok(sid) = validate_extends_entry(ext) {
+                        if global_cfg
+                            .scenes
+                            .get(&sid)
+                            .is_some_and(|s| s.skills.iter().any(|m| m.id == skill_id))
+                        {
+                            let patch = proj.scenes.entry(sid.clone()).or_default();
+                            if !patch.remove.iter().any(|r| r == skill_id) {
+                                patch.remove.push(skill_id.to_string());
+                            }
+                            if !removed_from_scenes.contains(&sid) {
+                                removed_from_scenes.push(sid);
+                            }
+                        }
+                    }
+                }
+                let warnings = proj.validate()?;
+                proj.save(&path)?;
+
+                Ok(DemoteSkillResult {
+                    scope: "project".to_string(),
+                    skill_id: skill_id.to_string(),
+                    to: "tier2".to_string(),
+                    removed_from_direct: was_direct,
+                    removed_from_scenes,
+                    scene_id: None,
+                    snapshot_id: snap,
+                    warnings,
+                })
+            }
+        },
+        DemoteTierArg::Tier1 => {
+            let target_scene = scene.ok_or_else(|| {
+                AppError::invalid_config("Demoting `--to tier1` requires `--scene <scene-id>`")
+            })?;
+            match scope {
+                SingleScopeArg::Global => {
+                    let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+                    let snap =
+                        take_config_snapshot(ctx, &db, "pre-scene-demote", "global", false)?;
+                    if !cfg.scenes.contains_key(&target_scene) {
+                        return Err(AppError::not_found(format!(
+                            "Global scene '{}' not found",
+                            target_scene
+                        )));
+                    }
+                    let was_direct = cfg.direct.iter().any(|d| d.id == skill_id);
+                    cfg.direct.retain(|d| d.id != skill_id);
+                    let sc = cfg.scenes.get_mut(&target_scene).expect("checked");
+                    if !sc.skills.iter().any(|m| m.id == skill_id) {
+                        sc.skills.push(SceneSkillEntry {
+                            id: skill_id.to_string(),
+                            role: None,
+                            use_when: None,
+                            note: None,
+                            mount: SceneMountMode::Auto,
+                        });
+                    }
+                    let warnings = cfg.validate()?;
+                    cfg.save(&ctx.paths.scenes_yaml())?;
+                    Ok(DemoteSkillResult {
+                        scope: "global".to_string(),
+                        skill_id: skill_id.to_string(),
+                        to: "tier1".to_string(),
+                        removed_from_direct: was_direct,
+                        removed_from_scenes: Vec::new(),
+                        scene_id: Some(target_scene),
+                        snapshot_id: snap,
+                        warnings,
+                    })
+                }
+                SingleScopeArg::Project => {
+                    let (path, mut proj) = load_project_base(ctx)?;
+                    let snap =
+                        take_config_snapshot(ctx, &db, "pre-scene-demote", "project", true)?;
+                    let was_direct = proj.direct.add.iter().any(|d| d.id == skill_id);
+                    proj.direct.add.retain(|d| d.id != skill_id);
+                    let patch = proj.scenes.entry(target_scene.clone()).or_default();
+                    patch.remove.retain(|r| r != skill_id);
+                    if !patch.add.iter().any(|s| s.id == skill_id) {
+                        patch.add.push(SceneSkillEntry {
+                            id: skill_id.to_string(),
+                            role: None,
+                            use_when: None,
+                            note: None,
+                            mount: SceneMountMode::Auto,
+                        });
+                    }
+                    let warnings = proj.validate()?;
+                    proj.save(&path)?;
+                    Ok(DemoteSkillResult {
+                        scope: "project".to_string(),
+                        skill_id: skill_id.to_string(),
+                        to: "tier1".to_string(),
+                        removed_from_direct: was_direct,
+                        removed_from_scenes: Vec::new(),
+                        scene_id: Some(target_scene),
+                        snapshot_id: snap,
+                        warnings,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Updates project `git_strategy` (and optional `agents_md` mode) with pre-mutation snapshot.
+pub fn set_project_strategy_impl(
+    ctx: &CliContext,
+    strategy: GitStrategy,
+    agents_md: Option<AgentsMdMode>,
+) -> Result<(ProjectStrategyResult, Vec<String>)> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+    let (path, mut proj) = load_project_base(ctx)?;
+    let snap = take_config_snapshot(ctx, &db, "pre-project-set-strategy", "project", true)?;
+    proj.git_strategy = strategy;
+    if let Some(mode) = agents_md {
+        proj.agents_md = mode;
+    }
+    let mut warnings = proj.validate()?;
+    proj.save(&path)?;
+
+    if strategy == GitStrategy::RepoCommitted {
+        warnings.push(
+            "git_strategy is now repo-committed: compiled artifacts will be tracked in Git."
+                .to_string(),
+        );
+    }
+    Ok((
+        ProjectStrategyResult {
+            project: proj.project,
+            git_strategy: proj.git_strategy,
+            agents_md: proj.agents_md,
+            snapshot_id: snap,
+        },
+        warnings,
+    ))
+}
+
+fn read_opt(path: &Path) -> Option<String> {
+    if path.is_file() {
+        fs::read_to_string(path).ok()
+    } else {
+        None
+    }
+}
+
+fn snapshot_config_differs(ctx: &CliContext, rec: &SnapshotRecord) -> bool {
+    let cur_global = read_opt(&ctx.paths.scenes_yaml());
+    if rec.global_config_yaml.is_some() && rec.global_config_yaml != cur_global {
+        return true;
+    }
+    if let Some(ref pr_str) = rec.project_root {
+        let pr = Path::new(pr_str);
+        if rec.project_config_yaml.is_some()
+            && rec.project_config_yaml != read_opt(&pr.join(".skillscene.yaml"))
+        {
+            return true;
+        }
+        if rec.local_config_yaml.is_some()
+            && rec.local_config_yaml != read_opt(&pr.join(".skillscene.local.yaml"))
+        {
+            return true;
+        }
+        if rec.lockfile_json.is_some()
+            && rec.lockfile_json != read_opt(&pr.join("skillscene.lock"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn select_undo_snapshot(
+    ctx: &CliContext,
+    db: &StateDb,
+    explicit_id: Option<&str>,
+) -> Result<SnapshotRecord> {
+    if let Some(id) = explicit_id {
+        return get_snapshot(db, id);
+    }
+    let summaries = list_snapshots(db, Some(25))?;
+    for summary in &summaries {
+        let rec = get_snapshot(db, &summary.id)?;
+        if snapshot_config_differs(ctx, &rec) {
+            return Ok(rec);
+        }
+    }
+    latest_snapshot(db)
+}
+
+/// Restores declarative configs from a snapshot and deterministically recompiles host directories.
+pub fn run_undo_impl(
+    ctx: &CliContext,
+    snap_id: Option<&str>,
+    dry_run: bool,
+    force: bool,
+    shared: bool,
+    allow_downgrade: bool,
+) -> Result<(UndoReport, Vec<String>)> {
+    let mut db = open_db(ctx)?;
+    let record = select_undo_snapshot(ctx, &db, snap_id)?;
+
+    let mut restored_files = Vec::new();
+    if record.global_config_yaml.is_some() {
+        restored_files.push(ctx.paths.scenes_yaml().to_string_lossy().into_owned());
+    }
+    if let Some(ref pr_str) = record.project_root {
+        let pr = Path::new(pr_str);
+        if record.project_config_yaml.is_some() {
+            restored_files.push(pr.join(".skillscene.yaml").to_string_lossy().into_owned());
+        }
+        if record.local_config_yaml.is_some() {
+            restored_files.push(
+                pr.join(".skillscene.local.yaml")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        if record.lockfile_json.is_some() {
+            restored_files.push(pr.join("skillscene.lock").to_string_lossy().into_owned());
+        }
+    }
+
+    if dry_run {
+        return Ok((
+            UndoReport {
+                snapshot_id: record.id,
+                reason: record.reason,
+                scope: record.scope,
+                dry_run: true,
+                restored_files,
+                kept_copies_available: record.kept_copies,
+                compile_report: None,
+            },
+            Vec::new(),
+        ));
+    }
+
+    // Step 1: Restore declarative config files under exclusive lock, then drop lock before calling `compile`.
+    {
+        let _lock = acquire_write_lock(ctx)?;
+        if let Some(ref yaml) = record.global_config_yaml {
+            let target = ctx.paths.scenes_yaml();
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&target, yaml)?;
+        }
+        if let Some(ref pr_str) = record.project_root {
+            let pr = Path::new(pr_str);
+            fs::create_dir_all(pr)?;
+            if let Some(ref yaml) = record.project_config_yaml {
+                fs::write(pr.join(".skillscene.yaml"), yaml)?;
+            }
+            if let Some(ref yaml) = record.local_config_yaml {
+                fs::write(pr.join(".skillscene.local.yaml"), yaml)?;
+            }
+            if let Some(ref lock_json) = record.lockfile_json {
+                fs::write(pr.join("skillscene.lock"), lock_json)?;
+            }
+        }
+    }
+
+    // Step 2: Deterministically recompile to reconcile host directories back to restored config.
+    let scope: CompileScope = record.scope.parse().unwrap_or(CompileScope::All);
+    let project_root = record
+        .project_root
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| {
+            if ctx.project_root.join(".skillscene.yaml").is_file() {
+                Some(ctx.project_root.clone())
+            } else {
+                None
+            }
+        });
+
+    let compile_report = compile(
+        &ctx.paths,
+        &mut db,
+        &CompileOptions {
+            scope,
+            project_root,
+            user_home: ctx.user_home.clone(),
+            targets: None,
+            dry_run: false,
+            check: false,
+            force,
+            shared,
+            allow_downgrade,
+            write_lockfile: record.lockfile_json.is_some(),
+        },
+    )?;
+
+    let warnings = compile_report.warnings.clone();
+    Ok((
+        UndoReport {
+            snapshot_id: record.id,
+            reason: record.reason,
+            scope: record.scope,
+            dry_run: false,
+            restored_files,
+            kept_copies_available: record.kept_copies,
+            compile_report: Some(compile_report),
+        },
+        warnings,
+    ))
+}
+
 // ============================================================================
 // `lib` subcommands
 // ============================================================================
@@ -77,7 +1151,7 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
 
             let mut lines = Vec::new();
             lines.push(format!(
-                "Scanned {} root(s); discovered {} unique skill(s) (skipped {} managed scene(s)).",
+                "Scanned {} root(s); discovered {} unique skill(s) (skipped {} managed artifact(s)).",
                 report.scanned_roots.len(),
                 report.discovered.len(),
                 report.skipped_managed.len()
@@ -146,7 +1220,10 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                                 "Multiple discovered skills match '{}'; pass an explicit path to adopt",
                                 target
                             ),
-                            Some("Re-run `skillscene lib adopt <explicit-path> --id <id>`.".to_string()),
+                            Some(
+                                "Re-run `skillscene lib adopt <explicit-path> --id <id>`."
+                                    .to_string(),
+                            ),
                             serde_json::json!({ "candidates": paths_list }),
                         ));
                     }
@@ -196,25 +1273,61 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
         }
         LibCommand::List { risk, tier } => {
             let db = open_db(ctx)?;
-            let filter = ListSkillsFilter {
-                risk_level: risk.map(Into::into),
-                tier_restriction: tier.map(Into::into),
-                capability: None,
-            };
-            let skills = list_skills(&db, &filter)?;
+            // Re-verify live on-disk hashes BEFORE applying `--risk` / `--tier` filters
+            // so direct tampering inside `~/.skillscene/store/` immediately drops `trusted`.
+            let mut skills = list_skills(&db, &ListSkillsFilter::default())?;
+            for s in &mut skills {
+                verify_live_skill_trust(&ctx.paths, &db, s)?;
+            }
+            if let Some(risk_filter) = risk.map(Into::<RiskLevel>::into) {
+                skills.retain(|s| s.risk_level == risk_filter);
+            }
+            if let Some(tier_filter) = tier.map(Into::<TierRestriction>::into) {
+                skills.retain(|s| s.tier_restriction == tier_filter);
+            }
             let mut lines = Vec::new();
             lines.push(format!("Central library skills ({}):", skills.len()));
             for s in &skills {
                 let caps: Vec<&str> = s.capabilities.iter().map(|c| c.as_str()).collect();
+                let trust_tag = if s.trusted { " | trusted=true" } else { "" };
                 lines.push(format!(
-                    "  - {} | risk={} | tier={} | caps=[{}]",
+                    "  - {} | risk={} | tier={} | caps=[{}]{}",
                     s.id,
                     s.risk_level.as_str(),
                     s.tier_restriction.as_str(),
-                    caps.join(",")
+                    caps.join(","),
+                    trust_tag
                 ));
             }
             CommandOutput::ok(&skills, lines.join("\n"))
+        }
+        LibCommand::Trust { id } => {
+            let res = trust_skill_impl(ctx, &id)?;
+            let human = format!(
+                "Trusted '{}' (hash: {}, risk: {} -> {}). Trust will auto-invalidate if content changes.",
+                res.skill_id,
+                res.trusted_sha256,
+                res.previous_risk_level.as_str(),
+                res.effective_risk_level.as_str()
+            );
+            CommandOutput::ok(&res, human)
+        }
+        LibCommand::Untrust { id } => {
+            let res = untrust_skill_impl(ctx, &id)?;
+            let human = if res.was_trusted {
+                format!(
+                    "Revoked script trust for '{}' (risk: {}).",
+                    res.skill_id,
+                    res.effective_risk_level.as_str()
+                )
+            } else {
+                format!(
+                    "Skill '{}' had no active trust record (risk: {}).",
+                    res.skill_id,
+                    res.effective_risk_level.as_str()
+                )
+            };
+            CommandOutput::ok(&res, human)
         }
         LibCommand::Update { id, allow_removals } => {
             let _lock = acquire_write_lock(ctx)?;
@@ -297,9 +1410,11 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
             }
 
             let payload = serde_json::json!({ "removed": id });
-            Ok(CommandOutput::ok(&payload, format!("Removed skill '{}' from central library.", id))?
-                .with_warnings(warnings)
-                .with_next_actions(next_actions))
+            Ok(
+                CommandOutput::ok(&payload, format!("Removed skill '{}' from central library.", id))?
+                    .with_warnings(warnings)
+                    .with_next_actions(next_actions),
+            )
         }
     }
 }
@@ -309,58 +1424,46 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
 // ============================================================================
 
 #[derive(Debug, Serialize)]
-struct SceneListOutput {
-    global_direct: Vec<DirectSkillEntry>,
-    global_scenes: Vec<SceneListItem>,
+pub struct SceneListOutput {
+    pub global_direct: Vec<DirectSkillEntry>,
+    pub global_scenes: Vec<SceneListItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    project_direct_add: Option<Vec<ProjectDirectEntry>>,
+    pub project_direct_add: Option<Vec<ProjectDirectEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    project_scenes: Option<Vec<String>>,
+    pub project_scenes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
-struct SceneListItem {
-    id: String,
-    mode: TriggerMode,
-    skill_count: usize,
-    description_chars: usize,
-    description_bytes: usize,
-    description: String,
-}
-
-fn load_project_base(ctx: &CliContext) -> Result<(PathBuf, ProjectConfig)> {
-    let path = ctx.project_root.join(".skillscene.yaml");
-    if !path.is_file() {
-        return Err(AppError::with_hint(
-            ErrorCode::E_NOT_FOUND,
-            format!("Project config not found: {}", path.display()),
-            "Run `skillscene project init` first.",
-        ));
-    }
-    let cfg = ProjectConfig::load(&path)?;
-    Ok((path, cfg))
+pub struct SceneListItem {
+    pub id: String,
+    pub mode: TriggerMode,
+    pub skill_count: usize,
+    pub description_chars: usize,
+    pub description_bytes: usize,
+    pub description: String,
 }
 
 pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput> {
     match cmd {
         SceneCommand::List { scope } => {
             let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-            let global_scenes: Vec<SceneListItem> = if matches!(scope, ScopeArg::Global | ScopeArg::All) {
-                global_cfg
-                    .scenes
-                    .iter()
-                    .map(|(id, sc)| SceneListItem {
-                        id: id.clone(),
-                        mode: sc.trigger.mode,
-                        skill_count: sc.skills.len(),
-                        description_chars: sc.trigger.description.trim().chars().count(),
-                        description_bytes: sc.trigger.description.trim().len(),
-                        description: sc.trigger.description.trim().to_string(),
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let global_scenes: Vec<SceneListItem> =
+                if matches!(scope, ScopeArg::Global | ScopeArg::All) {
+                    global_cfg
+                        .scenes
+                        .iter()
+                        .map(|(id, sc)| SceneListItem {
+                            id: id.clone(),
+                            mode: sc.trigger.mode,
+                            skill_count: sc.skills.len(),
+                            description_chars: sc.trigger.description.trim().chars().count(),
+                            description_bytes: sc.trigger.description.trim().len(),
+                            description: sc.trigger.description.trim().to_string(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             let global_direct = if matches!(scope, ScopeArg::Global | ScopeArg::All) {
                 global_cfg.direct.clone()
             } else {
@@ -411,58 +1514,60 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
             CommandOutput::ok(&out, lines.join("\n"))
         }
         SceneCommand::Show { id, scope } => {
-            validate_scene_id(&id)?;
-            match scope {
-                SingleScopeArg::Global => {
-                    let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                    let scene = global_cfg.scenes.get(&id).ok_or_else(|| {
-                        AppError::not_found(format!("Global scene '{}' not found", id))
-                    })?;
-                    let payload = serde_json::json!({
-                        "scope": "global",
-                        "scene_id": id,
-                        "artifact_name": format!("scene-{id}"),
-                        "scene": scene,
-                    });
-                    let mut lines = vec![
-                        format!("Scene: {} (global, mode: {:?})", id, scene.trigger.mode),
-                        format!("Description: {}", scene.trigger.description.trim()),
-                    ];
-                    if let Some(ref nf) = scene.trigger.not_for {
-                        lines.push(format!("Not for: {nf}"));
-                    }
-                    lines.push(format!("Skills ({}):", scene.skills.len()));
-                    for m in &scene.skills {
-                        lines.push(format!("  - {}", m.id));
-                    }
-                    CommandOutput::ok(&payload, lines.join("\n"))
+            let out = show_scene_impl(ctx, &id, scope)?;
+            let mut lines = Vec::new();
+            lines.push(format!(
+                "Scene: {} ({}, artifact: {})",
+                out.scene_id, out.scope, out.artifact_name
+            ));
+            if let Some(ref preview) = out.preview {
+                lines.push(format!(
+                    "Trigger: {:?} | {} chars / {}B | entry body: {} / {}B",
+                    preview.trigger_mode,
+                    preview.description_chars,
+                    preview.description_bytes,
+                    preview.entry_body_bytes,
+                    preview.max_body_bytes
+                ));
+                lines.push(format!("Description: {}", preview.description));
+                lines.push(format!(
+                    "Members ({}: inline={}, stub={}, direct_ref={}):",
+                    preview.members.len(),
+                    preview.inline_count,
+                    preview.stub_count,
+                    preview.direct_ref_count
+                ));
+                for m in &preview.members {
+                    let stub_tag = m
+                        .stub_description
+                        .as_deref()
+                        .map(|s| format!(", desc=\"{s}\""))
+                        .unwrap_or_default();
+                    let trust_tag = if m.trusted { ", trusted=true" } else { "" };
+                    lines.push(format!(
+                        "  - {} [mount={} -> resolved={}{}{}]",
+                        m.skill_id,
+                        m.requested_mount.as_str(),
+                        m.resolved_mount.as_str(),
+                        stub_tag,
+                        trust_tag
+                    ));
                 }
-                SingleScopeArg::Project => {
-                    let loaded = ProjectConfig::load_with_local(&ctx.project_root)?;
-                    let patch = loaded.config.scenes.get(&id);
-                    let extended = loaded
-                        .config
-                        .extends
-                        .iter()
-                        .any(|e| e == &format!("global:{id}"));
-                    if patch.is_none() && !extended {
-                        return Err(AppError::not_found(format!(
-                            "Project scene '{}' not found",
-                            id
-                        )));
-                    }
-                    let payload = serde_json::json!({
-                        "scope": "project",
-                        "scene_id": id,
-                        "extends_global": extended,
-                        "patch": patch,
-                    });
-                    CommandOutput::ok(
-                        &payload,
-                        format!("Project scene '{}' (extends_global: {})", id, extended),
-                    )
+            } else if let Some(ref sc) = out.scene {
+                lines.push(format!("Description: {}", sc.trigger.description.trim()));
+                for m in &sc.skills {
+                    lines.push(format!("  - {} [mount={}]", m.id, m.mount.as_str()));
                 }
             }
+            if let Some(ref err) = out.preview_error {
+                lines.push(format!("Preview unavailable: {err}"));
+            }
+            let warnings = out
+                .preview
+                .as_ref()
+                .map(|p| p.warnings.clone())
+                .unwrap_or_default();
+            Ok(CommandOutput::ok(&out, lines.join("\n"))?.with_warnings(warnings))
         }
         SceneCommand::Create {
             id,
@@ -471,81 +1576,31 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
             not_for,
             scope,
         } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let db = open_db(ctx)?;
-            validate_scene_id(&id)?;
             let trigger = SceneTrigger {
                 mode: mode.into(),
                 description: description.trim().to_string(),
-                not_for: not_for.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                not_for: not_for
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
             };
-
-            match scope {
-                SingleScopeArg::Global => {
-                    let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                    if cfg.scenes.contains_key(&id) {
-                        return Err(AppError::target_conflict(
-                            format!("Global scene '{}' already exists", id),
-                            format!("Use `skillscene scene edit {}` to update it.", id),
-                        ));
-                    }
-                    let snap = take_config_snapshot(ctx, &db, "pre-scene-create", "global", false)?;
-                    cfg.scenes.insert(
-                        id.clone(),
-                        SceneConfig {
-                            trigger,
-                            skills: Vec::new(),
-                        },
-                    );
-                    let warnings = cfg.validate()?;
-                    cfg.save(&ctx.paths.scenes_yaml())?;
-
-                    let payload = serde_json::json!({
-                        "scope": "global",
-                        "scene_id": id,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(&payload, format!("Created global scene '{id}'."))?
-                        .with_warnings(warnings)
-                        .with_next_actions([format!(
-                            "skillscene scene add-skill {id} <skill-id>"
-                        )]))
-                }
+            let (snap, warnings) = create_scene_impl(ctx, &id, trigger, scope)?;
+            let payload = serde_json::json!({
+                "scope": scope.as_str(),
+                "scene_id": id,
+                "snapshot_id": snap,
+            });
+            let next_cmd = match scope {
+                SingleScopeArg::Global => format!("skillscene scene add-skill {id} <skill-id>"),
                 SingleScopeArg::Project => {
-                    let (path, mut proj) = load_project_base(ctx)?;
-                    if proj.scenes.contains_key(&id) {
-                        return Err(AppError::target_conflict(
-                            format!("Project scene '{}' already exists", id),
-                            format!(
-                                "Use `skillscene scene edit {} --scope project` to update it.",
-                                id
-                            ),
-                        ));
-                    }
-                    let snap = take_config_snapshot(ctx, &db, "pre-scene-create", "project", true)?;
-                    proj.scenes.insert(
-                        id.clone(),
-                        ProjectScenePatch {
-                            trigger: Some(trigger),
-                            add: Vec::new(),
-                            remove: Vec::new(),
-                        },
-                    );
-                    let warnings = proj.validate()?;
-                    proj.save(&path)?;
-
-                    let payload = serde_json::json!({
-                        "scope": "project",
-                        "scene_id": id,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(&payload, format!("Created project scene '{id}'."))?
-                        .with_warnings(warnings)
-                        .with_next_actions([format!(
-                            "skillscene scene add-skill {id} <skill-id> --scope project"
-                        )]))
+                    format!("skillscene scene add-skill {id} <skill-id> --scope project")
                 }
-            }
+            };
+            Ok(CommandOutput::ok(
+                &payload,
+                format!("Created {} scene '{id}'.", scope.as_str()),
+            )?
+            .with_warnings(warnings)
+            .with_next_actions([next_cmd]))
         }
         SceneCommand::Edit {
             id,
@@ -555,88 +1610,36 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
             clear_not_for,
             scope,
         } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let db = open_db(ctx)?;
-            validate_scene_id(&id)?;
-            if description.is_none() && mode.is_none() && not_for.is_none() && !clear_not_for {
-                return Err(AppError::invalid_config(
-                    "Provide at least one of --description, --mode, --not-for, or --clear-not-for",
-                ));
-            }
-
-            match scope {
-                SingleScopeArg::Global => {
-                    let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                    if !cfg.scenes.contains_key(&id) {
-                        return Err(AppError::not_found(format!(
-                            "Global scene '{}' not found",
-                            id
-                        )));
-                    }
-                    let snap = take_config_snapshot(ctx, &db, "pre-scene-edit", "global", false)?;
-                    let sc = cfg.scenes.get_mut(&id).expect("checked exists");
-                    if let Some(d) = description {
-                        sc.trigger.description = d.trim().to_string();
-                    }
-                    if let Some(m) = mode {
-                        sc.trigger.mode = m.into();
-                    }
-                    if clear_not_for {
-                        sc.trigger.not_for = None;
-                    } else if let Some(nf) = not_for {
-                        sc.trigger.not_for = Some(nf.trim().to_string());
-                    }
-                    let warnings = cfg.validate()?;
-                    cfg.save(&ctx.paths.scenes_yaml())?;
-
-                    let payload = serde_json::json!({
-                        "scope": "global",
-                        "scene_id": id,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(&payload, format!("Updated global scene '{id}'."))?
-                        .with_warnings(warnings)
-                        .with_next_actions(["skillscene compile --scope global --dry-run"]))
-                }
-                SingleScopeArg::Project => {
-                    let (path, mut proj) = load_project_base(ctx)?;
-                    let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                    let base_trigger = proj
-                        .scenes
-                        .get(&id)
-                        .and_then(|p| p.trigger.clone())
-                        .or_else(|| global_cfg.scenes.get(&id).map(|s| s.trigger.clone()))
-                        .ok_or_else(|| {
-                            AppError::not_found(format!("Project scene '{}' not found", id))
-                        })?;
-
-                    let snap = take_config_snapshot(ctx, &db, "pre-scene-edit", "project", true)?;
-                    let mut trigger = base_trigger;
-                    if let Some(d) = description {
-                        trigger.description = d.trim().to_string();
-                    }
-                    if let Some(m) = mode {
-                        trigger.mode = m.into();
-                    }
-                    if clear_not_for {
-                        trigger.not_for = None;
-                    } else if let Some(nf) = not_for {
-                        trigger.not_for = Some(nf.trim().to_string());
-                    }
-                    proj.scenes.entry(id.clone()).or_default().trigger = Some(trigger);
-                    let warnings = proj.validate()?;
-                    proj.save(&path)?;
-
-                    let payload = serde_json::json!({
-                        "scope": "project",
-                        "scene_id": id,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(&payload, format!("Updated project scene '{id}'."))?
-                        .with_warnings(warnings)
-                        .with_next_actions(["skillscene compile --scope project --dry-run"]))
-                }
-            }
+            let (snap, warnings) = edit_scene_impl(
+                ctx,
+                &id,
+                description,
+                mode.map(Into::into),
+                not_for,
+                clear_not_for,
+                scope,
+            )?;
+            let payload = serde_json::json!({
+                "scope": scope.as_str(),
+                "scene_id": id,
+                "snapshot_id": snap,
+            });
+            Ok(CommandOutput::ok(
+                &payload,
+                format!("Updated {} scene '{id}'.", scope.as_str()),
+            )?
+            .with_warnings(warnings)
+            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]))
+        }
+        SceneCommand::Delete { id, scope } => {
+            let (res, warnings) = delete_scene_impl(ctx, &id, scope)?;
+            let human = format!(
+                "Deleted {} scene '{}' (snapshot: {}).",
+                res.scope, res.scene_id, res.snapshot_id
+            );
+            Ok(CommandOutput::ok(&res, human)?
+                .with_warnings(warnings)
+                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]))
         }
         SceneCommand::AddSkill {
             scene_id,
@@ -644,179 +1647,61 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
             use_when,
             role,
             note,
+            mount,
             scope,
         } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let db = open_db(ctx)?;
-            validate_scene_id(&scene_id)?;
-            validate_skill_id(&skill_id)?;
-
-            let mut warnings = Vec::new();
-            if let Some(rec) = db.get_skill(&skill_id)? {
-                if !rec.tier_restriction.allows_tier1() {
-                    warnings.push(format!(
-                        "Skill '{}' is flagged tier0_only ({:?}); compile will enforce E_CAPABILITY_VIOLATION unless promoted to Tier 0",
-                        skill_id, rec.capabilities
-                    ));
-                }
-            } else if !ctx.paths.skill_dir(&skill_id).is_dir() {
-                warnings.push(format!(
-                    "Skill '{}' is not yet in central store; install or adopt it before compiling",
-                    skill_id
-                ));
-            }
-
+            let mount_mode: SceneMountMode = mount.into();
             let entry = SceneSkillEntry {
                 id: skill_id.clone(),
                 role,
                 use_when,
                 note,
+                mount: mount_mode,
             };
-
-            match scope {
-                SingleScopeArg::Global => {
-                    let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                    if !cfg.scenes.contains_key(&scene_id) {
-                        return Err(AppError::not_found(format!(
-                            "Global scene '{}' not found",
-                            scene_id
-                        )));
-                    }
-                    let snap =
-                        take_config_snapshot(ctx, &db, "pre-scene-add-skill", "global", false)?;
-                    let sc = cfg.scenes.get_mut(&scene_id).expect("checked exists");
-                    if let Some(existing) = sc.skills.iter_mut().find(|s| s.id == skill_id) {
-                        *existing = entry;
-                    } else {
-                        sc.skills.push(entry);
-                    }
-                    warnings.extend(cfg.validate()?);
-                    cfg.save(&ctx.paths.scenes_yaml())?;
-
-                    let payload = serde_json::json!({
-                        "scope": "global",
-                        "scene_id": scene_id,
-                        "skill_id": skill_id,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(
-                        &payload,
-                        format!("Added '{}' to global scene '{}'.", skill_id, scene_id),
-                    )?
-                    .with_warnings(warnings)
-                    .with_next_actions(["skillscene compile --scope global --dry-run"]))
-                }
-                SingleScopeArg::Project => {
-                    let (path, mut proj) = load_project_base(ctx)?;
-                    let snap =
-                        take_config_snapshot(ctx, &db, "pre-scene-add-skill", "project", true)?;
-                    let patch = proj.scenes.entry(scene_id.clone()).or_default();
-                    patch.remove.retain(|r| r != &skill_id);
-                    if let Some(existing) = patch.add.iter_mut().find(|s| s.id == skill_id) {
-                        *existing = entry;
-                    } else {
-                        patch.add.push(entry);
-                    }
-                    warnings.extend(proj.validate()?);
-                    proj.save(&path)?;
-
-                    let payload = serde_json::json!({
-                        "scope": "project",
-                        "scene_id": scene_id,
-                        "skill_id": skill_id,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(
-                        &payload,
-                        format!("Added '{}' to project scene '{}'.", skill_id, scene_id),
-                    )?
-                    .with_warnings(warnings)
-                    .with_next_actions(["skillscene compile --scope project --dry-run"]))
-                }
-            }
+            let (snap, warnings) = add_skill_to_scene_impl(ctx, &scene_id, entry, scope)?;
+            let payload = serde_json::json!({
+                "scope": scope.as_str(),
+                "scene_id": scene_id,
+                "skill_id": skill_id,
+                "mount": mount_mode.as_str(),
+                "snapshot_id": snap,
+            });
+            Ok(CommandOutput::ok(
+                &payload,
+                format!(
+                    "Added '{}' to {} scene '{}' (mount={}).",
+                    skill_id,
+                    scope.as_str(),
+                    scene_id,
+                    mount_mode.as_str()
+                ),
+            )?
+            .with_warnings(warnings)
+            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]))
         }
         SceneCommand::RemoveSkill {
             scene_id,
             skill_id,
             scope,
         } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let db = open_db(ctx)?;
-            validate_scene_id(&scene_id)?;
-            validate_skill_id(&skill_id)?;
-
-            match scope {
-                SingleScopeArg::Global => {
-                    let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                    let exists = cfg
-                        .scenes
-                        .get(&scene_id)
-                        .map(|s| s.skills.iter().any(|m| m.id == skill_id))
-                        .ok_or_else(|| {
-                            AppError::not_found(format!("Global scene '{}' not found", scene_id))
-                        })?;
-                    if !exists {
-                        return Err(AppError::not_found(format!(
-                            "Skill '{}' is not a member of global scene '{}'",
-                            skill_id, scene_id
-                        )));
-                    }
-                    let snap =
-                        take_config_snapshot(ctx, &db, "pre-scene-remove-skill", "global", false)?;
-                    let sc = cfg.scenes.get_mut(&scene_id).expect("checked");
-                    sc.skills.retain(|m| m.id != skill_id);
-                    let warnings = cfg.validate()?;
-                    cfg.save(&ctx.paths.scenes_yaml())?;
-
-                    let payload = serde_json::json!({
-                        "scope": "global",
-                        "scene_id": scene_id,
-                        "skill_id": skill_id,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(
-                        &payload,
-                        format!("Removed '{}' from global scene '{}'.", skill_id, scene_id),
-                    )?
-                    .with_warnings(warnings)
-                    .with_next_actions(["skillscene compile --scope global --dry-run"]))
-                }
-                SingleScopeArg::Project => {
-                    let (path, mut proj) = load_project_base(ctx)?;
-                    let snap =
-                        take_config_snapshot(ctx, &db, "pre-scene-remove-skill", "project", true)?;
-                    let patch = proj.scenes.entry(scene_id.clone()).or_default();
-                    let removed_from_add = patch.add.iter().any(|s| s.id == skill_id);
-                    patch.add.retain(|s| s.id != skill_id);
-                    let is_extended = proj
-                        .extends
-                        .iter()
-                        .any(|e| e == &format!("global:{scene_id}"));
-                    if is_extended && !patch.remove.contains(&skill_id) {
-                        patch.remove.push(skill_id.clone());
-                    } else if !removed_from_add && !is_extended {
-                        return Err(AppError::not_found(format!(
-                            "Skill '{}' is not present in project scene '{}'",
-                            skill_id, scene_id
-                        )));
-                    }
-                    let warnings = proj.validate()?;
-                    proj.save(&path)?;
-
-                    let payload = serde_json::json!({
-                        "scope": "project",
-                        "scene_id": scene_id,
-                        "skill_id": skill_id,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(
-                        &payload,
-                        format!("Removed '{}' from project scene '{}'.", skill_id, scene_id),
-                    )?
-                    .with_warnings(warnings)
-                    .with_next_actions(["skillscene compile --scope project --dry-run"]))
-                }
-            }
+            let (snap, warnings) = remove_skill_from_scene_impl(ctx, &scene_id, &skill_id, scope)?;
+            let payload = serde_json::json!({
+                "scope": scope.as_str(),
+                "scene_id": scene_id,
+                "skill_id": skill_id,
+                "snapshot_id": snap,
+            });
+            Ok(CommandOutput::ok(
+                &payload,
+                format!(
+                    "Removed '{}' from {} scene '{}'.",
+                    skill_id,
+                    scope.as_str(),
+                    scene_id
+                ),
+            )?
+            .with_warnings(warnings)
+            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]))
         }
         SceneCommand::SetNote {
             scene_id,
@@ -881,6 +1766,7 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                             role: None,
                             use_when: None,
                             note: Some(note.clone()),
+                            mount: SceneMountMode::Auto,
                         });
                     }
                     let warnings = proj.validate()?;
@@ -908,146 +1794,18 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
             reason,
             scene,
         } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let db = open_db(ctx)?;
-
-            match to {
-                PromoteTierArg::Tier0 => match scope {
-                    SingleScopeArg::Global => {
-                        validate_skill_id(&skill_id)?;
-                        let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                        let snap =
-                            take_config_snapshot(ctx, &db, "pre-scene-promote", "global", false)?;
-
-                        let mut removed_from_scenes = Vec::new();
-                        for (sid, sc) in &mut cfg.scenes {
-                            let before = sc.skills.len();
-                            sc.skills.retain(|m| m.id != skill_id);
-                            if sc.skills.len() != before {
-                                removed_from_scenes.push(sid.clone());
-                            }
-                        }
-                        if let Some(existing) = cfg.direct.iter_mut().find(|d| d.id == skill_id) {
-                            if reason.is_some() {
-                                existing.reason = reason.clone();
-                            }
-                        } else {
-                            cfg.direct.push(DirectSkillEntry {
-                                id: skill_id.clone(),
-                                reason: reason.clone(),
-                            });
-                        }
-                        cfg.tier2.exclude_from_search.retain(|e| e != &skill_id);
-                        let warnings = cfg.validate()?;
-                        cfg.save(&ctx.paths.scenes_yaml())?;
-
-                        let payload = serde_json::json!({
-                            "scope": "global",
-                            "skill_id": skill_id,
-                            "to": "tier0",
-                            "removed_from_scenes": removed_from_scenes,
-                            "snapshot_id": snap,
-                        });
-                        Ok(CommandOutput::ok(
-                            &payload,
-                            format!(
-                                "Promoted '{}' to global Tier 0 direct (removed from scenes: [{}]).",
-                                skill_id,
-                                removed_from_scenes.join(", ")
-                            ),
-                        )?
-                        .with_warnings(warnings)
-                        .with_next_actions(["skillscene compile --scope global --dry-run"]))
-                    }
-                    SingleScopeArg::Project => {
-                        validate_project_skill_ref(&skill_id)?;
-                        let (path, mut proj) = load_project_base(ctx)?;
-                        let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                        let snap =
-                            take_config_snapshot(ctx, &db, "pre-scene-promote", "project", true)?;
-
-                        proj.direct.exclude.retain(|e| e != &skill_id);
-                        if let Some(existing) = proj.direct.add.iter_mut().find(|d| d.id == skill_id)
-                        {
-                            if reason.is_some() {
-                                existing.reason = reason.clone();
-                            }
-                        } else {
-                            proj.direct.add.push(ProjectDirectEntry {
-                                id: skill_id.clone(),
-                                reason: reason.clone(),
-                            });
-                        }
-
-                        // Remove from project scenes (and mask out of extended global scenes)
-                        let mut removed_from_scenes = Vec::new();
-                        if !skill_id.starts_with("./") {
-                            for (sid, patch) in &mut proj.scenes {
-                                let before = patch.add.len();
-                                patch.add.retain(|s| s.id != skill_id);
-                                if patch.add.len() != before {
-                                    removed_from_scenes.push(sid.clone());
-                                }
-                            }
-                            for ext in &proj.extends {
-                                if let Ok(sid) = validate_extends_entry(ext) {
-                                    if global_cfg.scenes.get(&sid).is_some_and(|s| {
-                                        s.skills.iter().any(|m| m.id == skill_id)
-                                    }) {
-                                        let patch = proj.scenes.entry(sid.clone()).or_default();
-                                        if !patch.remove.contains(&skill_id) {
-                                            patch.remove.push(skill_id.clone());
-                                        }
-                                        if !removed_from_scenes.contains(&sid) {
-                                            removed_from_scenes.push(sid);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let warnings = proj.validate()?;
-                        proj.save(&path)?;
-
-                        let payload = serde_json::json!({
-                            "scope": "project",
-                            "skill_id": skill_id,
-                            "to": "tier0",
-                            "removed_from_scenes": removed_from_scenes,
-                            "snapshot_id": snap,
-                        });
-                        Ok(CommandOutput::ok(
-                            &payload,
-                            format!(
-                                "Promoted '{}' to project Tier 0 direct (removed from scenes: [{}]).",
-                                skill_id,
-                                removed_from_scenes.join(", ")
-                            ),
-                        )?
-                        .with_warnings(warnings)
-                        .with_next_actions(["skillscene compile --scope project --dry-run"]))
-                    }
-                },
-                PromoteTierArg::Tier1 => {
-                    let target_scene = scene.ok_or_else(|| {
-                        AppError::invalid_config(
-                            "Promoting `--to tier1` requires `--scene <scene-id>`",
-                        )
-                    })?;
-                    drop(_lock);
-                    handle_scene(
-                        ctx,
-                        SceneCommand::AddSkill {
-                            scene_id: target_scene,
-                            skill_id,
-                            use_when: None,
-                            role: None,
-                            note: reason,
-                            scope,
-                        },
-                    )
-                }
-            }
+            let res = promote_skill_impl(ctx, &skill_id, to, scope, reason, scene)?;
+            let warnings = res.warnings.clone();
+            let human = format!(
+                "Promoted '{}' to {} {} (removed from scenes: [{}]).",
+                res.skill_id,
+                res.scope,
+                res.to,
+                res.removed_from_scenes.join(", ")
+            );
+            Ok(CommandOutput::ok(&res, human)?
+                .with_warnings(warnings)
+                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]))
         }
         SceneCommand::Demote {
             skill_id,
@@ -1055,198 +1813,19 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
             scope,
             scene,
         } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let db = open_db(ctx)?;
-            validate_skill_id(&skill_id)?;
-
-            match to {
-                DemoteTierArg::Tier2 => match scope {
-                    SingleScopeArg::Global => {
-                        let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                        let snap =
-                            take_config_snapshot(ctx, &db, "pre-scene-demote", "global", false)?;
-
-                        let was_direct = cfg.direct.iter().any(|d| d.id == skill_id);
-                        cfg.direct.retain(|d| d.id != skill_id);
-                        let mut removed_from_scenes = Vec::new();
-                        for (sid, sc) in &mut cfg.scenes {
-                            let before = sc.skills.len();
-                            sc.skills.retain(|m| m.id != skill_id);
-                            if sc.skills.len() != before {
-                                removed_from_scenes.push(sid.clone());
-                            }
-                        }
-                        cfg.tier2.exclude_from_search.retain(|e| e != &skill_id);
-                        let warnings = cfg.validate()?;
-                        cfg.save(&ctx.paths.scenes_yaml())?;
-
-                        let payload = serde_json::json!({
-                            "scope": "global",
-                            "skill_id": skill_id,
-                            "to": "tier2",
-                            "removed_from_direct": was_direct,
-                            "removed_from_scenes": removed_from_scenes,
-                            "snapshot_id": snap,
-                        });
-                        Ok(CommandOutput::ok(
-                            &payload,
-                            format!(
-                                "Demoted '{}' to Tier 2 library pool (global direct removed: {}, scenes: [{}]).",
-                                skill_id,
-                                was_direct,
-                                removed_from_scenes.join(", ")
-                            ),
-                        )?
-                        .with_warnings(warnings)
-                        .with_next_actions(["skillscene compile --scope global --dry-run"]))
-                    }
-                    SingleScopeArg::Project => {
-                        let (path, mut proj) = load_project_base(ctx)?;
-                        let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                        let snap =
-                            take_config_snapshot(ctx, &db, "pre-scene-demote", "project", true)?;
-
-                        let was_direct = proj.direct.add.iter().any(|d| d.id == skill_id);
-                        proj.direct.add.retain(|d| d.id != skill_id);
-                        let mut removed_from_scenes = Vec::new();
-                        for (sid, patch) in &mut proj.scenes {
-                            let before = patch.add.len();
-                            patch.add.retain(|s| s.id != skill_id);
-                            if patch.add.len() != before {
-                                removed_from_scenes.push(sid.clone());
-                            }
-                        }
-                        for ext in &proj.extends {
-                            if let Ok(sid) = validate_extends_entry(ext) {
-                                if global_cfg.scenes.get(&sid).is_some_and(|s| {
-                                    s.skills.iter().any(|m| m.id == skill_id)
-                                }) {
-                                    let patch = proj.scenes.entry(sid.clone()).or_default();
-                                    if !patch.remove.contains(&skill_id) {
-                                        patch.remove.push(skill_id.clone());
-                                    }
-                                    if !removed_from_scenes.contains(&sid) {
-                                        removed_from_scenes.push(sid);
-                                    }
-                                }
-                            }
-                        }
-                        let warnings = proj.validate()?;
-                        proj.save(&path)?;
-
-                        let payload = serde_json::json!({
-                            "scope": "project",
-                            "skill_id": skill_id,
-                            "to": "tier2",
-                            "removed_from_direct": was_direct,
-                            "removed_from_scenes": removed_from_scenes,
-                            "snapshot_id": snap,
-                        });
-                        Ok(CommandOutput::ok(
-                            &payload,
-                            format!(
-                                "Demoted '{}' to Tier 2 library pool in project scope.",
-                                skill_id
-                            ),
-                        )?
-                        .with_warnings(warnings)
-                        .with_next_actions(["skillscene compile --scope project --dry-run"]))
-                    }
-                },
-                DemoteTierArg::Tier1 => {
-                    let target_scene = scene.ok_or_else(|| {
-                        AppError::invalid_config(
-                            "Demoting `--to tier1` requires `--scene <scene-id>`",
-                        )
-                    })?;
-                    // Remove from direct, then add to target scene
-                    match scope {
-                        SingleScopeArg::Global => {
-                            let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                            let snap = take_config_snapshot(
-                                ctx,
-                                &db,
-                                "pre-scene-demote",
-                                "global",
-                                false,
-                            )?;
-                            if !cfg.scenes.contains_key(&target_scene) {
-                                return Err(AppError::not_found(format!(
-                                    "Global scene '{}' not found",
-                                    target_scene
-                                )));
-                            }
-                            cfg.direct.retain(|d| d.id != skill_id);
-                            let sc = cfg.scenes.get_mut(&target_scene).expect("checked");
-                            if !sc.skills.iter().any(|m| m.id == skill_id) {
-                                sc.skills.push(SceneSkillEntry {
-                                    id: skill_id.clone(),
-                                    role: None,
-                                    use_when: None,
-                                    note: None,
-                                });
-                            }
-                            let warnings = cfg.validate()?;
-                            cfg.save(&ctx.paths.scenes_yaml())?;
-                            let payload = serde_json::json!({
-                                "scope": "global",
-                                "skill_id": skill_id,
-                                "to": "tier1",
-                                "scene_id": target_scene,
-                                "snapshot_id": snap,
-                            });
-                            Ok(CommandOutput::ok(
-                                &payload,
-                                format!(
-                                    "Moved '{}' from global Tier 0 to scene '{}'.",
-                                    skill_id, target_scene
-                                ),
-                            )?
-                            .with_warnings(warnings)
-                            .with_next_actions(["skillscene compile --scope global --dry-run"]))
-                        }
-                        SingleScopeArg::Project => {
-                            let (path, mut proj) = load_project_base(ctx)?;
-                            let snap = take_config_snapshot(
-                                ctx,
-                                &db,
-                                "pre-scene-demote",
-                                "project",
-                                true,
-                            )?;
-                            proj.direct.add.retain(|d| d.id != skill_id);
-                            let patch = proj.scenes.entry(target_scene.clone()).or_default();
-                            patch.remove.retain(|r| r != &skill_id);
-                            if !patch.add.iter().any(|s| s.id == skill_id) {
-                                patch.add.push(SceneSkillEntry {
-                                    id: skill_id.clone(),
-                                    role: None,
-                                    use_when: None,
-                                    note: None,
-                                });
-                            }
-                            let warnings = proj.validate()?;
-                            proj.save(&path)?;
-                            let payload = serde_json::json!({
-                                "scope": "project",
-                                "skill_id": skill_id,
-                                "to": "tier1",
-                                "scene_id": target_scene,
-                                "snapshot_id": snap,
-                            });
-                            Ok(CommandOutput::ok(
-                                &payload,
-                                format!(
-                                    "Moved '{}' from project Tier 0 to scene '{}'.",
-                                    skill_id, target_scene
-                                ),
-                            )?
-                            .with_warnings(warnings)
-                            .with_next_actions(["skillscene compile --scope project --dry-run"]))
-                        }
-                    }
-                }
-            }
+            let res = demote_skill_impl(ctx, &skill_id, to, scope, scene)?;
+            let warnings = res.warnings.clone();
+            let human = format!(
+                "Demoted '{}' to {} in {} scope (direct removed: {}, scenes: [{}]).",
+                res.skill_id,
+                res.to,
+                res.scope,
+                res.removed_from_direct,
+                res.removed_from_scenes.join(", ")
+            );
+            Ok(CommandOutput::ok(&res, human)?
+                .with_warnings(warnings)
+                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]))
         }
     }
 }
@@ -1256,13 +1835,13 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
 // ============================================================================
 
 #[derive(Debug, Serialize)]
-struct ProjectSyncReport {
-    dry_run: bool,
-    project: String,
-    installed: Vec<String>,
-    already_synced: Vec<String>,
-    hash_mismatches: Vec<String>,
-    missing_unresolved: Vec<String>,
+pub struct ProjectSyncReport {
+    pub dry_run: bool,
+    pub project: String,
+    pub installed: Vec<String>,
+    pub already_synced: Vec<String>,
+    pub hash_mismatches: Vec<String>,
+    pub missing_unresolved: Vec<String>,
 }
 
 pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOutput> {
@@ -1426,7 +2005,6 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
                     continue;
                 }
 
-                // Missing from store: try restoring from lockfile source
                 if let Some(locked) = lockfile.as_ref().and_then(|lf| lf.skills.get(&skill_id)) {
                     let src_clean = locked
                         .source
@@ -1530,30 +2108,10 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
             Ok(CommandOutput::ok(&report, lines.join("\n"))?.with_warnings(warnings))
         }
         ProjectCommand::SetStrategy { strategy } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let db = open_db(ctx)?;
-            let (path, mut proj) = load_project_base(ctx)?;
-            let new_strategy: GitStrategy = strategy.into();
-            let snap =
-                take_config_snapshot(ctx, &db, "pre-project-set-strategy", "project", true)?;
-            proj.git_strategy = new_strategy;
-            let mut warnings = proj.validate()?;
-            proj.save(&path)?;
-
-            if new_strategy == GitStrategy::RepoCommitted {
-                warnings.push(
-                    "git_strategy is now repo-committed: compiled artifacts will be tracked in Git."
-                        .to_string(),
-                );
-            }
-            let payload = serde_json::json!({
-                "project": proj.project,
-                "git_strategy": proj.git_strategy,
-                "snapshot_id": snap,
-            });
+            let (res, warnings) = set_project_strategy_impl(ctx, strategy.into(), None)?;
             Ok(CommandOutput::ok(
-                &payload,
-                format!("Updated project git_strategy to {:?}.", proj.git_strategy),
+                &res,
+                format!("Updated project git_strategy to {:?}.", res.git_strategy),
             )?
             .with_warnings(warnings)
             .with_next_actions(["skillscene compile --scope project --dry-run"]))
@@ -1781,18 +2339,6 @@ pub fn handle_load(ctx: &CliContext, args: LoadArgs) -> Result<CommandOutput> {
 // `snapshots` & `undo`
 // ============================================================================
 
-#[derive(Debug, Serialize)]
-struct UndoReport {
-    snapshot_id: String,
-    reason: String,
-    scope: String,
-    dry_run: bool,
-    restored_files: Vec<String>,
-    kept_copies_available: Vec<KeptCopyRef>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compile_report: Option<CompileReport>,
-}
-
 pub fn handle_snapshots(ctx: &CliContext, args: SnapshotsArgs) -> Result<CommandOutput> {
     let db = open_db(ctx)?;
     let list = list_snapshots(&db, Some(args.limit))?;
@@ -1807,176 +2353,30 @@ pub fn handle_snapshots(ctx: &CliContext, args: SnapshotsArgs) -> Result<Command
     CommandOutput::ok(&list, lines.join("\n"))
 }
 
-fn read_opt(path: &Path) -> Option<String> {
-    if path.is_file() {
-        fs::read_to_string(path).ok()
-    } else {
-        None
-    }
-}
-
-fn snapshot_config_differs(ctx: &CliContext, rec: &SnapshotRecord) -> bool {
-    let cur_global = read_opt(&ctx.paths.scenes_yaml());
-    if rec.global_config_yaml.is_some() && rec.global_config_yaml != cur_global {
-        return true;
-    }
-    if let Some(ref pr_str) = rec.project_root {
-        let pr = Path::new(pr_str);
-        if rec.project_config_yaml.is_some()
-            && rec.project_config_yaml != read_opt(&pr.join(".skillscene.yaml"))
-        {
-            return true;
-        }
-        if rec.local_config_yaml.is_some()
-            && rec.local_config_yaml != read_opt(&pr.join(".skillscene.local.yaml"))
-        {
-            return true;
-        }
-        if rec.lockfile_json.is_some()
-            && rec.lockfile_json != read_opt(&pr.join("skillscene.lock"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn select_undo_snapshot(
-    ctx: &CliContext,
-    db: &StateDb,
-    explicit_id: Option<&str>,
-) -> Result<SnapshotRecord> {
-    if let Some(id) = explicit_id {
-        return get_snapshot(db, id);
-    }
-    let summaries = list_snapshots(db, Some(25))?;
-    for summary in &summaries {
-        let rec = get_snapshot(db, &summary.id)?;
-        if snapshot_config_differs(ctx, &rec) {
-            return Ok(rec);
-        }
-    }
-    latest_snapshot(db)
-}
-
 pub fn handle_undo(ctx: &CliContext, args: UndoArgs) -> Result<CommandOutput> {
-    let mut db = open_db(ctx)?;
-    let record = select_undo_snapshot(ctx, &db, args.snap_id.as_deref())?;
+    let (report, warnings) = run_undo_impl(
+        ctx,
+        args.snap_id.as_deref(),
+        args.dry_run,
+        args.force,
+        args.shared,
+        args.allow_downgrade,
+    )?;
 
-    let mut restored_files = Vec::new();
-    if record.global_config_yaml.is_some() {
-        restored_files.push(ctx.paths.scenes_yaml().to_string_lossy().into_owned());
-    }
-    if let Some(ref pr_str) = record.project_root {
-        let pr = Path::new(pr_str);
-        if record.project_config_yaml.is_some() {
-            restored_files.push(pr.join(".skillscene.yaml").to_string_lossy().into_owned());
-        }
-        if record.local_config_yaml.is_some() {
-            restored_files.push(
-                pr.join(".skillscene.local.yaml")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-        if record.lockfile_json.is_some() {
-            restored_files.push(pr.join("skillscene.lock").to_string_lossy().into_owned());
-        }
-    }
-
-    if args.dry_run {
-        let report = UndoReport {
-            snapshot_id: record.id.clone(),
-            reason: record.reason.clone(),
-            scope: record.scope.clone(),
-            dry_run: true,
-            restored_files,
-            kept_copies_available: record.kept_copies.clone(),
-            compile_report: None,
-        };
-        let human = format!(
+    let human = if report.dry_run {
+        format!(
             "Undo [DRY-RUN] would restore snapshot '{}' (reason: {}, scope: {}) across {} config file(s) and recompile.",
             report.snapshot_id,
             report.reason,
             report.scope,
             report.restored_files.len()
-        );
-        return CommandOutput::ok(&report, human);
-    }
-
-    // Step 1: Restore declarative config files under exclusive lock, then drop lock before calling `compile`!
-    // NOTE: We intentionally preserve current `state.db` deployment records so `compile` accurately sees
-    // what is on disk right now, cleanly removes stale artifacts, and avoids false `E_TARGET_CONFLICT`.
-    {
-        let _lock = acquire_write_lock(ctx)?;
-        if let Some(ref yaml) = record.global_config_yaml {
-            let target = ctx.paths.scenes_yaml();
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&target, yaml)?;
-        }
-        if let Some(ref pr_str) = record.project_root {
-            let pr = Path::new(pr_str);
-            fs::create_dir_all(pr)?;
-            if let Some(ref yaml) = record.project_config_yaml {
-                fs::write(pr.join(".skillscene.yaml"), yaml)?;
-            }
-            if let Some(ref yaml) = record.local_config_yaml {
-                fs::write(pr.join(".skillscene.local.yaml"), yaml)?;
-            }
-            if let Some(ref lock_json) = record.lockfile_json {
-                fs::write(pr.join("skillscene.lock"), lock_json)?;
-            }
-        }
-    }
-
-    // Step 2: Deterministically recompile to reconcile host directories back to restored config
-    let scope: CompileScope = record.scope.parse().unwrap_or(CompileScope::All);
-    let project_root = record
-        .project_root
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| {
-            if ctx.project_root.join(".skillscene.yaml").is_file() {
-                Some(ctx.project_root.clone())
-            } else {
-                None
-            }
-        });
-
-    let compile_report = compile(
-        &ctx.paths,
-        &mut db,
-        &CompileOptions {
-            scope,
-            project_root,
-            user_home: ctx.user_home.clone(),
-            targets: None,
-            dry_run: false,
-            check: false,
-            force: args.force,
-            shared: args.shared,
-            allow_downgrade: args.allow_downgrade,
-            write_lockfile: record.lockfile_json.is_some(),
-        },
-    )?;
-
-    let warnings = compile_report.warnings.clone();
-    let report = UndoReport {
-        snapshot_id: record.id.clone(),
-        reason: record.reason.clone(),
-        scope: record.scope.clone(),
-        dry_run: false,
-        restored_files,
-        kept_copies_available: record.kept_copies.clone(),
-        compile_report: Some(compile_report),
+        )
+    } else {
+        format!(
+            "Restored snapshot '{}' (reason: {}) and deterministically recompiled scope '{}'.",
+            report.snapshot_id, report.reason, report.scope
+        )
     };
-
-    let human = format!(
-        "Restored snapshot '{}' (reason: {}) and deterministically recompiled scope '{}'.",
-        report.snapshot_id, report.reason, report.scope
-    );
     Ok(CommandOutput::ok(&report, human)?.with_warnings(warnings))
 }
 
@@ -1985,21 +2385,21 @@ pub fn handle_undo(ctx: &CliContext, args: UndoArgs) -> Result<CommandOutput> {
 // ============================================================================
 
 #[derive(Debug, Serialize)]
-struct BridgeStatusOutput {
-    bridge_path: PathBuf,
-    version_file: PathBuf,
-    current_version: String,
-    bridge: BridgeStatus,
-    meta_skill_installed: bool,
-    meta_skill_in_global_direct: bool,
+pub struct BridgeStatusOutput {
+    pub bridge_path: PathBuf,
+    pub version_file: PathBuf,
+    pub current_version: String,
+    pub bridge: BridgeStatus,
+    pub meta_skill_installed: bool,
+    pub meta_skill_in_global_direct: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct BridgeInstallOutput {
-    bridge_path: PathBuf,
-    version: String,
-    meta_skill_installed: bool,
-    meta_skill_promoted: bool,
+pub struct BridgeInstallOutput {
+    pub bridge_path: PathBuf,
+    pub version: String,
+    pub meta_skill_installed: bool,
+    pub meta_skill_promoted: bool,
 }
 
 fn install_bundled_meta_skill(
@@ -2023,7 +2423,6 @@ fn install_bundled_meta_skill(
         return Ok(());
     }
 
-    // Prefer repository local meta-skill if present in cwd, else materialize embedded SKILL.md
     let cwd_candidate = ctx.project_root.join("meta-skill/manage-skillscene");
     if cwd_candidate.join("SKILL.md").is_file() {
         add_skill(
@@ -2113,7 +2512,6 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
             let mut meta_promoted = false;
 
             if install_meta {
-                // Default overwrite=true when refreshing bundled manage-skillscene if already installed
                 let should_overwrite =
                     overwrite || ctx.paths.skill_dir("manage-skillscene").exists();
                 install_bundled_meta_skill(
@@ -2164,4 +2562,23 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
             Ok(CommandOutput::ok(&out, human)?.with_next_actions(next_actions))
         }
     }
+}
+
+// ============================================================================
+// Embedded Local Web UI: `skillscene ui`
+// ============================================================================
+
+pub fn handle_ui(ctx: &CliContext, args: UiArgs) -> Result<CommandOutput> {
+    let port = crate::web::serve(
+        ctx,
+        crate::web::ServeOptions {
+            port: args.port,
+            open_browser: !args.no_open,
+        },
+    )?;
+    let payload = serde_json::json!({
+        "stopped": true,
+        "port": port,
+    });
+    CommandOutput::ok(&payload, "")
 }

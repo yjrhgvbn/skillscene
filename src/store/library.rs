@@ -113,6 +113,24 @@ pub struct ListSkillsFilter {
     pub capability: Option<SkillCapability>,
 }
 
+/// Result returned by `lib trust`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustSkillResult {
+    pub skill_id: String,
+    pub trusted_sha256: String,
+    pub trusted_at: String,
+    pub previous_risk_level: RiskLevel,
+    pub effective_risk_level: RiskLevel,
+}
+
+/// Result returned by `lib untrust`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UntrustSkillResult {
+    pub skill_id: String,
+    pub was_trusted: bool,
+    pub effective_risk_level: RiskLevel,
+}
+
 /// Result returned by `lib update`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSkillResult {
@@ -547,10 +565,18 @@ fn install_from_local_dir(
     swap_dir_atomically(&mut staging, &target_dir)?;
 
     let now = Utc::now().to_rfc3339();
-    let installed_at = db
-        .get_skill(&skill_id)?
-        .map(|r| r.installed_at)
+    let prev_record = db.get_skill(&skill_id)?;
+    let installed_at = prev_record
+        .as_ref()
+        .map(|r| r.installed_at.clone())
         .unwrap_or_else(|| now.clone());
+
+    // Supply-chain guard: if overwriting with a different content hash, invalidate stale trust
+    if let Some(trust) = db.get_script_trust(&skill_id)? {
+        if trust.trusted_sha256 != content_sha256 {
+            let _ = db.remove_script_trust(&skill_id)?;
+        }
+    }
 
     let body_preview = find_skill_md_file(&target_dir)
         .and_then(|p| fs::read_to_string(p).ok())
@@ -559,6 +585,13 @@ fn install_from_local_dir(
             build_body_preview(&parsed.body, 512)
         })
         .unwrap_or_default();
+
+    let is_trusted = db.is_skill_trusted(&skill_id, &content_sha256)?;
+    let trusted_at = if is_trusted {
+        db.get_script_trust(&skill_id)?.map(|t| t.trusted_at)
+    } else {
+        None
+    };
 
     let record = SkillRecord {
         id: skill_id,
@@ -576,9 +609,12 @@ fn install_from_local_dir(
         resource_files: analysis.resource_files.clone(),
         installed_at,
         updated_at: now,
+        trusted: is_trusted,
+        trusted_at,
     };
 
     index_installed_skill(db, &target_dir, &record)?;
+    let record = db.get_skill(&record.id)?.unwrap_or(record);
 
     let mut warnings = Vec::new();
     if !copy_report.filtered_symlinks.is_empty() {
@@ -809,7 +845,81 @@ pub fn list_skills(db: &StateDb, filter: &ListSkillsFilter) -> Result<Vec<SkillR
     Ok(skills)
 }
 
-/// Removes a skill from both `<home>/store/<skill-id>` and `state.db` (+ FTS5 index).
+/// Marks a skill's current stored `content_sha256` as reviewed/trusted.
+/// Effective `risk_level` upgrades from `ScriptsUnreviewed` to `ScriptsReviewed`
+/// strictly while the content hash matches `trusted_sha256`.
+pub fn trust_skill(db: &StateDb, skill_id: &str) -> Result<TrustSkillResult> {
+    validate_skill_id(skill_id)?;
+    let existing = db.get_skill(skill_id)?.ok_or_else(|| {
+        AppError::not_found(format!("Skill '{}' not found in central library", skill_id))
+    })?;
+    let previous_risk_level = existing.risk_level;
+    let trust = db.set_script_trust(skill_id, &existing.content_sha256)?;
+    let refreshed = db.get_skill(skill_id)?.unwrap_or(existing);
+
+    Ok(TrustSkillResult {
+        skill_id: skill_id.to_string(),
+        trusted_sha256: trust.trusted_sha256,
+        trusted_at: trust.trusted_at,
+        previous_risk_level,
+        effective_risk_level: refreshed.risk_level,
+    })
+}
+
+/// Re-hashes the skill directory on disk before pinning trust, preventing trusting stale DB hashes
+/// if the store directory was modified externally.
+pub fn trust_skill_verified(
+    paths: &SkillScenePaths,
+    db: &StateDb,
+    skill_id: &str,
+) -> Result<TrustSkillResult> {
+    validate_skill_id(skill_id)?;
+    let existing = db.get_skill(skill_id)?.ok_or_else(|| {
+        AppError::not_found(format!("Skill '{}' not found in central library", skill_id))
+    })?;
+    let skill_dir = paths.skill_dir(skill_id);
+    if !skill_dir.is_dir() {
+        return Err(AppError::not_found(format!(
+            "Skill directory missing from store: {}",
+            skill_dir.display()
+        )));
+    }
+    let live_sha256 = hash_directory(&skill_dir)?;
+    if live_sha256 != existing.content_sha256 {
+        return Err(AppError::target_conflict(
+            format!(
+                "Skill '{}' on-disk content hash ({}) differs from indexed hash ({})",
+                skill_id, live_sha256, existing.content_sha256
+            ),
+            "Re-index or inspect local edits in the central store before trusting this skill.",
+        ));
+    }
+    trust_skill(db, skill_id)
+}
+
+/// Revokes script trust for `skill_id`, immediately reverting `ScriptsReviewed` back to `ScriptsUnreviewed`.
+pub fn untrust_skill(db: &StateDb, skill_id: &str) -> Result<UntrustSkillResult> {
+    validate_skill_id(skill_id)?;
+    let existing = db.get_skill(skill_id)?.ok_or_else(|| {
+        AppError::not_found(format!("Skill '{}' not found in central library", skill_id))
+    })?;
+    let was_trusted = db.remove_script_trust(skill_id)?;
+    let refreshed = db.get_skill(skill_id)?.unwrap_or(existing);
+
+    Ok(UntrustSkillResult {
+        skill_id: skill_id.to_string(),
+        was_trusted,
+        effective_risk_level: refreshed.risk_level,
+    })
+}
+
+/// Returns `true` iff `skill_id` has an active trust record matching the exact `current_sha256`.
+pub fn is_skill_trusted(db: &StateDb, skill_id: &str, current_sha256: &str) -> Result<bool> {
+    validate_skill_id(skill_id)?;
+    db.is_skill_trusted(skill_id, current_sha256)
+}
+
+/// Removes a skill from both `<home>/store/<skill-id>` and `state.db` (+ FTS5 index & script trust).
 pub fn remove_skill(paths: &SkillScenePaths, db: &mut StateDb, skill_id: &str) -> Result<()> {
     validate_skill_id(skill_id)?;
     let skill_dir = paths.skill_dir(skill_id);
@@ -927,6 +1037,17 @@ pub fn update_skill(
         let analysis = scan_skill_dir(fetched_staging.path())?;
         swap_dir_atomically(&mut fetched_staging, &current_dir)?;
 
+        // Supply-chain tamper guard: any content hash change automatically invalidates prior script trust
+        if new_sha256 != existing.content_sha256 {
+            let had_trust = db.remove_script_trust(skill_id)?;
+            if had_trust || existing.trusted {
+                warnings.push(format!(
+                    "Content hash changed for '{}'; previous script trust was automatically revoked. Re-review and run `skillscene lib trust {}` to re-approve.",
+                    skill_id, skill_id
+                ));
+            }
+        }
+
         let body_preview = find_skill_md_file(&current_dir)
             .and_then(|p| fs::read_to_string(p).ok())
             .map(|raw| {
@@ -934,6 +1055,13 @@ pub fn update_skill(
                 build_body_preview(&parsed.body, 512)
             })
             .unwrap_or_default();
+
+        let still_trusted = db.is_skill_trusted(skill_id, &new_sha256)?;
+        let trusted_at = if still_trusted {
+            db.get_script_trust(skill_id)?.map(|t| t.trusted_at)
+        } else {
+            None
+        };
 
         let updated = SkillRecord {
             id: existing.id.clone(),
@@ -951,6 +1079,8 @@ pub fn update_skill(
             resource_files: analysis.resource_files,
             installed_at: existing.installed_at.clone(),
             updated_at: Utc::now().to_rfc3339(),
+            trusted: still_trusted,
+            trusted_at,
         };
         index_installed_skill(db, &current_dir, &updated)?;
     }
@@ -1192,5 +1322,87 @@ mod tests {
         // Overwrite succeeds
         let overwritten = adopt_skill(&paths, &mut db, &existing_tool_skill, None, true).unwrap();
         assert_eq!(overwritten.record.id, "code-review");
+    }
+
+    #[test]
+    fn trust_and_untrust_upgrade_risk_and_invalidate_on_update_or_tamper() {
+        let tmp = TempDir::new().unwrap();
+        let ss_home = tmp.path().join("ss-home");
+        let paths = SkillScenePaths::from_home(&ss_home);
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        let src = tmp.path().join("scripted-skill");
+        write_sample_skill(&src, "scripted-skill", "Has executable script", "# Run");
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::write(src.join("scripts/deploy.sh"), "#!/bin/sh\necho v1\n").unwrap();
+
+        let added = add_skill(
+            &paths,
+            &mut db,
+            AddSkillOptions {
+                source: src.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(added.record.risk_level, RiskLevel::ScriptsUnreviewed);
+        assert!(!added.record.trusted);
+
+        // Trust upgrades risk_level -> ScriptsReviewed
+        let trust_res = trust_skill_verified(&paths, &db, "scripted-skill").unwrap();
+        assert_eq!(trust_res.previous_risk_level, RiskLevel::ScriptsUnreviewed);
+        assert_eq!(trust_res.effective_risk_level, RiskLevel::ScriptsReviewed);
+        assert!(is_skill_trusted(&db, "scripted-skill", &added.record.content_sha256).unwrap());
+
+        let listed = list_skills(
+            &db,
+            &ListSkillsFilter {
+                risk_level: Some(RiskLevel::ScriptsReviewed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].trusted);
+
+        // Explicit untrust reverts risk_level -> ScriptsUnreviewed
+        let untrust_res = untrust_skill(&db, "scripted-skill").unwrap();
+        assert!(untrust_res.was_trusted);
+        assert_eq!(
+            untrust_res.effective_risk_level,
+            RiskLevel::ScriptsUnreviewed
+        );
+        assert!(!is_skill_trusted(&db, "scripted-skill", &added.record.content_sha256).unwrap());
+
+        // Re-trust, then upstream script changes -> lib update automatically revokes trust!
+        trust_skill(&db, "scripted-skill").unwrap();
+        assert!(is_skill_trusted(&db, "scripted-skill", &added.record.content_sha256).unwrap());
+
+        fs::write(src.join("scripts/deploy.sh"), "#!/bin/sh\necho v2-changed\n").unwrap();
+        let upd = update_skill(&paths, &mut db, "scripted-skill", false).unwrap();
+        assert!(upd.changed);
+        assert!(upd
+            .warnings
+            .iter()
+            .any(|w| w.contains("previous script trust was automatically revoked")));
+        assert!(!is_skill_trusted(&db, "scripted-skill", &upd.new_sha256).unwrap());
+        let after_update = db.get_skill("scripted-skill").unwrap().unwrap();
+        assert!(!after_update.trusted);
+        assert_eq!(after_update.risk_level, RiskLevel::ScriptsUnreviewed);
+
+        // Re-trust v2, then tamper directly on disk -> live hash check & trust_skill_verified catch it!
+        trust_skill(&db, "scripted-skill").unwrap();
+        assert!(is_skill_trusted(&db, "scripted-skill", &upd.new_sha256).unwrap());
+
+        fs::write(
+            paths.skill_dir("scripted-skill").join("scripts/deploy.sh"),
+            "#!/bin/sh\necho tampered\n",
+        )
+        .unwrap();
+        let tampered_hash = hash_directory(&paths.skill_dir("scripted-skill")).unwrap();
+        assert_ne!(tampered_hash, upd.new_sha256);
+        assert!(!is_skill_trusted(&db, "scripted-skill", &tampered_hash).unwrap());
+        let err = trust_skill_verified(&paths, &db, "scripted-skill").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::E_TARGET_CONFLICT);
     }
 }

@@ -11,8 +11,8 @@ use crate::error::{AppError, ErrorCode, Result};
 use crate::schema::{
     is_claude_reserved_name, scan_skill_dir, validate_extends_entry, validate_skill_id,
     AgentsMdMode, BudgetGuard, GitStrategy, GlobalConfig, LockedSkill, Lockfile, ProjectConfig,
-    SceneConfig, SceneTrigger, SkillAnalysis, SkillCapability, SyncMode, ToolTarget, TriggerMode,
-    CLAUDE_COMBINED_DESC_LIMIT_CHARS,
+    SceneConfig, SceneMountMode, SceneTrigger, SkillAnalysis, SkillCapability, SyncMode,
+    Tier1CapabilityPolicy, ToolTarget, TriggerMode, CLAUDE_COMBINED_DESC_LIMIT_CHARS,
 };
 use crate::store::{hash_directory, SkillRecord, SkillScenePaths, StateDb};
 
@@ -104,13 +104,56 @@ pub struct PlannedDirectSkill {
     pub reason: Option<String>,
 }
 
-/// Resolved Tier 1 scene member ready for physical materialization.
+/// Effective mounting strategy resolved for a member skill inside a Tier 1 scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedMountMode {
+    /// Physically inlined into `scene-<id>/references/<skill-id>/guide.md`.
+    Inline,
+    /// Mounted silently at top-level `<skills_dir>/<skill-id>/` as a Tier 0-Stub.
+    Stub,
+    /// Already mounted as full Tier 0 (`direct`) in the same scope; scene routes to it without overwriting.
+    DirectReference,
+}
+
+impl ResolvedMountMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Stub => "stub",
+            Self::DirectReference => "direct_reference",
+        }
+    }
+}
+
+/// Resolved Tier 0-Stub skill compiled at top-level `<skills_dir>/<skill-id>/` with a silent
+/// `"Via scene-..."` description while preserving 100% of native capabilities (`scripts/`, `context: fork`, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlannedTier0Stub {
+    pub artifact_name: String,
+    pub skill_id: String,
+    pub source_dir: PathBuf,
+    pub analysis: SkillAnalysis,
+    pub content_sha256: String,
+    pub trusted: bool,
+    /// Sorted, deduplicated scene IDs referencing this stub.
+    pub referenced_by_scenes: Vec<String>,
+    /// Deterministic placeholder description written into the stub copy's frontmatter.
+    pub stub_description: String,
+}
+
+/// Resolved Tier 1 scene member ready for materialization or native stub routing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlannedSceneMember {
     pub skill_id: String,
     pub source_dir: PathBuf,
     pub analysis: SkillAnalysis,
     pub content_sha256: String,
+    #[serde(default)]
+    pub requested_mount: SceneMountMode,
+    pub resolved_mount: ResolvedMountMode,
+    #[serde(default)]
+    pub trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +188,8 @@ pub struct ScopePlan {
     pub effective_tools: Vec<ToolTarget>,
     pub targets: Vec<ResolvedTargetDir>,
     pub direct_skills: Vec<PlannedDirectSkill>,
+    #[serde(default)]
+    pub tier0_stubs: Vec<PlannedTier0Stub>,
     pub scenes: Vec<PlannedScene>,
     pub tier2_pool_ids: Vec<String>,
 }
@@ -363,13 +408,92 @@ struct SceneResolveCtx<'a> {
     paths: &'a SkillScenePaths,
     db: &'a StateDb,
     budget_guard: &'a BudgetGuard,
+    effective_tools: &'a [ToolTarget],
+    direct_ids: &'a BTreeSet<String>,
     allow_downgrade: bool,
+}
+
+struct StubAccumulator {
+    source_dir: PathBuf,
+    analysis: SkillAnalysis,
+    content_sha256: String,
+    trusted: bool,
+    referenced_by_scenes: BTreeSet<String>,
+}
+
+/// Builds deterministic silent stub description: `"Via scene-a"` or `"Via scene-a, scene-b"`.
+pub fn format_stub_description(scene_ids: &[String]) -> String {
+    let unique: BTreeSet<&str> = scene_ids.iter().map(String::as_str).collect();
+    let refs: Vec<String> = unique.into_iter().map(|id| format!("scene-{id}")).collect();
+    format!("Via {}", refs.join(", "))
+}
+
+fn finalize_tier0_stubs(
+    acc: BTreeMap<String, StubAccumulator>,
+    scope_label: &str,
+    direct_count: usize,
+    budget_guard: &BudgetGuard,
+    warnings: &mut Vec<String>,
+) -> Vec<PlannedTier0Stub> {
+    let stubs: Vec<PlannedTier0Stub> = acc
+        .into_iter()
+        .map(|(skill_id, item)| {
+            let referenced_by_scenes: Vec<String> = item.referenced_by_scenes.into_iter().collect();
+            let stub_description = format_stub_description(&referenced_by_scenes);
+            PlannedTier0Stub {
+                artifact_name: skill_id.clone(),
+                skill_id,
+                source_dir: item.source_dir,
+                analysis: item.analysis,
+                content_sha256: item.content_sha256,
+                trusted: item.trusted,
+                referenced_by_scenes,
+                stub_description,
+            }
+        })
+        .collect();
+
+    let total_top_level = direct_count + stubs.len();
+    if total_top_level > budget_guard.max_stub_entries_warn {
+        warnings.push(format!(
+            "{} scope mounts {} top-level native entries ({} Tier 0 direct + {} Tier 0-Stub), exceeding max_stub_entries_warn ({}); Codex reserves ~100 tokens baseline per top-level entry (ENTRY_TOKENS = 100)",
+            scope_label,
+            total_top_level,
+            direct_count,
+            stubs.len(),
+            budget_guard.max_stub_entries_warn
+        ));
+    }
+
+    stubs
+}
+
+fn warn_if_untrusted_script_stub(
+    skill_id: &str,
+    analysis: &SkillAnalysis,
+    trusted: bool,
+    warned_untrusted: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    if analysis.capabilities.contains(&SkillCapability::HasScripts)
+        && !trusted
+        && warned_untrusted.insert(skill_id.to_string())
+    {
+        warnings.push(format!(
+            "Tier 0-Stub skill '{}' contains executable script(s) ({}) and is not yet trusted; review scripts and run `skillscene lib trust {}` to mark reviewed",
+            skill_id,
+            analysis.script_files.join(", "),
+            skill_id
+        ));
+    }
 }
 
 fn resolve_scene_members(
     ctx: &SceneResolveCtx<'_>,
     scene_id: &str,
     scene: &SceneConfig,
+    stub_acc: &mut BTreeMap<String, StubAccumulator>,
+    warned_untrusted: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
     lock_entries: &mut BTreeMap<String, LockedSkill>,
 ) -> Result<Vec<PlannedSceneMember>> {
@@ -378,6 +502,7 @@ fn resolve_scene_members(
     for entry in &scene.skills {
         let (dir, record, analysis, content_sha256) =
             resolve_central_skill(ctx.paths, ctx.db, &entry.id)?;
+        let trusted = ctx.db.is_skill_trusted(&entry.id, &content_sha256)?;
 
         let blocking_caps: Vec<SkillCapability> = analysis
             .capabilities
@@ -387,48 +512,161 @@ fn resolve_scene_members(
             .collect();
 
         let mut downgraded_capabilities = Vec::new();
-        if ctx.budget_guard.enforce_tier1_capability_gate && !blocking_caps.is_empty() {
-            let cap_names: Vec<&str> = blocking_caps.iter().map(|c| c.as_str()).collect();
-            if !ctx.allow_downgrade {
-                return Err(AppError::with_details(
-                    ErrorCode::E_CAPABILITY_VIOLATION,
-                    format!(
-                        "Skill '{}' cannot be compiled into Tier 1 scene '{}' because it requires native host capabilities: {}",
-                        entry.id,
-                        scene_id,
-                        cap_names.join(", ")
-                    ),
-                    Some(format!(
-                        "Promote to Tier 0 with `skillscene scene promote {} --to tier0` (recommended), or re-run with `--allow-downgrade` to strip native capabilities.",
-                        entry.id
-                    )),
-                    serde_json::json!({
-                        "scene_id": scene_id,
-                        "skill_id": entry.id,
-                        "blocking_capabilities": cap_names,
-                        "script_files": analysis.script_files,
-                        "dynamic_commands": analysis.dynamic_commands,
-                    }),
-                ));
+        let resolved_mount = if ctx.direct_ids.contains(&entry.id) {
+            // Same-scope full Tier 0 always takes precedence: never overwrite full Tier 0 with a stub.
+            ResolvedMountMode::DirectReference
+        } else {
+            match entry.mount {
+                SceneMountMode::Stub => {
+                    check_claude_reserved_direct(&entry.id, ctx.effective_tools)?;
+                    warn_if_untrusted_script_stub(
+                        &entry.id,
+                        &analysis,
+                        trusted,
+                        warned_untrusted,
+                        warnings,
+                    );
+                    let item = stub_acc
+                        .entry(entry.id.clone())
+                        .or_insert_with(|| StubAccumulator {
+                            source_dir: dir.clone(),
+                            analysis: analysis.clone(),
+                            content_sha256: content_sha256.clone(),
+                            trusted,
+                            referenced_by_scenes: BTreeSet::new(),
+                        });
+                    item.referenced_by_scenes.insert(scene_id.to_string());
+                    ResolvedMountMode::Stub
+                }
+                SceneMountMode::Inline => {
+                    if !blocking_caps.is_empty()
+                        && ctx.budget_guard.effective_tier1_policy().is_some()
+                    {
+                        let cap_names: Vec<&str> =
+                            blocking_caps.iter().map(|c| c.as_str()).collect();
+                        if !ctx.allow_downgrade {
+                            return Err(AppError::with_details(
+                                ErrorCode::E_CAPABILITY_VIOLATION,
+                                format!(
+                                    "Skill '{}' with explicit `mount: inline` cannot be inlined into Tier 1 scene '{}' because it requires native host capabilities: {}",
+                                    entry.id,
+                                    scene_id,
+                                    cap_names.join(", ")
+                                ),
+                                Some(format!(
+                                    "Switch to `mount: stub` (or `auto`) to preserve native capabilities via Tier 0-Stub, promote with `skillscene scene promote {} --to tier0`, or pass `--allow-downgrade`.",
+                                    entry.id
+                                )),
+                                serde_json::json!({
+                                    "scene_id": scene_id,
+                                    "skill_id": entry.id,
+                                    "requested_mount": "inline",
+                                    "blocking_capabilities": cap_names,
+                                    "script_files": analysis.script_files,
+                                    "dynamic_commands": analysis.dynamic_commands,
+                                }),
+                            ));
+                        }
+                        warnings.push(format!(
+                            "Downgrading skill '{}' into Tier 1 scene '{}' (--allow-downgrade): native capabilities stripped: {}",
+                            entry.id,
+                            scene_id,
+                            cap_names.join(", ")
+                        ));
+                        downgraded_capabilities = blocking_caps;
+                    }
+                    ResolvedMountMode::Inline
+                }
+                SceneMountMode::Auto => {
+                    if blocking_caps.is_empty() {
+                        ResolvedMountMode::Inline
+                    } else {
+                        match ctx.budget_guard.effective_tier1_policy() {
+                            Some(Tier1CapabilityPolicy::Stub) => {
+                                check_claude_reserved_direct(&entry.id, ctx.effective_tools)?;
+                                warn_if_untrusted_script_stub(
+                                    &entry.id,
+                                    &analysis,
+                                    trusted,
+                                    warned_untrusted,
+                                    warnings,
+                                );
+                                let item = stub_acc.entry(entry.id.clone()).or_insert_with(|| {
+                                    StubAccumulator {
+                                        source_dir: dir.clone(),
+                                        analysis: analysis.clone(),
+                                        content_sha256: content_sha256.clone(),
+                                        trusted,
+                                        referenced_by_scenes: BTreeSet::new(),
+                                    }
+                                });
+                                item.referenced_by_scenes.insert(scene_id.to_string());
+                                ResolvedMountMode::Stub
+                            }
+                            Some(Tier1CapabilityPolicy::Block) => {
+                                let cap_names: Vec<&str> =
+                                    blocking_caps.iter().map(|c| c.as_str()).collect();
+                                if !ctx.allow_downgrade {
+                                    return Err(AppError::with_details(
+                                        ErrorCode::E_CAPABILITY_VIOLATION,
+                                        format!(
+                                            "Skill '{}' cannot be compiled into Tier 1 scene '{}' under tier1_capability_policy=block because it requires native host capabilities: {}",
+                                            entry.id,
+                                            scene_id,
+                                            cap_names.join(", ")
+                                        ),
+                                        Some(format!(
+                                            "Promote to Tier 0 with `skillscene scene promote {} --to tier0`, set `mount: stub`, or re-run with `--allow-downgrade`.",
+                                            entry.id
+                                        )),
+                                        serde_json::json!({
+                                            "scene_id": scene_id,
+                                            "skill_id": entry.id,
+                                            "blocking_capabilities": cap_names,
+                                            "script_files": analysis.script_files,
+                                            "dynamic_commands": analysis.dynamic_commands,
+                                        }),
+                                    ));
+                                }
+                                warnings.push(format!(
+                                    "Downgrading skill '{}' into Tier 1 scene '{}' (--allow-downgrade): native capabilities stripped: {}",
+                                    entry.id,
+                                    scene_id,
+                                    cap_names.join(", ")
+                                ));
+                                downgraded_capabilities = blocking_caps;
+                                ResolvedMountMode::Inline
+                            }
+                            None => {
+                                let cap_names: Vec<&str> =
+                                    blocking_caps.iter().map(|c| c.as_str()).collect();
+                                warnings.push(format!(
+                                    "Inlining elevated skill '{}' into Tier 1 scene '{}' (enforce_tier1_capability_gate=false): native capabilities stripped: {}",
+                                    entry.id,
+                                    scene_id,
+                                    cap_names.join(", ")
+                                ));
+                                downgraded_capabilities = blocking_caps;
+                                ResolvedMountMode::Inline
+                            }
+                        }
+                    }
+                }
             }
-            warnings.push(format!(
-                "Downgrading skill '{}' into Tier 1 scene '{}' (--allow-downgrade): native capabilities stripped: {}",
-                entry.id,
-                scene_id,
-                cap_names.join(", ")
-            ));
-            downgraded_capabilities = blocking_caps;
-        }
+        };
 
-        lock_entries
-            .entry(entry.id.clone())
-            .or_insert_with(|| build_locked_skill(&record, &dir, &content_sha256, &analysis));
+        lock_entries.entry(entry.id.clone()).or_insert_with(|| {
+            build_locked_skill(ctx.db, &entry.id, &record, &dir, &content_sha256, &analysis)
+        });
 
         members.push(PlannedSceneMember {
             skill_id: entry.id.clone(),
             source_dir: dir,
             analysis,
             content_sha256,
+            requested_mount: entry.mount,
+            resolved_mount,
+            trusted,
             role: entry.role.clone(),
             use_when: entry.use_when.clone(),
             note: entry.note.clone(),
@@ -440,6 +678,8 @@ fn resolve_scene_members(
 }
 
 fn build_locked_skill(
+    db: &StateDb,
+    skill_id: &str,
     record: &Option<SkillRecord>,
     dir: &Path,
     content_sha256: &str,
@@ -456,12 +696,15 @@ fn build_locked_skill(
         ),
         None => (format!("local:{}", dir.display()), None),
     };
+    let effective_risk = db
+        .effective_risk_level(skill_id, analysis.risk_level, content_sha256)
+        .unwrap_or(analysis.risk_level);
     LockedSkill {
         source,
         resolved_commit,
         content_sha256: content_sha256.to_string(),
         capabilities: analysis.capabilities.clone(),
-        risk_level: analysis.risk_level,
+        risk_level: effective_risk,
         tier_restriction: analysis.tier_restriction,
     }
 }
@@ -554,12 +797,21 @@ pub fn build_compile_plan(
             direct_skills.push(planned);
         }
 
+        let direct_ids: BTreeSet<String> = direct_skills
+            .iter()
+            .map(|d| d.artifact_name.clone())
+            .collect();
+
         let mut scenes = Vec::new();
         let mut global_locks = BTreeMap::new();
+        let mut global_stubs = BTreeMap::new();
+        let mut warned_untrusted = BTreeSet::new();
         let resolve_ctx = SceneResolveCtx {
             paths,
             db,
             budget_guard: &budget_guard,
+            effective_tools: &effective_tools,
+            direct_ids: &direct_ids,
             allow_downgrade: req.allow_downgrade,
         };
         for (scene_id, scene_cfg) in &global_cfg.scenes {
@@ -575,6 +827,8 @@ pub fn build_compile_plan(
                 &resolve_ctx,
                 scene_id,
                 scene_cfg,
+                &mut global_stubs,
+                &mut warned_untrusted,
                 &mut warnings,
                 &mut global_locks,
             )?;
@@ -586,6 +840,13 @@ pub fn build_compile_plan(
             });
         }
 
+        let tier0_stubs = finalize_tier0_stubs(
+            global_stubs,
+            "Global",
+            direct_skills.len(),
+            &budget_guard,
+            &mut warnings,
+        );
         let tier2_pool_ids = compute_tier2_pool(db, &global_cfg, &direct_skills, &scenes)?;
 
         Some(ScopePlan {
@@ -600,6 +861,7 @@ pub fn build_compile_plan(
             effective_tools,
             targets,
             direct_skills,
+            tier0_stubs,
             scenes,
             tier2_pool_ids,
         })
@@ -749,7 +1011,7 @@ pub fn build_compile_plan(
                         resolve_central_skill(paths, db, &entry.id)?;
                     lockfile_entries.insert(
                         entry.id.clone(),
-                        build_locked_skill(&record, &dir, &content_sha256, &analysis),
+                        build_locked_skill(db, &entry.id, &record, &dir, &content_sha256, &analysis),
                     );
                     PlannedDirectSkill {
                         artifact_name: entry.id.clone(),
@@ -784,12 +1046,20 @@ pub fn build_compile_plan(
                 ));
             }
 
-            // 5. Resolve project Tier 1 scenes (with capability gate & budgets)
+            // 5. Resolve project Tier 1 scenes (with Tier 0-Stub / capability gate & budgets)
+            let direct_ids: BTreeSet<String> = direct_skills
+                .iter()
+                .map(|d| d.artifact_name.clone())
+                .collect();
             let mut scenes = Vec::new();
+            let mut project_stubs = BTreeMap::new();
+            let mut warned_untrusted = BTreeSet::new();
             let resolve_ctx = SceneResolveCtx {
                 paths,
                 db,
                 budget_guard: &budget_guard,
+                effective_tools: &effective_tools,
+                direct_ids: &direct_ids,
                 allow_downgrade: req.allow_downgrade,
             };
             for (scene_id, scene_cfg) in &effective_scenes {
@@ -805,6 +1075,8 @@ pub fn build_compile_plan(
                     &resolve_ctx,
                     scene_id,
                     scene_cfg,
+                    &mut project_stubs,
+                    &mut warned_untrusted,
                     &mut warnings,
                     &mut lockfile_entries,
                 )?;
@@ -813,6 +1085,28 @@ pub fn build_compile_plan(
                     artifact_name: format!("scene-{scene_id}"),
                     trigger: scene_cfg.trigger.clone(),
                     members,
+                });
+            }
+
+            let tier0_stubs = finalize_tier0_stubs(
+                project_stubs,
+                "Project",
+                direct_skills.len(),
+                &budget_guard,
+                &mut warnings,
+            );
+            // Ensure every project Tier 0-Stub is captured in skillscene.lock
+            for stub in &tier0_stubs {
+                lockfile_entries.entry(stub.skill_id.clone()).or_insert_with(|| {
+                    let record = db.get_skill(&stub.skill_id).ok().flatten();
+                    build_locked_skill(
+                        db,
+                        &stub.skill_id,
+                        &record,
+                        &stub.source_dir,
+                        &stub.content_sha256,
+                        &stub.analysis,
+                    )
                 });
             }
 
@@ -840,6 +1134,7 @@ pub fn build_compile_plan(
                 effective_tools,
                 targets,
                 direct_skills,
+                tier0_stubs,
                 scenes,
                 tier2_pool_ids,
             })
@@ -890,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_gate_blocks_scripts_and_elevated_skills_in_tier1_unless_allow_downgrade() {
+    fn capability_gate_defaults_to_tier0_stub_and_blocks_explicit_inline_or_block_policy() {
         let tmp = TempDir::new().unwrap();
         let paths = SkillScenePaths::from_home(tmp.path().join("home"));
         paths.ensure_layout().unwrap();
@@ -898,7 +1193,8 @@ mod tests {
 
         write_store_skill(&paths, "e2e-runner", "allowed-tools: Bash(npm *)", true);
 
-        let yaml = r#"
+        // 1. Default policy (tier1_capability_policy = stub) + mount: auto -> auto-resolves to Tier 0-Stub
+        let default_yaml = r#"
 version: 1
 defaults:
   targets: [claude-code, codex]
@@ -910,9 +1206,76 @@ scenes:
     skills:
       - id: e2e-runner
 "#;
-        fs::write(paths.scenes_yaml(), yaml).unwrap();
+        fs::write(paths.scenes_yaml(), default_yaml).unwrap();
 
-        // Without allow_downgrade -> E_CAPABILITY_VIOLATION with promote hint
+        let stub_plan = build_compile_plan(
+            &paths,
+            &db,
+            &PlanRequest {
+                scope: CompileScope::Global,
+                project_root: None,
+                user_home: tmp.path(),
+                target_filter: None,
+                allow_downgrade: false,
+            },
+        )
+        .unwrap();
+        let global = stub_plan.global.as_ref().unwrap();
+        assert_eq!(global.scenes[0].members[0].resolved_mount, ResolvedMountMode::Stub);
+        assert_eq!(global.tier0_stubs.len(), 1);
+        assert_eq!(global.tier0_stubs[0].skill_id, "e2e-runner");
+        assert_eq!(global.tier0_stubs[0].stub_description, "Via scene-qa");
+        assert!(stub_plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("skillscene lib trust e2e-runner")));
+
+        // 2. Explicit `mount: inline` on Tier0Only -> MUST hard-block with E_CAPABILITY_VIOLATION
+        let inline_yaml = r#"
+version: 1
+defaults:
+  targets: [claude-code, codex]
+scenes:
+  qa:
+    trigger:
+      mode: explicit
+      description: "QA and testing guidelines."
+    skills:
+      - id: e2e-runner
+        mount: inline
+"#;
+        fs::write(paths.scenes_yaml(), inline_yaml).unwrap();
+        let inline_err = build_compile_plan(
+            &paths,
+            &db,
+            &PlanRequest {
+                scope: CompileScope::Global,
+                project_root: None,
+                user_home: tmp.path(),
+                target_filter: None,
+                allow_downgrade: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(inline_err.code(), ErrorCode::E_CAPABILITY_VIOLATION);
+        assert!(inline_err.hint().unwrap().contains("mount: stub"));
+
+        // 3. Explicit `tier1_capability_policy: block` -> hard-blocks unless allow_downgrade=true
+        let block_yaml = r#"
+version: 1
+defaults:
+  targets: [claude-code, codex]
+  budget_guard:
+    tier1_capability_policy: block
+scenes:
+  qa:
+    trigger:
+      mode: explicit
+      description: "QA and testing guidelines."
+    skills:
+      - id: e2e-runner
+"#;
+        fs::write(paths.scenes_yaml(), block_yaml).unwrap();
         let err = build_compile_plan(
             &paths,
             &db,
@@ -931,7 +1294,7 @@ scenes:
             .unwrap()
             .contains("skillscene scene promote e2e-runner --to tier0"));
 
-        // With allow_downgrade -> succeeds with warning & recorded downgraded capabilities
+        // With allow_downgrade -> succeeds as Inline with recorded downgraded capabilities
         let plan = build_compile_plan(
             &paths,
             &db,
@@ -945,6 +1308,7 @@ scenes:
         )
         .unwrap();
         let member = &plan.global.unwrap().scenes[0].members[0];
+        assert_eq!(member.resolved_mount, ResolvedMountMode::Inline);
         assert!(member
             .downgraded_capabilities
             .contains(&SkillCapability::HasScripts));
@@ -952,6 +1316,96 @@ scenes:
             .downgraded_capabilities
             .contains(&SkillCapability::AllowedTools));
         assert!(!plan.warnings.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_shared_stubs_across_scenes_respects_direct_precedence_and_warns_on_stub_floor() {
+        let tmp = TempDir::new().unwrap();
+        let paths = SkillScenePaths::from_home(tmp.path().join("home"));
+        paths.ensure_layout().unwrap();
+        let db = StateDb::open_in_memory().unwrap();
+
+        write_store_skill(&paths, "shared-script", "context: fork", true);
+        write_store_skill(&paths, "direct-skill", "context: fork", true);
+        write_store_skill(&paths, "extra-stub", "allowed-tools: Read", false);
+
+        // Trust shared-script so no untrusted warning is emitted for it
+        let shared_hash = hash_directory(&paths.skill_dir("shared-script")).unwrap();
+        db.set_script_trust("shared-script", &shared_hash).unwrap();
+
+        let yaml = r#"
+version: 1
+defaults:
+  targets: [claude-code, codex]
+  budget_guard:
+    max_stub_entries_warn: 2
+direct:
+  - id: direct-skill
+scenes:
+  beta:
+    trigger:
+      mode: explicit
+      description: "Beta scene."
+    skills:
+      - id: shared-script
+      - id: direct-skill
+  alpha:
+    trigger:
+      mode: explicit
+      description: "Alpha scene."
+    skills:
+      - id: shared-script
+      - id: extra-stub
+"#;
+        fs::write(paths.scenes_yaml(), yaml).unwrap();
+
+        let plan = build_compile_plan(
+            &paths,
+            &db,
+            &PlanRequest {
+                scope: CompileScope::Global,
+                project_root: None,
+                user_home: tmp.path(),
+                target_filter: None,
+                allow_downgrade: false,
+            },
+        )
+        .unwrap();
+
+        let global = plan.global.as_ref().unwrap();
+        // direct-skill is DirectReference (NOT turned into a stub!)
+        let beta = global.scenes.iter().find(|s| s.scene_id == "beta").unwrap();
+        let direct_member = beta
+            .members
+            .iter()
+            .find(|m| m.skill_id == "direct-skill")
+            .unwrap();
+        assert_eq!(
+            direct_member.resolved_mount,
+            ResolvedMountMode::DirectReference
+        );
+
+        // shared-script deduplicated across alpha + beta -> deterministic lexicographical description
+        assert_eq!(global.tier0_stubs.len(), 2);
+        let shared_stub = global
+            .tier0_stubs
+            .iter()
+            .find(|s| s.skill_id == "shared-script")
+            .unwrap();
+        assert_eq!(shared_stub.referenced_by_scenes, vec!["alpha", "beta"]);
+        assert_eq!(shared_stub.stub_description, "Via scene-alpha, scene-beta");
+        assert!(shared_stub.trusted);
+        // No untrusted warning for trusted shared-script
+        assert!(!plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("lib trust shared-script")));
+
+        // 1 direct + 2 stubs = 3 > max_stub_entries_warn (2) -> floor budget warning emitted
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("ENTRY_TOKENS = 100")));
     }
 
     #[test]

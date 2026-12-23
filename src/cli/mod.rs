@@ -9,10 +9,12 @@ use serde::Serialize;
 
 use crate::compiler::planner::CompileScope;
 use crate::error::{AppError, ErrorDetail, JsonEnvelope, Result};
-use crate::schema::{AgentsMdMode, GitStrategy, RiskLevel, TierRestriction, ToolTarget, TriggerMode};
+use crate::schema::{
+    AgentsMdMode, GitStrategy, RiskLevel, SceneMountMode, TierRestriction, ToolTarget, TriggerMode,
+};
 use crate::store::{resolve_user_home, SkillScenePaths};
 
-/// Resolved runtime context shared by all CLI subcommands.
+/// Resolved runtime context shared by all CLI subcommands and the embedded Web UI server.
 #[derive(Debug, Clone)]
 pub struct CliContext {
     pub paths: SkillScenePaths,
@@ -95,7 +97,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Central skill library discovery, installation, update, and removal
+    /// Central skill library discovery, installation, trust, update, and removal
     Lib {
         #[command(subcommand)]
         command: LibCommand,
@@ -110,7 +112,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: ProjectCommand,
     },
-    /// Deterministically compile Tier 0 + Tier 1 artifacts to host agent directories
+    /// Deterministically compile Tier 0 + Tier 0-Stub + Tier 1 artifacts to host agent directories
     Compile(CompileArgs),
     /// Safely remove managed compiled artifacts respecting ReplacePolicy and shared-dir refcounts
     Clean(CleanArgs),
@@ -120,9 +122,9 @@ pub enum Commands {
     Load(LoadArgs),
     /// Read-only status overview with per-host effective manifests and budget bars
     Status(StatusArgs),
-    /// Read-only health check (budgets, Codex 256B, 24KB cap, capability gates, overlap, drift, bridge)
+    /// Read-only health check (budgets, Codex 256B, 24KB cap, stub policy, overlap, drift, bridge)
     Doctor,
-    /// Honest observability audit (exact Tier 2 load counts + static Tier 0/1 health only)
+    /// Honest observability audit (exact Tier 2 load counts + static Tier 0/Stub/1 health only)
     Audit(AuditArgs),
     /// List recorded lightweight undo snapshots
     Snapshots(SnapshotsArgs),
@@ -133,6 +135,8 @@ pub enum Commands {
         #[command(subcommand)]
         command: BridgeCommand,
     },
+    /// Launch the embedded local Web UI (binds strictly to 127.0.0.1)
+    Ui(UiArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -176,6 +180,16 @@ pub enum LibCommand {
         #[arg(long, value_enum)]
         tier: Option<TierRestrictionArg>,
     },
+    /// Verify live store SHA-256 and mark a scripted skill as reviewed/trusted (hash-bound)
+    Trust {
+        /// Canonical skill ID to trust after reviewing its scripts
+        id: String,
+    },
+    /// Revoke script trust for a skill, reverting risk_level to scripts_unreviewed
+    Untrust {
+        /// Canonical skill ID to untrust
+        id: String,
+    },
     /// Update one skill (or all skills) from recorded upstream source with held-back removal protection
     Update {
         /// Specific skill ID to update (omit to update all library skills)
@@ -199,7 +213,7 @@ pub enum SceneCommand {
         #[arg(long, value_enum, default_value_t = ScopeArg::All)]
         scope: ScopeArg,
     },
-    /// Show detailed metadata and members of a scene
+    /// Show detailed metadata, member mount modes, and live compilation preview of a scene
     Show {
         /// Scene ID
         id: String,
@@ -244,6 +258,14 @@ pub enum SceneCommand {
         #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
         scope: SingleScopeArg,
     },
+    /// Delete a scene declaration (records a pre-delete undo snapshot)
+    Delete {
+        /// Scene ID to delete
+        id: String,
+        /// Scope to delete from
+        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
+        scope: SingleScopeArg,
+    },
     /// Add (or update) a skill inside a Tier 1 scene
     AddSkill {
         /// Target scene ID
@@ -259,6 +281,9 @@ pub enum SceneCommand {
         /// Scene-specific override note
         #[arg(long)]
         note: Option<String>,
+        /// Mounting strategy: auto (policy-driven), inline (guide.md), or stub (silent native copy)
+        #[arg(long, value_enum, default_value_t = SceneMountModeArg::Auto)]
+        mount: SceneMountModeArg,
         /// Scope to modify
         #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
         scope: SingleScopeArg,
@@ -377,7 +402,7 @@ pub struct CompileArgs {
     /// Confirm impact on multi-tool shared directories such as `.agents/skills`
     #[arg(long)]
     pub shared: bool,
-    /// Allow downgrading Tier 0-only skills into Tier 1 scenes (strips native capabilities)
+    /// Allow downgrading Tier 0-only skills into inline Tier 1 scenes (strips native capabilities)
     #[arg(long = "allow-downgrade")]
     pub allow_downgrade: bool,
     /// Write/update `<project>/skillscene.lock` even under `local-exclude`
@@ -464,6 +489,16 @@ pub struct UndoArgs {
     pub allow_downgrade: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// Localhost TCP port to bind on 127.0.0.1 (0 picks an available ephemeral port)
+    #[arg(long, default_value_t = 17320)]
+    pub port: u16,
+    /// Do not automatically open the browser on startup
+    #[arg(long = "no-open")]
+    pub no_open: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum BridgeCommand {
     /// Install/update `~/.skillscene/bin/skillscene` + `.version` (and optionally import manage-skillscene)
@@ -531,6 +566,23 @@ impl From<TriggerModeArg> for TriggerMode {
             TriggerModeArg::Explicit => Self::Explicit,
             TriggerModeArg::Implicit => Self::Implicit,
             TriggerModeArg::AgentsMd => Self::AgentsMd,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SceneMountModeArg {
+    Auto,
+    Inline,
+    Stub,
+}
+
+impl From<SceneMountModeArg> for SceneMountMode {
+    fn from(value: SceneMountModeArg) -> Self {
+        match value {
+            SceneMountModeArg::Auto => Self::Auto,
+            SceneMountModeArg::Inline => Self::Inline,
+            SceneMountModeArg::Stub => Self::Stub,
         }
     }
 }
@@ -653,7 +705,6 @@ where
     let cli = match Cli::try_parse_from(&raw_args) {
         Ok(cli) => cli,
         Err(err) => {
-            // `--help` and `--version` exit cleanly with code 0 via clap's standard output
             if !err.use_stderr() {
                 let _ = err.print();
                 return 0;
@@ -787,6 +838,7 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
         Some(Commands::Snapshots(args)) => commands::handle_snapshots(&ctx, args)?,
         Some(Commands::Undo(args)) => commands::handle_undo(&ctx, args)?,
         Some(Commands::Bridge { command }) => commands::handle_bridge(&ctx, command)?,
+        Some(Commands::Ui(args)) => commands::handle_ui(&ctx, args)?,
     };
 
     Ok((json, out))

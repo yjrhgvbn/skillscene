@@ -16,9 +16,10 @@ static SYNC_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Logical tier of a compiled deployment artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ArtifactTier {
     Tier0,
+    Tier0Stub,
     Tier1,
 }
 
@@ -26,6 +27,7 @@ impl ArtifactTier {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tier0 => "tier0",
+            Self::Tier0Stub => "tier0_stub",
             Self::Tier1 => "tier1",
         }
     }
@@ -182,8 +184,11 @@ impl Drop for SamePartitionStaging {
 
 /// Deterministic Symlink vs Copy decision tree aligned with the Top 5 host matrix.
 pub fn decide_sync_mode(ctx: &SyncModeContext) -> EffectiveSyncMode {
-    // Tier 1 scene packages are ALWAYS physically materialized copies.
-    if ctx.tier == ArtifactTier::Tier1 {
+    // Tier 1 scene packages AND Tier 0-Stubs are ALWAYS physically materialized copies:
+    // - Tier 1 rewrites paths and renames sub-skill SKILL.md -> guide.md.
+    // - Tier 0-Stub rewrites the copy's frontmatter `description` to `"Via scene-..."`
+    //   and MUST NEVER use a symlink that would risk mutating the central store source.
+    if matches!(ctx.tier, ArtifactTier::Tier1 | ArtifactTier::Tier0Stub) {
         return EffectiveSyncMode::Copy;
     }
 
@@ -810,6 +815,17 @@ mod tests {
             }),
             EffectiveSyncMode::Copy
         );
+
+        // Tier 0-Stub is ALWAYS Copy even when SyncMode::Symlink is explicitly configured
+        assert_eq!(
+            decide_sync_mode(&SyncModeContext {
+                tier: ArtifactTier::Tier0Stub,
+                configured_mode: SyncMode::Symlink,
+                ..base.clone()
+            }),
+            EffectiveSyncMode::Copy
+        );
+        assert_eq!(ArtifactTier::Tier0Stub.as_str(), "tier0_stub");
 
         // Repo-committed project is ALWAYS Copy
         assert_eq!(
