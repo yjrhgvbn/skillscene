@@ -652,10 +652,14 @@ fn dispatch(
             api_library_trust(ctx, skill_id, body.trusted)
         }
         (Method::Delete, ["api", "library", skill_id]) => {
+            let prune_refs = query
+                .get("prune_refs")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let out = handle_lib(
                 ctx,
                 LibCommand::Remove {
                     id: (*skill_id).to_string(),
+                    prune_refs,
                 },
             )?;
             Ok(HttpPayload::from_command_output(out))
@@ -727,6 +731,7 @@ fn dispatch(
                     shared: body.shared.unwrap_or(false),
                     allow_downgrade: body.allow_downgrade.unwrap_or(false),
                     write_lockfile: body.write_lockfile.unwrap_or(false),
+                    takeover: body.takeover,
                 },
             )?;
             Ok(HttpPayload::from_command_output(out))
@@ -929,6 +934,8 @@ struct CompileBody {
     allow_downgrade: Option<bool>,
     #[serde(default)]
     write_lockfile: Option<bool>,
+    #[serde(default)]
+    takeover: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1765,10 +1772,12 @@ mod tests {
 
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).unwrap();
-        let raw_str = String::from_utf8(raw).expect("utf8 http response");
-        let (head, raw_body) = raw_str
-            .split_once("\r\n\r\n")
-            .unwrap_or_else(|| panic!("Malformed HTTP response: {raw_str}"));
+        let header_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or_else(|| panic!("Malformed HTTP response ({} bytes)", raw.len()));
+        let head = std::str::from_utf8(&raw[..header_end]).expect("utf8 http headers");
+        let raw_body_bytes = &raw[header_end + 4..];
 
         let mut lines = head.split("\r\n");
         let status_line = lines.next().unwrap();
@@ -1786,14 +1795,15 @@ mod tests {
             }
         }
 
-        let body = if headers
+        let body_bytes = if headers
             .get("transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
         {
-            decode_chunked(raw_body)
+            decode_chunked_bytes(raw_body_bytes)
         } else {
-            raw_body.to_string()
+            raw_body_bytes.to_vec()
         };
+        let body = String::from_utf8(body_bytes).expect("utf8 http body");
 
         RawHttpResponse {
             status,
@@ -1802,20 +1812,25 @@ mod tests {
         }
     }
 
-    fn decode_chunked(input: &str) -> String {
-        let mut out = String::new();
+    fn decode_chunked_bytes(input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
         let mut rest = input;
-        while let Some((size_hex, after_size)) = rest.split_once("\r\n") {
-            let size = usize::from_str_radix(size_hex.trim(), 16).unwrap_or(0);
+        while let Some(crlf_pos) = rest.windows(2).position(|w| w == b"\r\n") {
+            let size_hex = std::str::from_utf8(&rest[..crlf_pos]).unwrap_or("0");
+            let size_hex = size_hex.split(';').next().unwrap_or("0").trim();
+            let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
+            let after_size = &rest[crlf_pos + 2..];
             if size == 0 {
                 break;
             }
             if after_size.len() < size {
-                out.push_str(after_size);
+                out.extend_from_slice(after_size);
                 break;
             }
-            out.push_str(&after_size[..size]);
-            rest = after_size[size..].strip_prefix("\r\n").unwrap_or("");
+            out.extend_from_slice(&after_size[..size]);
+            rest = after_size[size..]
+                .strip_prefix(b"\r\n")
+                .unwrap_or(&after_size[size..]);
         }
         out
     }
@@ -2390,6 +2405,280 @@ mod tests {
             after_detail["data"]["record"]["content_sha256"].as_str().unwrap(),
             original_sha
         );
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_takeover_dry_run_shared_gate_apply_and_preserves_dot_system() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let user_home = ctx.user_home.clone();
+
+        // Prepare one managed skill to deploy
+        let managed_src = tmp.path().join("src-core-rust");
+        create_test_skill(
+            &managed_src,
+            "core-rust",
+            "description: Core Rust systems rules.",
+            "# Core Rust\nUse explicit error handling.",
+        );
+
+        // Seed isolated ~/.codex/skills/ with `.system`, a legacy `.skills-manager` symlink, and an unmanaged real dir
+        let codex_skills = user_home.join(".codex/skills");
+        let dot_system_file = codex_skills.join(".system/builtin/SKILL.md");
+        fs::create_dir_all(dot_system_file.parent().unwrap()).unwrap();
+        fs::write(&dot_system_file, "# Builtin Codex System Skill\n").unwrap();
+
+        let unmanaged_dir = codex_skills.join("unmanaged-local");
+        create_test_skill(
+            &unmanaged_dir,
+            "unmanaged-local",
+            "description: Unmanaged local skill.",
+            "# Unmanaged\n",
+        );
+
+        let fake_old_mgr = tmp.path().join(".skills-manager/skills/legacy-mgr-skill");
+        create_test_skill(
+            &fake_old_mgr,
+            "legacy-mgr-skill",
+            "description: Old manager skill.",
+            "# Legacy\n",
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&fake_old_mgr, codex_skills.join("legacy-mgr-skill")).unwrap();
+
+        // Also seed global ~/.agents/skills/ with an unmanaged entry so shared-dir gate is exercised
+        let global_agents = user_home.join(".agents/skills");
+        let shared_unmanaged = global_agents.join("shared-legacy-dir");
+        create_test_skill(
+            &shared_unmanaged,
+            "shared-legacy-dir",
+            "description: Legacy shared skill.",
+            "# Shared Legacy\n",
+        );
+
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_headers = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // Add & promote core-rust to global Tier 0
+        let add_body = serde_json::json!({
+            "source": managed_src.to_string_lossy(),
+            "id": "core-rust"
+        })
+        .to_string();
+        assert_eq!(
+            http_request(port, "POST", "/api/library/add", &auth_headers, Some(&add_body)).status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/direct/promote",
+                &auth_headers,
+                Some(r#"{"skill_id":"core-rust","scope":"global"}"#),
+            )
+            .status,
+            200
+        );
+
+        // 1. Dry-run takeover previews removals without touching disk
+        let dry = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"global","targets":["codex"],"dry_run":true,"takeover":true}"#),
+        );
+        assert_eq!(dry.status, 200, "takeover dry-run failed: {}", dry.body);
+        let dry_json = dry.json();
+        let removed_preview = dry_json["data"]["takeover_removed"].as_array().unwrap();
+        let names: Vec<&str> = removed_preview
+            .iter()
+            .filter_map(|x| x["entry_name"].as_str())
+            .collect();
+        assert!(names.contains(&"unmanaged-local"), "names={names:?}");
+        assert!(names.contains(&"shared-legacy-dir"), "names={names:?}");
+        #[cfg(unix)]
+        assert!(names.contains(&"legacy-mgr-skill"), "names={names:?}");
+        assert!(!names.contains(&".system"), ".system must never be touched");
+        assert!(unmanaged_dir.is_dir(), "dry-run must not delete disk files");
+        assert!(shared_unmanaged.is_dir(), "dry-run must not delete shared dir");
+
+        // 2. Non-dry-run takeover without shared=true hits 409 E_SHARED_DIR_IMPACT
+        let blocked = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"global","targets":["codex"],"dry_run":false,"takeover":true,"shared":false}"#),
+        );
+        assert_eq!(blocked.status, 409, "expected 409 shared gate: {}", blocked.body);
+        assert_eq!(blocked.json()["errors"][0]["code"], "E_SHARED_DIR_IMPACT");
+
+        // 3. Non-dry-run takeover with shared=true applies cleanly, backs up real dirs, preserves `.system`
+        let applied = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"global","targets":["codex"],"dry_run":false,"takeover":true,"shared":true}"#),
+        );
+        assert_eq!(applied.status, 200, "takeover apply failed: {}", applied.body);
+        let app_json = applied.json();
+        let applied_removed = app_json["data"]["takeover_removed"].as_array().unwrap();
+        let backup_entry = applied_removed
+            .iter()
+            .find(|x| x["entry_name"] == "unmanaged-local")
+            .expect("unmanaged-local removed");
+        let backup_path = backup_entry["backup_path"]
+            .as_str()
+            .expect("real directory must have backup_path");
+        assert!(Path::new(backup_path).join("SKILL.md").is_file());
+
+        assert!(!unmanaged_dir.exists());
+        assert!(!shared_unmanaged.exists());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(codex_skills.join("legacy-mgr-skill")).is_err());
+        assert!(dot_system_file.is_file(), ".system must remain completely intact");
+        assert!(codex_skills.join("core-rust/SKILL.md").is_file());
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_delete_library_with_prune_refs_and_subsequent_compile() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let project_root = ctx.project_root.clone();
+
+        let keep_src = tmp.path().join("src-keep-skill");
+        create_test_skill(
+            &keep_src,
+            "keep-skill",
+            "description: Skill to keep.",
+            "# Keep Skill\n",
+        );
+        let drop_src = tmp.path().join("src-drop-skill");
+        create_test_skill(
+            &drop_src,
+            "drop-skill",
+            "description: Skill to delete with prune_refs.",
+            "# Drop Skill\n",
+        );
+
+        fs::write(
+            project_root.join(".skillscene.yaml"),
+            "version: 1\nproject: prune-demo\ngit_strategy: local-exclude\ntargets:\n  - claude-code\nagents_md: off\n",
+        )
+        .unwrap();
+
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_headers = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        for (src, id) in [(&keep_src, "keep-skill"), (&drop_src, "drop-skill")] {
+            let body = serde_json::json!({
+                "source": src.to_string_lossy(),
+                "id": id
+            })
+            .to_string();
+            assert_eq!(
+                http_request(port, "POST", "/api/library/add", &auth_headers, Some(&body)).status,
+                200
+            );
+        }
+
+        // Reference drop-skill in global direct, global scene, and project direct
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/direct/promote",
+                &auth_headers,
+                Some(r#"{"skill_id":"drop-skill","scope":"global"}"#),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/direct/promote",
+                &auth_headers,
+                Some(r#"{"skill_id":"drop-skill","scope":"project"}"#),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/scenes",
+                &auth_headers,
+                Some(r#"{"id":"dev-suite","description":"Dev suite scene.","mode":"explicit"}"#),
+            )
+            .status,
+            200
+        );
+        for id in ["keep-skill", "drop-skill"] {
+            let body = serde_json::json!({ "skill_id": id, "mount": "auto" }).to_string();
+            assert_eq!(
+                http_request(
+                    port,
+                    "POST",
+                    "/api/scenes/dev-suite/skills",
+                    &auth_headers,
+                    Some(&body),
+                )
+                .status,
+                200
+            );
+        }
+
+        // Delete drop-skill with prune_refs=true
+        let del = http_request(
+            port,
+            "DELETE",
+            "/api/library/drop-skill?prune_refs=true",
+            &auth_headers,
+            None,
+        );
+        assert_eq!(del.status, 200, "delete with prune_refs failed: {}", del.body);
+        let del_json = del.json();
+        assert_eq!(del_json["data"]["removed"], "drop-skill");
+        assert!(del_json["data"]["snapshot_id"].as_str().is_some());
+        assert_eq!(del_json["data"]["pruned_from"]["global_direct"], true);
+        assert_eq!(
+            del_json["data"]["pruned_from"]["global_scenes"],
+            serde_json::json!(["dev-suite"])
+        );
+        assert_eq!(del_json["data"]["pruned_from"]["project_direct"], true);
+
+        // Subsequent compile succeeds immediately with zero missing-skill errors
+        let comp = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"all","targets":["claude-code"],"dry_run":false,"takeover":false}"#),
+        );
+        assert_eq!(comp.status, 200, "post-prune compile failed: {}", comp.body);
+        assert_eq!(comp.json()["ok"], true);
 
         server.stop();
     }

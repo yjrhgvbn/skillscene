@@ -143,6 +143,23 @@ pub struct ProjectStrategyResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PrunedRefs {
+    pub global_direct: bool,
+    pub global_scenes: Vec<String>,
+    pub project_direct: bool,
+    pub project_scenes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoveSkillOutput {
+    pub removed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pruned_from: Option<PrunedRefs>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UndoReport {
     pub snapshot_id: String,
     pub reason: String,
@@ -193,6 +210,146 @@ pub fn verify_live_skill_trust(
     }
     record.risk_level = live_risk;
     Ok(())
+}
+
+/// Removes a skill from the central library, optionally pruning all references from
+/// global `scenes.yaml` and current project `.skillscene.yaml` (with a pre-prune snapshot).
+pub fn remove_skill_impl(
+    ctx: &CliContext,
+    id: &str,
+    prune_refs: bool,
+) -> Result<(RemoveSkillOutput, Vec<String>, Vec<String>)> {
+    let _lock = acquire_write_lock(ctx)?;
+    let mut db = open_db(ctx)?;
+    validate_skill_id(id)?;
+
+    // Ensure the skill exists before mutating configs or taking a snapshot
+    let exists_in_db = db.get_skill(id)?.is_some();
+    let exists_on_disk = ctx.paths.skill_dir(id).exists();
+    if !exists_in_db && !exists_on_disk {
+        return Err(AppError::not_found(format!(
+            "Skill '{}' not found in central library",
+            id
+        )));
+    }
+
+    let mut warnings = Vec::new();
+    let mut next_actions = Vec::new();
+
+    if prune_refs {
+        let snap = take_config_snapshot(ctx, &db, "pre-lib-remove-prune", "all", true)?;
+
+        // 1. Prune global `scenes.yaml`
+        let mut global_direct = false;
+        let mut global_scenes = Vec::new();
+        let scenes_yaml_path = ctx.paths.scenes_yaml();
+        if scenes_yaml_path.is_file() {
+            let mut gcfg = GlobalConfig::load(&scenes_yaml_path)?;
+            let before_direct = gcfg.direct.len();
+            gcfg.direct.retain(|d| d.id != id);
+            global_direct = gcfg.direct.len() != before_direct;
+
+            for (sid, sc) in &mut gcfg.scenes {
+                let before = sc.skills.len();
+                sc.skills.retain(|m| m.id != id);
+                if sc.skills.len() != before {
+                    global_scenes.push(sid.clone());
+                }
+            }
+
+            let before_excl = gcfg.tier2.exclude_from_search.len();
+            gcfg.tier2.exclude_from_search.retain(|e| e != id);
+            let excl_changed = gcfg.tier2.exclude_from_search.len() != before_excl;
+
+            if global_direct || !global_scenes.is_empty() || excl_changed {
+                warnings.extend(gcfg.validate()?);
+                gcfg.save(&scenes_yaml_path)?;
+            }
+        }
+
+        // 2. Prune current project `.skillscene.yaml` if present
+        let mut project_direct = false;
+        let mut project_scenes = Vec::new();
+        let proj_path = ctx.project_root.join(".skillscene.yaml");
+        if proj_path.is_file() {
+            let mut pcfg = ProjectConfig::load(&proj_path)?;
+            let before_add = pcfg.direct.add.len();
+            pcfg.direct.add.retain(|d| d.id != id);
+            let before_excl = pcfg.direct.exclude.len();
+            pcfg.direct.exclude.retain(|e| e != id);
+            project_direct =
+                pcfg.direct.add.len() != before_add || pcfg.direct.exclude.len() != before_excl;
+
+            for (sid, patch) in &mut pcfg.scenes {
+                let before_s_add = patch.add.len();
+                patch.add.retain(|m| m.id != id);
+                let before_s_rem = patch.remove.len();
+                patch.remove.retain(|r| r != id);
+                if patch.add.len() != before_s_add || patch.remove.len() != before_s_rem {
+                    project_scenes.push(sid.clone());
+                }
+            }
+
+            if project_direct || !project_scenes.is_empty() {
+                warnings.extend(pcfg.validate()?);
+                pcfg.save(&proj_path)?;
+            }
+        }
+
+        // 3. Remove the skill from central store & SQLite
+        remove_skill(&ctx.paths, &mut db, id)?;
+        next_actions.push("skillscene compile --scope all --dry-run".to_string());
+
+        return Ok((
+            RemoveSkillOutput {
+                removed: id.to_string(),
+                snapshot_id: Some(snap),
+                pruned_from: Some(PrunedRefs {
+                    global_direct,
+                    global_scenes,
+                    project_direct,
+                    project_scenes,
+                }),
+            },
+            warnings,
+            next_actions,
+        ));
+    }
+
+    // Default behavior (`prune_refs == false`): remove from store and warn on remaining declarations
+    remove_skill(&ctx.paths, &mut db, id)?;
+
+    if let Ok(global_cfg) = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml()) {
+        let in_direct = global_cfg.direct.iter().any(|d| d.id == id);
+        let in_scenes: Vec<&str> = global_cfg
+            .scenes
+            .iter()
+            .filter(|(_, s)| s.skills.iter().any(|m| m.id == id))
+            .map(|(sid, _)| sid.as_str())
+            .collect();
+        if in_direct || !in_scenes.is_empty() {
+            warnings.push(format!(
+                "Skill '{}' is still referenced in scenes.yaml (direct: {}, scenes: [{}])",
+                id,
+                in_direct,
+                in_scenes.join(", ")
+            ));
+            next_actions.push(format!(
+                "Run `skillscene scene demote {} --to tier2` to clean declarations before compiling.",
+                id
+            ));
+        }
+    }
+
+    Ok((
+        RemoveSkillOutput {
+            removed: id.to_string(),
+            snapshot_id: None,
+            pruned_from: None,
+        },
+        warnings,
+        next_actions,
+    ))
 }
 
 /// Verifies on-disk SHA-256 and marks `skill_id` as hash-bound trusted (`scripts_reviewed`).
@@ -1120,6 +1277,7 @@ pub fn run_undo_impl(
             shared,
             allow_downgrade,
             write_lockfile: record.lockfile_json.is_some(),
+            takeover: false,
         },
     )?;
 
@@ -1380,41 +1538,23 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                 Ok(CommandOutput::ok(&results, human)?.with_warnings(warnings))
             }
         }
-        LibCommand::Remove { id } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let mut db = open_db(ctx)?;
-            remove_skill(&ctx.paths, &mut db, &id)?;
-
-            let mut warnings = Vec::new();
-            let mut next_actions = Vec::new();
-            if let Ok(global_cfg) = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml()) {
-                let in_direct = global_cfg.direct.iter().any(|d| d.id == id);
-                let in_scenes: Vec<&str> = global_cfg
-                    .scenes
-                    .iter()
-                    .filter(|(_, s)| s.skills.iter().any(|m| m.id == id))
-                    .map(|(sid, _)| sid.as_str())
-                    .collect();
-                if in_direct || !in_scenes.is_empty() {
-                    warnings.push(format!(
-                        "Skill '{}' is still referenced in scenes.yaml (direct: {}, scenes: [{}])",
-                        id,
-                        in_direct,
-                        in_scenes.join(", ")
-                    ));
-                    next_actions.push(format!(
-                        "Run `skillscene scene demote {} --to tier2` to clean declarations before compiling.",
-                        id
-                    ));
-                }
-            }
-
-            let payload = serde_json::json!({ "removed": id });
-            Ok(
-                CommandOutput::ok(&payload, format!("Removed skill '{}' from central library.", id))?
-                    .with_warnings(warnings)
-                    .with_next_actions(next_actions),
-            )
+        LibCommand::Remove { id, prune_refs } => {
+            let (out, warnings, next_actions) = remove_skill_impl(ctx, &id, prune_refs)?;
+            let human = if let Some(ref pruned) = out.pruned_from {
+                format!(
+                    "Removed skill '{}' from central library and pruned references (global_direct={}, global_scenes=[{}], project_direct={}, project_scenes=[{}]).",
+                    out.removed,
+                    pruned.global_direct,
+                    pruned.global_scenes.join(", "),
+                    pruned.project_direct,
+                    pruned.project_scenes.join(", ")
+                )
+            } else {
+                format!("Removed skill '{}' from central library.", out.removed)
+            };
+            Ok(CommandOutput::ok(&out, human)?
+                .with_warnings(warnings)
+                .with_next_actions(next_actions))
         }
     }
 }
@@ -2093,6 +2233,7 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
                     shared: true,
                     allow_downgrade: true,
                     write_lockfile: false,
+                    takeover: false,
                 },
             )?;
             let mut lines = Vec::new();
@@ -2137,11 +2278,12 @@ fn format_compile_human(report: &CompileReport) -> String {
         "COMPILED"
     };
     lines.push(format!(
-        "SkillScene compile [{}] scope={} actions={} removed={} drift={}",
+        "SkillScene compile [{}] scope={} actions={} removed={} takeover_removed={} drift={}",
         mode_label,
         report.scope.as_str(),
         report.actions.len(),
         report.removed.len(),
+        report.takeover_removed.len(),
         report.drift.len()
     ));
     if let Some(ref snap) = report.snapshot_id {
@@ -2164,6 +2306,37 @@ fn format_compile_human(report: &CompileReport) -> String {
             r.artifact_name,
             r.target_path.display()
         ));
+    }
+    if !report.takeover_removed.is_empty() {
+        let verb = if report.dry_run {
+            "takeover-plan"
+        } else {
+            "takeover-removed"
+        };
+        lines.push(format!(
+            "  Takeover cleanup ({} item(s)):",
+            report.takeover_removed.len()
+        ));
+        for t in &report.takeover_removed {
+            let mut detail = format!(
+                "  - [{}] {} ({}, {}) -> {}",
+                verb,
+                t.entry_name,
+                t.kind,
+                t.source_dir_role,
+                t.path.display()
+            );
+            if let Some(ref target) = t.symlink_target {
+                detail.push_str(&format!(" (symlink -> {target})"));
+                if target.contains(".skills-manager") {
+                    detail.push_str(" [legacy skills-manager link — disable old manager]");
+                }
+            }
+            if let Some(ref backup) = t.backup_path {
+                detail.push_str(&format!(" [backup: {backup}]"));
+            }
+            lines.push(detail);
+        }
     }
     for d in &report.drift {
         lines.push(format!("  ! [{}] {}: {}", d.kind, d.path, d.detail));
@@ -2208,6 +2381,7 @@ pub fn handle_compile(ctx: &CliContext, args: CompileArgs) -> Result<CommandOutp
             shared: args.shared,
             allow_downgrade: args.allow_downgrade,
             write_lockfile: args.write_lockfile,
+            takeover: args.takeover,
         },
     )?;
 

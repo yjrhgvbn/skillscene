@@ -82,6 +82,7 @@ skillscene lib add https://github.com/owner/repo.git
 skillscene lib list
 skillscene lib trust playwright-e2e          # 实时校哈希批准脚本（内容变更自动失效）
 skillscene lib untrust playwright-e2e        # 撤销脚本信任
+skillscene lib remove old-skill --prune-refs # 删库并自动清理全局/项目 direct 与 scenes 引用（建快照）
 
 # 2. 声明式编排场景、挂载策略与四层升降级（只校验并改声明，不脏写宿主目录）
 skillscene scene create frontend-craft --mode explicit --description "Frontend UI, CSS, React & a11y guidelines."
@@ -92,10 +93,12 @@ skillscene scene delete old-scene            # 安全删除场景（自动建快
 skillscene scene promote playwright-e2e --to tier0 --scope project
 skillscene scene demote legacy-sass --to tier2 --scope global
 
-# 3. 项目接入与原子编译（唯一写宿主目录入口）
+# 3. 项目接入、原子编译与完全接管模式（唯一写宿主目录入口）
 skillscene project init --git-strategy local-exclude
 skillscene compile --scope all --dry-run     # 先看预算、冲突、Stub 底噪与文件 diff
 skillscene compile --scope all               # 原子编译落盘
+skillscene compile --scope global --takeover --dry-run  # 预览全面接管：清理旧软链/未托管目录（自动跳过 .system 等隐藏目录）
+skillscene compile --scope global --takeover --shared   # 确认后接管（真实目录先备份至 kept-copies/takeover-*）
 skillscene compile --scope project --check   # CI 漂移校验
 
 # 4. Tier 2 运行时按需检索与安全加载

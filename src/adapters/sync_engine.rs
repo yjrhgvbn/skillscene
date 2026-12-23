@@ -125,6 +125,23 @@ pub struct SyncOutcome {
     pub filtered_symlinks: Vec<String>,
 }
 
+/// Destination layout for conflict or takeover backups inside `<home>/kept-copies/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupTarget<'a> {
+    /// Standard per-tool layout: `<home>/kept-copies/<tool>/<ts>/<artifact_name>`
+    Standard(&'a str),
+    /// Takeover batch layout: `<home>/kept-copies/<batch_dir>/<label>/<artifact_name>`
+    TakeoverBatch { batch_dir: &'a str, label: &'a str },
+}
+
+/// Outcome of inspecting or removing an unmanaged/legacy entry during Takeover mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverRemoveOutcome {
+    pub kind: &'static str,
+    pub symlink_target: Option<String>,
+    pub kept_copy: Option<KeptCopyRef>,
+}
+
 /// Outcome of removing a previously deployed artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveOutcome {
@@ -394,6 +411,32 @@ pub fn inspect_target_state(target: &Path, expected_source: Option<&Path>) -> Re
                 if resolved_dst == resolved_src {
                     return Ok(TargetState::LinkToSource);
                 }
+            } else {
+                // Handle dangling managed symlinks whose central store source was just deleted
+                // (e.g. `lib remove <id> --prune-refs` followed immediately by `compile` or `clean`).
+                let link_abs = if link_target.is_absolute() {
+                    lexical_normalize(&link_target)
+                } else if let Some(parent) = target.parent() {
+                    let base = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                    lexical_normalize(&base.join(&link_target))
+                } else {
+                    lexical_normalize(&link_target)
+                };
+                let src_abs = if src.is_absolute() {
+                    lexical_normalize(src)
+                } else if let Ok(cwd) = std::env::current_dir() {
+                    lexical_normalize(&cwd.join(src))
+                } else {
+                    lexical_normalize(src)
+                };
+                if let (Some(resolved_link), Some(resolved_src)) = (
+                    canonicalize_with_nonexistent_tail(&link_abs),
+                    canonicalize_with_nonexistent_tail(&src_abs),
+                ) {
+                    if resolved_link == resolved_src {
+                        return Ok(TargetState::LinkToSource);
+                    }
+                }
             }
         }
         return Ok(TargetState::ForeignLink {
@@ -517,13 +560,79 @@ pub fn backup_to_kept_copies(
     })
 }
 
+/// Copies an existing file or directory into a grouped Takeover backup directory:
+/// `<home>/kept-copies/<batch_dir>/<label>/<artifact_name>`.
+pub fn backup_to_kept_copies_in_batch(
+    paths: &SkillScenePaths,
+    batch_dir: &str,
+    label: &str,
+    target: &Path,
+) -> Result<KeptCopyRef> {
+    let now = Utc::now();
+    let artifact_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let backup_root = paths.kept_copies_dir().join(batch_dir).join(label);
+    let mut backup_path = backup_root.join(artifact_name);
+    if fs::symlink_metadata(&backup_path).is_ok() {
+        let seq = SYNC_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        backup_path = backup_root.join(format!("{artifact_name}-{seq}"));
+    }
+
+    let meta = fs::symlink_metadata(target)?;
+    if meta.is_dir() {
+        copy_skill_dir_safely(target, &backup_path)?;
+    } else if meta.is_file() {
+        fs::create_dir_all(&backup_root)?;
+        fs::copy(target, &backup_path)?;
+    }
+
+    Ok(KeptCopyRef {
+        tool: label.to_string(),
+        original_path: target.to_string_lossy().into_owned(),
+        backup_path: backup_path.to_string_lossy().into_owned(),
+        backed_up_at: now.to_rfc3339(),
+    })
+}
+
+fn backup_with_target(
+    paths: &SkillScenePaths,
+    backup: BackupTarget<'_>,
+    target: &Path,
+) -> Result<KeptCopyRef> {
+    match backup {
+        BackupTarget::Standard(tool_key) => backup_to_kept_copies(paths, tool_key, target),
+        BackupTarget::TakeoverBatch { batch_dir, label } => {
+            backup_to_kept_copies_in_batch(paths, batch_dir, label, target)
+        }
+    }
+}
+
+fn remove_symlink_entry(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(path)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        if let Err(file_err) = fs::remove_file(path) {
+            fs::remove_dir(path).map_err(|_| file_err)?;
+        }
+        Ok(())
+    }
+}
+
 fn remove_existing_path_entry(path: &Path) -> Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    if meta.file_type().is_symlink() || meta.is_file() {
+    if meta.file_type().is_symlink() {
+        remove_symlink_entry(path)?;
+    } else if meta.is_file() {
         fs::remove_file(path)?;
     } else if meta.is_dir() {
         fs::remove_dir_all(path)?;
@@ -597,10 +706,28 @@ pub fn commit_staged_dir(
     tool_key: &str,
     policy: &ReplacePolicy,
 ) -> Result<SyncOutcome> {
+    commit_staged_dir_with_backup(
+        paths,
+        staging,
+        target,
+        BackupTarget::Standard(tool_key),
+        policy,
+    )
+}
+
+/// Variant of `commit_staged_dir` allowing callers (such as Takeover mode) to route
+/// conflict backups into a grouped `kept-copies/takeover-<ts>/<label>/` batch directory.
+pub fn commit_staged_dir_with_backup(
+    paths: &SkillScenePaths,
+    staging: &mut SamePartitionStaging,
+    target: &Path,
+    backup: BackupTarget<'_>,
+    policy: &ReplacePolicy,
+) -> Result<SyncOutcome> {
     let existed = fs::symlink_metadata(target).is_ok();
     let needs_backup = verify_replace_policy(target, None, policy)?;
     let kept_copy = if needs_backup {
-        Some(backup_to_kept_copies(paths, tool_key, target)?)
+        Some(backup_with_target(paths, backup, target)?)
     } else {
         None
     };
@@ -627,6 +754,26 @@ pub fn sync_skill_dir(
     source: &Path,
     target: &Path,
     tool_key: &str,
+    mode: EffectiveSyncMode,
+    policy: &ReplacePolicy,
+) -> Result<SyncOutcome> {
+    sync_skill_dir_with_backup(
+        paths,
+        source,
+        target,
+        BackupTarget::Standard(tool_key),
+        mode,
+        policy,
+    )
+}
+
+/// Variant of `sync_skill_dir` allowing callers (such as Takeover mode) to route
+/// conflict backups into a grouped `kept-copies/takeover-<ts>/<label>/` batch directory.
+pub fn sync_skill_dir_with_backup(
+    paths: &SkillScenePaths,
+    source: &Path,
+    target: &Path,
+    backup: BackupTarget<'_>,
     mode: EffectiveSyncMode,
     policy: &ReplacePolicy,
 ) -> Result<SyncOutcome> {
@@ -663,7 +810,7 @@ pub fn sync_skill_dir(
     }
 
     let kept_copy = if needs_backup {
-        Some(backup_to_kept_copies(paths, tool_key, target)?)
+        Some(backup_with_target(paths, backup, target)?)
     } else {
         None
     };
@@ -749,6 +896,25 @@ pub fn remove_deployed_artifact(
     policy: &ReplacePolicy,
     dry_run: bool,
 ) -> Result<RemoveOutcome> {
+    remove_deployed_artifact_with_backup(
+        paths,
+        target,
+        expected_source,
+        BackupTarget::Standard(tool_key),
+        policy,
+        dry_run,
+    )
+}
+
+/// Variant of `remove_deployed_artifact` allowing callers to specify a `BackupTarget`.
+pub fn remove_deployed_artifact_with_backup(
+    paths: &SkillScenePaths,
+    target: &Path,
+    expected_source: Option<&Path>,
+    backup: BackupTarget<'_>,
+    policy: &ReplacePolicy,
+    dry_run: bool,
+) -> Result<RemoveOutcome> {
     let state = inspect_target_state(target, expected_source)?;
     if state == TargetState::Absent {
         return Ok(RemoveOutcome {
@@ -766,7 +932,7 @@ pub fn remove_deployed_artifact(
     }
 
     let kept_copy = if needs_backup {
-        Some(backup_to_kept_copies(paths, tool_key, target)?)
+        Some(backup_with_target(paths, backup, target)?)
     } else {
         None
     };
@@ -774,6 +940,75 @@ pub fn remove_deployed_artifact(
     remove_existing_path_entry(target)?;
     Ok(RemoveOutcome {
         removed: true,
+        kept_copy,
+    })
+}
+
+/// Inspects (when `dry_run == true`) or safely backs up and removes (when `dry_run == false`)
+/// a single unmanaged or legacy entry in a host skills directory during Takeover mode.
+///
+/// Safety guarantees:
+/// - Refuses any dot-prefixed hidden/system entry (e.g. `.system`, `.DS_Store`).
+/// - Symlinks are unlinked without following their targets, recording `read_link`.
+/// - Real directories and files are completely backed up to
+///   `<home>/kept-copies/<batch_dir>/<label>/<entry_name>` BEFORE deleting the original.
+pub fn remove_takeover_entry(
+    paths: &SkillScenePaths,
+    batch_dir: &str,
+    label: &str,
+    target: &Path,
+    dry_run: bool,
+) -> Result<TakeoverRemoveOutcome> {
+    if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+        if name.starts_with('.') {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Refusing to remove hidden/system entry '{}' during takeover",
+                    target.display()
+                ),
+                "Dot-prefixed entries such as .system are protected and must never be removed.",
+            ));
+        }
+    }
+
+    let meta = fs::symlink_metadata(target)?;
+    if meta.file_type().is_symlink() {
+        let link_target = fs::read_link(target)?.to_string_lossy().into_owned();
+        if !dry_run {
+            remove_symlink_entry(target)?;
+        }
+        return Ok(TakeoverRemoveOutcome {
+            kind: "symlink",
+            symlink_target: Some(link_target),
+            kept_copy: None,
+        });
+    }
+
+    if meta.is_dir() {
+        let kept_copy = if dry_run {
+            None
+        } else {
+            let kc = backup_to_kept_copies_in_batch(paths, batch_dir, label, target)?;
+            fs::remove_dir_all(target)?;
+            Some(kc)
+        };
+        return Ok(TakeoverRemoveOutcome {
+            kind: "directory",
+            symlink_target: None,
+            kept_copy,
+        });
+    }
+
+    let kept_copy = if dry_run {
+        None
+    } else {
+        let kc = backup_to_kept_copies_in_batch(paths, batch_dir, label, target)?;
+        fs::remove_file(target)?;
+        Some(kc)
+    };
+    Ok(TakeoverRemoveOutcome {
+        kind: "file",
+        symlink_target: None,
         kept_copy,
     })
 }
@@ -1021,5 +1256,137 @@ mod tests {
             .file_type()
             .is_symlink());
         assert!(src.join("SKILL.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_takeover_entry_backs_up_dirs_and_files_deletes_symlinks_and_protects_dot_entries() {
+        let tmp = TempDir::new().unwrap();
+        let paths = SkillScenePaths::from_home(tmp.path().join("home"));
+        paths.ensure_layout().unwrap();
+
+        let host_dir = tmp.path().join("codex-skills");
+        fs::create_dir_all(&host_dir).unwrap();
+
+        // 1. Dot-prefixed `.system` must be strictly refused
+        let dot_sys = host_dir.join(".system");
+        fs::create_dir_all(&dot_sys).unwrap();
+        let dot_err =
+            remove_takeover_entry(&paths, "takeover-test", "codex", &dot_sys, false).unwrap_err();
+        assert_eq!(dot_err.code(), ErrorCode::E_TARGET_CONFLICT);
+        assert!(dot_sys.is_dir());
+
+        // 2. Symlink is deleted without touching its target
+        let external = tmp.path().join(".skills-manager/skills/old-skill");
+        make_skill(&external, "External");
+        let link = host_dir.join("old-skill");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+
+        let dry_link =
+            remove_takeover_entry(&paths, "takeover-test", "codex", &link, true).unwrap();
+        assert_eq!(dry_link.kind, "symlink");
+        assert!(dry_link
+            .symlink_target
+            .as_deref()
+            .unwrap()
+            .contains(".skills-manager"));
+        assert!(dry_link.kept_copy.is_none());
+        assert!(fs::symlink_metadata(&link).is_ok());
+
+        let applied_link =
+            remove_takeover_entry(&paths, "takeover-test", "codex", &link, false).unwrap();
+        assert_eq!(applied_link.kind, "symlink");
+        assert!(applied_link.kept_copy.is_none());
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(external.join("SKILL.md").is_file());
+
+        // 3. Real dir is backed up to kept-copies/takeover-test/codex/manual-dir BEFORE deletion
+        let manual_dir = host_dir.join("manual-dir");
+        make_skill(&manual_dir, "Precious user content");
+        let applied_dir =
+            remove_takeover_entry(&paths, "takeover-test", "codex", &manual_dir, false).unwrap();
+        assert_eq!(applied_dir.kind, "directory");
+        assert!(!manual_dir.exists());
+        let kc_dir = applied_dir.kept_copy.unwrap();
+        let expected_dir_backup = paths
+            .kept_copies_dir()
+            .join("takeover-test")
+            .join("codex")
+            .join("manual-dir");
+        assert_eq!(PathBuf::from(&kc_dir.backup_path), expected_dir_backup);
+        assert!(expected_dir_backup.join("SKILL.md").is_file());
+
+        // 4. Stray file is backed up BEFORE deletion
+        let stray = host_dir.join("notes.txt");
+        fs::write(&stray, "hello").unwrap();
+        let applied_file =
+            remove_takeover_entry(&paths, "takeover-test", "codex", &stray, false).unwrap();
+        assert_eq!(applied_file.kind, "file");
+        assert!(!stray.exists());
+        let kc_file = applied_file.kept_copy.unwrap();
+        assert_eq!(fs::read_to_string(&kc_file.backup_path).unwrap(), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_target_state_recognizes_dangling_managed_symlink_but_rejects_foreign_dangling_link()
+    {
+        let tmp = TempDir::new().unwrap();
+        let paths = SkillScenePaths::from_home(tmp.path().join("home"));
+        paths.ensure_layout().unwrap();
+
+        let src = paths.skill_dir("web-del");
+        make_skill(&src, "To be removed");
+
+        let target = tmp.path().join("claude-skills/web-del");
+        let synced = sync_skill_dir(
+            &paths,
+            &src,
+            &target,
+            "claude-code",
+            EffectiveSyncMode::Symlink,
+            &ReplacePolicy::NoClobber,
+        )
+        .unwrap();
+        assert_eq!(synced.mode, EffectiveSyncMode::Symlink);
+
+        // Delete the central store source dir (simulating `lib remove web-del --prune-refs`)
+        fs::remove_dir_all(&src).unwrap();
+        assert!(!src.exists());
+        assert!(fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Must STILL recognize as LinkToSource (handles macOS /var <-> /private/var)
+        assert_eq!(
+            inspect_target_state(&target, Some(&src)).unwrap(),
+            TargetState::LinkToSource
+        );
+
+        // Recorded symlink policy must allow removal without E_TARGET_CONFLICT
+        let removed = remove_deployed_artifact(
+            &paths,
+            &target,
+            Some(&src),
+            "claude-code",
+            &ReplacePolicy::Recorded {
+                mode: EffectiveSyncMode::Symlink,
+                content_hash: synced.content_sha256,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(removed.removed);
+        assert!(fs::symlink_metadata(&target).is_err());
+
+        // A dangling symlink pointing to an unrelated missing path must remain ForeignLink
+        let foreign_missing = tmp.path().join("elsewhere/missing-skill");
+        let foreign_link = tmp.path().join("claude-skills/foreign-dangling");
+        std::os::unix::fs::symlink(&foreign_missing, &foreign_link).unwrap();
+        assert!(matches!(
+            inspect_target_state(&foreign_link, Some(&src)).unwrap(),
+            TargetState::ForeignLink { .. }
+        ));
     }
 }

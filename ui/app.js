@@ -97,6 +97,12 @@ const state = {
   deployScope: 'all',
   deployTargets: new Set(['claude-code', 'codex', 'antigravity']),
   deployTargetsInitialized: false,
+  deploy: {
+    takeover: false,
+    takeoverPreviewKey: null,
+    takeoverPreviewCount: 0,
+    takeoverConfirmed: false,
+  },
   deployLastResult: null,
   deployLastOp: null, // { kind: 'compile' | 'clean', dry_run: boolean }
   deployGuardrail: null,
@@ -1639,7 +1645,21 @@ function openAddSkillToSceneModal(skill) {
   });
 }
 
-// ---- Delete Skill Modal (Two-step confirmation) ----
+// ---- Delete Skill Modal (Two-step confirmation + prune_refs + optional sync) ----
+function formatPrunedSummary(prunedFrom) {
+  if (!prunedFrom || typeof prunedFrom !== 'object') return '';
+  const parts = [];
+  if (prunedFrom.global_direct) parts.push('全局 Tier 0');
+  if (Array.isArray(prunedFrom.global_scenes) && prunedFrom.global_scenes.length > 0) {
+    parts.push(`全局场景(${prunedFrom.global_scenes.join(', ')})`);
+  }
+  if (prunedFrom.project_direct) parts.push('项目 Tier 0');
+  if (Array.isArray(prunedFrom.project_scenes) && prunedFrom.project_scenes.length > 0) {
+    parts.push(`项目场景(${prunedFrom.project_scenes.join(', ')})`);
+  }
+  return parts.length > 0 ? `已同步清理引用：${parts.join('、')}` : '';
+}
+
 function openDeleteSkillModal(skill) {
   const refs = [];
   if (skill.mounts.directScopes.length > 0) {
@@ -1659,13 +1679,24 @@ function openDeleteSkillModal(skill) {
         </div>
         ${
           refs.length > 0
-            ? `<div class="notice-box notice-box--warn">该技能当前仍被以下配置引用：<strong>${escapeHtml(refs.join('、'))}</strong>。删除后请同步清理引用再编译。</div>`
+            ? `<div class="notice-box notice-box--warn">该技能当前仍被以下配置引用：<strong>${escapeHtml(refs.join('、'))}</strong>。</div>`
             : ''
         }
+        <div class="delete-options-box">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="delete-prune-refs-check" checked>
+            <span>同时从 Tier 0 直挂与所有场景引用中移除（<code class="inline-code">prune_refs</code>）</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="delete-auto-compile-check">
+            <span>删除后立即执行编译同步受管应用（仅同步受管产物，不自动开启 takeover）</span>
+          </label>
+        </div>
         <label class="checkbox-inline">
           <input type="checkbox" id="confirm-delete-skill-check">
           <span>我确认永久删除技能 <code class="inline-code">${escapeHtml(skill.id)}</code></span>
         </label>
+        <div id="delete-skill-status"></div>
       </div>
     `,
     footerHtml: `
@@ -1674,22 +1705,92 @@ function openDeleteSkillModal(skill) {
     `,
     onOpen: () => {
       const check = document.getElementById('confirm-delete-skill-check');
+      const pruneCheck = document.getElementById('delete-prune-refs-check');
+      const compileCheck = document.getElementById('delete-auto-compile-check');
+      const statusBox = document.getElementById('delete-skill-status');
       const btn = document.getElementById('btn-confirm-delete-skill');
+
       check.addEventListener('change', () => {
         btn.disabled = !check.checked;
       });
+
       btn.addEventListener('click', async () => {
+        const pruneRefs = Boolean(pruneCheck?.checked);
+        const autoCompile = Boolean(compileCheck?.checked);
         btn.disabled = true;
         btn.textContent = '删除中…';
+        statusBox.innerHTML = '';
+
         try {
-          const env = await api(`/api/library/${encodeURIComponent(skill.id)}`, {
-            method: 'DELETE',
-          });
-          closeModal();
-          showToast(`已从中央库删除 ${skill.id}`, '', 'ok');
-          surfaceEnvelopeWarnings(env);
+          const deletePath = `/api/library/${encodeURIComponent(skill.id)}?prune_refs=${pruneRefs ? 'true' : 'false'}`;
+          const env = await api(deletePath, { method: 'DELETE' });
+          const prunedMsg = formatPrunedSummary(env.data?.pruned_from);
+
+          await loadConfig();
           await fetchLibraryData();
-          renderLibrary();
+          if (state.activeView === 'library') renderLibrary();
+
+          if (autoCompile) {
+            btn.textContent = '正在同步受管应用…';
+            const compileEnv = await api('/api/compile', {
+              method: 'POST',
+              body: {
+                scope: 'all',
+                dry_run: false,
+                force: false,
+                shared: false,
+                takeover: false,
+              },
+              allowErrorEnvelope: true,
+            });
+
+            if (compileEnv.ok) {
+              closeModal();
+              const snapHint = compileEnv.data?.snapshot_id
+                ? `快照：${compileEnv.data.snapshot_id}`
+                : '';
+              const detail = [prunedMsg, '已同步编译受管应用产物', snapHint]
+                .filter(Boolean)
+                .join(' · ');
+              showToast(`已删除 ${skill.id} 并同步受管应用`, detail, 'ok', 5500);
+              surfaceEnvelopeWarnings(env);
+              surfaceEnvelopeWarnings(compileEnv);
+              if (state.overview) loadOverview();
+              return;
+            }
+
+            // Skill is already deleted; guide user to Deploy page for explicit confirmation (e.g. --shared / --force)
+            const firstErr = compileEnv.errors[0] || {
+              code: 'E_INTERNAL',
+              message: '同步编译被门禁拦截',
+            };
+            statusBox.innerHTML = `
+              <div class="notice-box notice-box--warn">
+                <div><strong>技能 ${escapeHtml(skill.id)} 已从中央库删除</strong>${prunedMsg ? `（${escapeHtml(prunedMsg)}）` : ''}，但自动编译同步遇到门禁：</div>
+                <div class="mono-micro" style="margin-top:6px;">[${escapeHtml(firstErr.code || 'ERROR')}] ${escapeHtml(firstErr.message || '')}</div>
+                ${firstErr.hint ? `<div class="mono-micro" style="margin-top:4px;">建议：${escapeHtml(firstErr.hint)}</div>` : ''}
+                <div style="margin-top:10px;">
+                  <button class="btn btn-primary btn-sm" id="btn-delete-goto-deploy" type="button">前往编译部署页处理</button>
+                </div>
+              </div>
+            `;
+            btn.textContent = '已删除';
+            btn.disabled = true;
+            document.getElementById('btn-delete-goto-deploy')?.addEventListener('click', () => {
+              closeModal();
+              switchView('deploy', { autoDryRun: true });
+            });
+            return;
+          }
+
+          closeModal();
+          showToast(
+            `已从中央库删除 ${skill.id}`,
+            prunedMsg || (refs.length > 0 ? '提醒：该技能仍有残留引用，编译前请先清理。' : ''),
+            'ok',
+            5000,
+          );
+          surfaceEnvelopeWarnings(env);
         } catch (err) {
           btn.disabled = false;
           btn.textContent = '永久删除';
@@ -2529,8 +2630,11 @@ function renderDeployControls() {
       if (input.checked) state.deployTargets.add(key);
       else state.deployTargets.delete(key);
       input.closest('.target-chip')?.classList.toggle('is-checked', input.checked);
+      resetTakeoverConfirmation();
     });
   });
+
+  syncTakeoverUi();
 
   // Project strategy panel
   const hasProject = Boolean(state.config?.has_project);
@@ -2576,7 +2680,52 @@ async function saveProjectStrategy() {
   }
 }
 
-async function runDeployOp(kind, dryRun) {
+function currentTakeoverKey() {
+  return `${state.deployScope}|${Array.from(state.deployTargets).sort().join(',')}`;
+}
+
+function resetTakeoverConfirmation() {
+  state.deploy.takeoverPreviewKey = null;
+  state.deploy.takeoverPreviewCount = 0;
+  state.deploy.takeoverConfirmed = false;
+  syncTakeoverUi();
+}
+
+function syncTakeoverUi() {
+  const box = document.getElementById('deploy-takeover-box');
+  const flag = document.getElementById('flag-takeover');
+  const confirmBar = document.getElementById('takeover-confirm-bar');
+  const confirmChk = document.getElementById('flag-takeover-confirm');
+  const confirmLabel = document.getElementById('takeover-confirm-label');
+  const applyBtn = document.getElementById('btn-compile-apply');
+
+  if (flag) flag.checked = Boolean(state.deploy.takeover);
+  if (box) box.classList.toggle('is-enabled', Boolean(state.deploy.takeover));
+
+  const hasPendingTakeover =
+    state.deploy.takeover &&
+    state.deploy.takeoverPreviewKey === currentTakeoverKey() &&
+    state.deploy.takeoverPreviewCount > 0;
+
+  if (confirmBar && confirmChk && confirmLabel) {
+    if (hasPendingTakeover) {
+      confirmBar.classList.remove('is-hidden');
+      confirmChk.checked = Boolean(state.deploy.takeoverConfirmed);
+      confirmLabel.textContent = `我已核对下方 Takeover 待清理清单（共 ${state.deploy.takeoverPreviewCount} 项旧软链/未托管目录，真实目录将先备份至 kept-copies），确认执行接管部署`;
+    } else {
+      confirmBar.classList.add('is-hidden');
+      confirmChk.checked = false;
+    }
+  }
+
+  if (applyBtn) {
+    applyBtn.textContent = state.deploy.takeover
+      ? '2. 确认执行完全接管编译'
+      : '2. 确认执行编译部署';
+  }
+}
+
+async function runDeployOp(kind, dryRun, opts = {}) {
   const targets = Array.from(state.deployTargets);
   if (targets.length === 0) {
     showToast('请至少勾选一个目标 AI 工具', '', 'warn');
@@ -2586,6 +2735,47 @@ async function runDeployOp(kind, dryRun) {
   const shared = document.getElementById('flag-shared').checked;
   const force = document.getElementById('flag-force').checked;
   const allowDowngrade = document.getElementById('flag-downgrade').checked;
+  const takeover = Boolean(state.deploy.takeover);
+
+  // Takeover safety gate before non-dry-run compile: require preview + explicit user confirmation
+  if (kind === 'compile' && !dryRun && takeover && !opts.bypassTakeoverGate) {
+    const key = currentTakeoverKey();
+    if (state.deploy.takeoverPreviewKey !== key) {
+      openModal({
+        eyebrow: 'TAKEOVER PREVIEW REQUIRED',
+        title: '完全接管模式需先执行 Dry-Run 预览',
+        bodyHtml: `
+          <div class="notice-box notice-box--warn">
+            开启 <code class="inline-code">--takeover</code> 将清理所选应用目录与全局 <code class="inline-code">~/.agents/skills/</code> 中不属于 SkillScene 的旧软链和未托管目录（自动备份真实目录至 <code class="inline-code">kept-copies/</code> 并跳过 <code class="inline-code">.system</code>）。请先预览具体清理清单后再确认执行。
+          </div>
+        `,
+        footerHtml: `
+          <button class="btn btn-secondary" data-modal-close type="button">取消</button>
+          <button class="btn btn-primary" id="btn-modal-run-takeover-preview" type="button">立即执行 Takeover Dry-Run 预览</button>
+        `,
+        onOpen: () => {
+          document
+            .getElementById('btn-modal-run-takeover-preview')
+            ?.addEventListener('click', () => {
+              closeModal();
+              runDeployOp('compile', true);
+            });
+        },
+      });
+      return;
+    }
+
+    if (state.deploy.takeoverPreviewCount > 0 && !state.deploy.takeoverConfirmed) {
+      showToast(
+        '请先勾选 Takeover 清理确认框',
+        `本次接管将清理 ${state.deploy.takeoverPreviewCount} 项非 SkillScene 条目，核对清单并勾选确认后再执行。`,
+        'warn',
+        5500,
+      );
+      document.getElementById('flag-takeover-confirm')?.focus();
+      return;
+    }
+  }
 
   state.deployLastOp = { kind, dry_run: dryRun };
   const guardrailBox = document.getElementById('deploy-guardrail-box');
@@ -2605,6 +2795,7 @@ async function runDeployOp(kind, dryRun) {
   };
   if (kind === 'compile') {
     payload.allow_downgrade = allowDowngrade;
+    payload.takeover = takeover;
   }
 
   try {
@@ -2621,14 +2812,36 @@ async function runDeployOp(kind, dryRun) {
       return;
     }
 
-    state.deployLastResult = { kind, dry_run: dryRun, report: env.data || {}, env };
+    const report = env.data || {};
+    state.deployLastResult = { kind, dry_run: dryRun, report, env };
+
+    if (kind === 'compile' && takeover) {
+      const takeoverCount = Array.isArray(report.takeover_removed)
+        ? report.takeover_removed.length
+        : 0;
+      if (dryRun) {
+        state.deploy.takeoverPreviewKey = currentTakeoverKey();
+        state.deploy.takeoverPreviewCount = takeoverCount;
+        state.deploy.takeoverConfirmed = false;
+      } else {
+        state.deploy.takeoverPreviewKey = null;
+        state.deploy.takeoverPreviewCount = 0;
+        state.deploy.takeoverConfirmed = false;
+      }
+      syncTakeoverUi();
+    }
+
     renderDeployDiff(state.deployLastResult);
     surfaceEnvelopeWarnings(env);
 
     if (!dryRun) {
       showToast(
-        kind === 'compile' ? '编译部署已完成' : '宿主目录清理已完成',
-        env.data?.snapshot_id ? `已自动记录快照：${env.data.snapshot_id}` : '',
+        kind === 'compile'
+          ? takeover
+            ? '完全接管编译部署已完成'
+            : '编译部署已完成'
+          : '宿主目录清理已完成',
+        report.snapshot_id ? `已自动记录快照：${report.snapshot_id}` : '',
         'ok',
       );
       await loadSnapshots();
@@ -2722,7 +2935,7 @@ function renderDeployGuardrail(env, kind, dryRun) {
     });
     retryBtn.addEventListener('click', () => {
       document.getElementById(flagToSync).checked = true;
-      runDeployOp(kind, dryRun);
+      runDeployOp(kind, dryRun, { bypassTakeoverGate: true });
     });
   }
 }
@@ -2734,6 +2947,7 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
 
   const actions = Array.isArray(report.actions) ? report.actions : [];
   const removed = Array.isArray(report.removed) ? report.removed : [];
+  const takeoverRemoved = Array.isArray(report.takeover_removed) ? report.takeover_removed : [];
   const retained = Array.isArray(report.retained_shared) ? report.retained_shared : [];
   const warnings = [...(env?.warnings || []), ...(report.warnings || [])];
   const keptCopies = Array.isArray(report.kept_copies) ? report.kept_copies : [];
@@ -2749,6 +2963,9 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
       ? '<span class="badge badge-yellow">DRY-RUN 预览</span>'
       : '<span class="badge badge-green">已应用 APPLIED</span>',
   );
+  if (takeoverRemoved.length > 0) {
+    badges.push(`<span class="badge badge-yellow">TAKEOVER 清理 ${takeoverRemoved.length} 项</span>`);
+  }
   if (report.snapshot_id) {
     badges.push(`<span class="badge badge-neutral mono">${escapeHtml(report.snapshot_id)}</span>`);
   }
@@ -2817,6 +3034,61 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
   html += renderGroup('Tier 1 场景包', '<span class="badge badge-green">Tier 1</span>', tier1Actions);
   html += renderGroup('其他产物', '<span class="badge badge-neutral">Other</span>', otherActions);
   html += renderGroup('待移除 / 清理产物', '<span class="badge badge-red">Remove</span>', removed);
+
+  if (takeoverRemoved.length > 0) {
+    html += `
+      <div class="diff-group">
+        <div class="diff-group-head">
+          <div class="inline-actions">
+            <strong>${dry_run ? 'Takeover 接管计划清理条目（非 SkillScene 资产）' : 'Takeover 接管已清理条目'}</strong>
+            <span class="badge badge-yellow">TAKEOVER</span>
+          </div>
+          <span class="mono-micro">${takeoverRemoved.length} 项</span>
+        </div>
+        <div>
+          ${takeoverRemoved
+            .map((item) => {
+              const kindStr = String(item.kind || 'file').toLowerCase();
+              const kindBadge =
+                kindStr === 'symlink'
+                  ? '<span class="badge badge-yellow mono">SYMLINK</span>'
+                  : kindStr === 'directory'
+                    ? '<span class="badge badge-red mono">DIRECTORY</span>'
+                    : '<span class="badge badge-neutral mono">FILE</span>';
+              const roleBadge =
+                item.source_dir_role === 'additional_scan_dir'
+                  ? '<span class="badge badge-blue">附加扫描目录</span>'
+                  : '<span class="badge badge-neutral">主目录</span>';
+              const targetLine = item.symlink_target
+                ? `<div class="takeover-meta-line">原链接目标：${escapeHtml(item.symlink_target)}</div>`
+                : '';
+              const backupLine = item.backup_path
+                ? `<div class="takeover-meta-line">已备份至：${escapeHtml(item.backup_path)}</div>`
+                : dry_run && kindStr !== 'symlink'
+                  ? '<div class="takeover-meta-line">执行前将自动完整备份至 ~/.skillscene/kept-copies/takeover-...</div>'
+                  : '';
+
+              return `
+                <div class="takeover-diff-row">
+                  <div>${kindBadge}</div>
+                  <div>
+                    <div class="mono" style="font-weight:600; color:var(--ink-primary);">${escapeHtml(item.entry_name)}</div>
+                    <div style="margin-top:4px;">${roleBadge}</div>
+                  </div>
+                  <div class="takeover-detail-stack">
+                    <div class="diff-path" title="${escapeAttr(item.path)}">${escapeHtml(item.path)}</div>
+                    ${targetLine}
+                    ${backupLine}
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
   html += renderGroup('共享目录引用计数保留', '<span class="badge badge-yellow">Retained</span>', retained);
 
   if (agentsChanges.length > 0) {
@@ -3384,6 +3656,7 @@ function bindEvents() {
         .forEach((b) => b.classList.remove('is-active'));
       btn.classList.add('is-active');
       state.deployScope = btn.dataset.scope || 'all';
+      resetTakeoverConfirmation();
       renderDeployControls();
     });
   });
@@ -3394,7 +3667,17 @@ function bindEvents() {
     } else {
       state.deployTargets = new Set(['claude-code', 'codex', 'antigravity']);
     }
+    resetTakeoverConfirmation();
     renderDeployControls();
+  });
+
+  document.getElementById('flag-takeover')?.addEventListener('change', (e) => {
+    state.deploy.takeover = Boolean(e.target.checked);
+    resetTakeoverConfirmation();
+  });
+
+  document.getElementById('flag-takeover-confirm')?.addEventListener('change', (e) => {
+    state.deploy.takeoverConfirmed = Boolean(e.target.checked);
   });
 
   document.getElementById('btn-save-strategy')?.addEventListener('click', saveProjectStrategy);

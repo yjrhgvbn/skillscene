@@ -202,6 +202,9 @@ pub enum LibCommand {
     Remove {
         /// Canonical skill ID to remove
         id: String,
+        /// Also remove references from global scenes.yaml and current project .skillscene.yaml (records snapshot)
+        #[arg(long = "prune-refs")]
+        prune_refs: bool,
     },
 }
 
@@ -408,6 +411,9 @@ pub struct CompileArgs {
     /// Write/update `<project>/skillscene.lock` even under `local-exclude`
     #[arg(long = "write-lockfile")]
     pub write_lockfile: bool,
+    /// Full takeover mode: clean unmanaged symlinks/dirs in target dirs & global ~/.agents/skills/ (backs up real dirs, skips .* hidden dirs)
+    #[arg(long)]
+    pub takeover: bool,
 }
 
 #[derive(Debug, Args)]

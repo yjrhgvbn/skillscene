@@ -14,10 +14,13 @@ use crate::schema::{
 use crate::store::{SharedDirOwner, StateDb};
 
 pub use sync_engine::{
-    backup_to_kept_copies, commit_staged_dir, decide_sync_mode, ensure_dst_not_inside_src,
-    has_escaping_symlinks, inspect_target_state, remove_deployed_artifact, sync_skill_dir,
-    verify_replace_policy, ArtifactTier, DeployScope, EffectiveSyncMode, RemoveOutcome,
-    ReplacePolicy, SamePartitionStaging, SyncModeContext, SyncOutcome, TargetState,
+    backup_to_kept_copies, backup_to_kept_copies_in_batch, commit_staged_dir,
+    commit_staged_dir_with_backup, decide_sync_mode, ensure_dst_not_inside_src,
+    has_escaping_symlinks, inspect_target_state, remove_deployed_artifact,
+    remove_deployed_artifact_with_backup, remove_takeover_entry, sync_skill_dir,
+    sync_skill_dir_with_backup, verify_replace_policy, ArtifactTier, BackupTarget, DeployScope,
+    EffectiveSyncMode, RemoveOutcome, ReplacePolicy, SamePartitionStaging, SyncModeContext,
+    SyncOutcome, TakeoverRemoveOutcome, TargetState,
 };
 
 /// Static capability and path descriptor for a supported host AI coding tool.
@@ -86,7 +89,7 @@ const TOP5_ADAPTERS: [ToolAdapter; 5] = [
         global_rel_dir: ".gemini/config/skills",
         project_native_rel_dir: ".agents/skills",
         supports_shared_agents_dir: true,
-        additional_global_scan_dirs: &[],
+        additional_global_scan_dirs: &[".agents/skills"],
         supports_claude_skill_dir_var: false,
         recursive_scan_without_pruning: false,
         max_desc_chars: DEFAULT_MAX_DESC_CHARS,
@@ -193,6 +196,55 @@ pub fn global_shared_agents_consumers() -> Vec<ToolTarget> {
         .iter()
         .filter(|a| a.additional_global_scan_dirs.contains(&".agents/skills"))
         .map(|a| a.target)
+        .collect()
+}
+
+/// Additional global scan directory discovered during Takeover mode (e.g. `~/.agents/skills`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverAdditionalDir {
+    pub label: String,
+    pub skills_dir: PathBuf,
+    pub is_shared: bool,
+    pub owner_tools: Vec<ToolTarget>,
+}
+
+/// Resolves deduplicated global `additional_scan_dirs` (such as `<user_home>/.agents/skills/`
+/// for Codex / Antigravity / Grok Build / Gemini CLI) for Takeover scanning.
+pub fn resolve_takeover_additional_global_dirs(
+    user_home: &Path,
+    targets: &[ToolTarget],
+) -> Vec<TakeoverAdditionalDir> {
+    let unique = dedup_targets(targets);
+    let mut by_dir: std::collections::BTreeMap<PathBuf, (String, bool, Vec<ToolTarget>)> =
+        std::collections::BTreeMap::new();
+
+    for target in unique {
+        let adapter = adapter_for(target);
+        for rel in adapter.additional_global_scan_dirs {
+            let dir = join_posix(user_home, rel);
+            let is_shared = is_shared_agents_dir_path(&dir);
+            let label = if is_shared {
+                "agents-shared".to_string()
+            } else {
+                format!("{}-extra", adapter.key)
+            };
+            let entry = by_dir
+                .entry(dir)
+                .or_insert_with(|| (label, is_shared, Vec::new()));
+            if !entry.2.contains(&target) {
+                entry.2.push(target);
+            }
+        }
+    }
+
+    by_dir
+        .into_iter()
+        .map(|(skills_dir, (label, is_shared, owner_tools))| TakeoverAdditionalDir {
+            label,
+            skills_dir,
+            is_shared,
+            owner_tools,
+        })
         .collect()
 }
 
@@ -584,5 +636,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rem2, 0);
+    }
+
+    #[test]
+    fn takeover_additional_global_dirs_covers_shared_agents_and_skips_claude() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+
+        // Claude Code has no additional global scan dirs
+        assert!(resolve_takeover_additional_global_dirs(home, &[ToolTarget::ClaudeCode]).is_empty());
+
+        // Codex + Antigravity + Gemini CLI deduplicate to a single shared `~/.agents/skills`
+        let extra = resolve_takeover_additional_global_dirs(
+            home,
+            &[
+                ToolTarget::ClaudeCode,
+                ToolTarget::Codex,
+                ToolTarget::Antigravity,
+                ToolTarget::GeminiCli,
+            ],
+        );
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].skills_dir, home.join(".agents/skills"));
+        assert_eq!(extra[0].label, "agents-shared");
+        assert!(extra[0].is_shared);
+        assert_eq!(
+            extra[0].owner_tools,
+            vec![
+                ToolTarget::Codex,
+                ToolTarget::Antigravity,
+                ToolTarget::GeminiCli
+            ]
+        );
+
+        // global_shared_agents_consumers includes all 4 tools
+        let consumers = global_shared_agents_consumers();
+        assert!(consumers.contains(&ToolTarget::Codex));
+        assert!(consumers.contains(&ToolTarget::Antigravity));
+        assert!(consumers.contains(&ToolTarget::GrokBuild));
+        assert!(consumers.contains(&ToolTarget::GeminiCli));
+        assert!(!consumers.contains(&ToolTarget::ClaudeCode));
     }
 }

@@ -1170,3 +1170,291 @@ fn playbook_5_update_held_back_removals_project_sync_demote_clean_and_json_error
     assert_eq!(bad_args["ok"], false);
     assert_eq!(bad_args["errors"][0]["code"], "E_INVALID_CONFIG");
 }
+
+/// Playbook 6: Full Takeover mode (`compile --takeover --dry-run` / `--takeover --shared`)
+/// preserving `.system`, cleaning legacy `.skills-manager` symlinks + `~/.agents/skills/`,
+/// backing up unmanaged dirs to `kept-copies/takeover-...`, AND `lib remove --prune-refs`.
+#[test]
+fn playbook_6_takeover_and_lib_remove_prune_refs() {
+    let h = Harness::new();
+
+    // 1. Install two clean skills into central store and declare global + project config
+    let keep_src = h.sources.join("keep-skill");
+    h.write_skill(
+        &keep_src,
+        "keep-skill",
+        "Core skill retained across takeover.",
+        "",
+        "Stay concise.",
+        &[],
+    );
+    let prune_src = h.sources.join("retire-skill");
+    h.write_skill(
+        &prune_src,
+        "retire-skill",
+        "Skill to be removed with --prune-refs.",
+        "",
+        "Soon retired.",
+        &[],
+    );
+    assert_eq!(h.run_json(&["lib", "add", keep_src.to_str().unwrap()]).0, 0);
+    assert_eq!(
+        h.run_json(&["lib", "add", prune_src.to_str().unwrap()]).0,
+        0
+    );
+
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "create",
+            "core-pack",
+            "--description",
+            "Core workspace guidelines."
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&["scene", "add-skill", "core-pack", "keep-skill"]).0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&["scene", "add-skill", "core-pack", "retire-skill"])
+            .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "promote",
+            "retire-skill",
+            "--to",
+            "tier0",
+            "--scope",
+            "global"
+        ])
+        .0,
+        0
+    );
+    // Also put `retire-skill` back into a second global scene AND project direct/scene to test full prune
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "create",
+            "extra-pack",
+            "--description",
+            "Extra guidelines."
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&["scene", "add-skill", "extra-pack", "retire-skill"])
+            .0,
+        0
+    );
+
+    // 2. Seed fake `~/.codex/skills/` (with protected `.system/`, legacy `.skills-manager` symlink, unmanaged dir)
+    //    and `~/.agents/skills/` (legacy symlink + unmanaged dir)
+    let codex_skills = h.user_home.join(".codex/skills");
+    let agents_skills = h.user_home.join(".agents/skills");
+    let fake_legacy_store = h.user_home.join(".skills-manager/skills/legacy-one");
+    h.write_skill(
+        &fake_legacy_store,
+        "legacy-one",
+        "Old skills-manager skill.",
+        "",
+        "Old body.",
+        &[],
+    );
+
+    let dot_system = codex_skills.join(".system");
+    fs::create_dir_all(&dot_system).unwrap();
+    fs::write(dot_system.join("builtin.md"), "CODEX SYSTEM BUILTIN").unwrap();
+
+    let unmanaged_codex = codex_skills.join("hand-crafted-skill");
+    h.write_skill(
+        &unmanaged_codex,
+        "hand-crafted-skill",
+        "Unmanaged local skill.",
+        "",
+        "Custom notes.",
+        &[],
+    );
+
+    let unmanaged_agents = agents_skills.join("old-shared-dir");
+    h.write_skill(
+        &unmanaged_agents,
+        "old-shared-dir",
+        "Old shared skill dir.",
+        "",
+        "Shared notes.",
+        &[],
+    );
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&fake_legacy_store, codex_skills.join("legacy-one")).unwrap();
+        std::os::unix::fs::symlink(&fake_legacy_store, agents_skills.join("legacy-shared"))
+            .unwrap();
+    }
+
+    // 3. `compile --scope global --takeover --dry-run --json` predicts removals with ZERO disk deletion
+    let (code, dry, _) = h.run_json(&[
+        "compile",
+        "--scope",
+        "global",
+        "--target",
+        "codex",
+        "--takeover",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(dry["ok"], true);
+    let planned = dry["data"]["takeover_removed"].as_array().unwrap();
+    assert!(planned.iter().any(|e| e["entry_name"] == "hand-crafted-skill"));
+    assert!(planned.iter().any(|e| e["entry_name"] == "old-shared-dir"));
+    assert!(!planned.iter().any(|e| e["entry_name"] == ".system"));
+    assert!(unmanaged_codex.is_dir());
+    assert!(unmanaged_agents.is_dir());
+    assert!(dot_system.join("builtin.md").is_file());
+
+    // 4. `compile --scope global --takeover` WITHOUT `--shared` MUST fail with E_SHARED_DIR_IMPACT
+    let (code, no_shared, _) = h.run_json(&[
+        "compile",
+        "--scope",
+        "global",
+        "--target",
+        "codex",
+        "--takeover",
+    ]);
+    assert_ne!(code, 0);
+    assert_eq!(no_shared["ok"], false);
+    assert_eq!(no_shared["errors"][0]["code"], "E_SHARED_DIR_IMPACT");
+    assert!(unmanaged_codex.is_dir());
+    assert!(unmanaged_agents.is_dir());
+
+    // 5. `compile --scope global --takeover --shared --json` takes over cleanly, backs up real dirs, preserves `.system`
+    let (code, applied, _) = h.run_json(&[
+        "compile",
+        "--scope",
+        "global",
+        "--target",
+        "codex",
+        "--takeover",
+        "--shared",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(applied["ok"], true);
+    let removed = applied["data"]["takeover_removed"].as_array().unwrap();
+
+    // Unmanaged real directories removed and backed up under `kept-copies/takeover-...`
+    assert!(!unmanaged_codex.exists());
+    assert!(!unmanaged_agents.exists());
+    let backed_up = removed
+        .iter()
+        .find(|e| e["entry_name"] == "hand-crafted-skill")
+        .expect("hand-crafted-skill takeover record");
+    let backup_path = PathBuf::from(backed_up["backup_path"].as_str().unwrap());
+    assert!(backup_path.to_string_lossy().contains("kept-copies"));
+    assert!(backup_path.to_string_lossy().contains("takeover-"));
+    assert!(backup_path.join("SKILL.md").is_file());
+
+    #[cfg(unix)]
+    {
+        assert!(fs::symlink_metadata(codex_skills.join("legacy-one")).is_err());
+        assert!(fs::symlink_metadata(agents_skills.join("legacy-shared")).is_err());
+        // Legacy `.skills-manager` link triggers deactivation warning
+        assert!(applied["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains(".skills-manager")));
+    }
+
+    // `.system` MUST be 100% untouched!
+    assert_eq!(
+        fs::read_to_string(dot_system.join("builtin.md")).unwrap(),
+        "CODEX SYSTEM BUILTIN"
+    );
+    assert!(codex_skills.join("scene-core-pack/SKILL.md").is_file());
+
+    // 6. Initialize project referencing `retire-skill` in both direct and project scene, then `lib remove --prune-refs`
+    assert_eq!(
+        h.run_json(&[
+            "project",
+            "init",
+            "--name",
+            "prune-proj",
+            "--targets",
+            "claude-code"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "promote",
+            "retire-skill",
+            "--to",
+            "tier0",
+            "--scope",
+            "project"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "create",
+            "proj-extra",
+            "--description",
+            "Project extra rules.",
+            "--scope",
+            "project"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "add-skill",
+            "proj-extra",
+            "retire-skill",
+            "--scope",
+            "project"
+        ])
+        .0,
+        0
+    );
+
+    let (code, pruned, _) = h.run_json(&["lib", "remove", "retire-skill", "--prune-refs"]);
+    assert_eq!(code, 0);
+    assert_eq!(pruned["ok"], true);
+    assert_eq!(pruned["data"]["removed"], "retire-skill");
+    assert!(pruned["data"]["snapshot_id"].as_str().is_some());
+    assert_eq!(pruned["data"]["pruned_from"]["global_direct"], true);
+    assert_eq!(
+        pruned["data"]["pruned_from"]["global_scenes"],
+        serde_json::json!(["extra-pack"])
+    );
+    assert_eq!(pruned["data"]["pruned_from"]["project_direct"], true);
+    assert_eq!(
+        pruned["data"]["pruned_from"]["project_scenes"],
+        serde_json::json!(["proj-extra"])
+    );
+    assert!(pruned["next_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "skillscene compile --scope all --dry-run"));
+
+    // Immediate full compile MUST succeed cleanly with zero dangling-skill errors!
+    let (code, post_prune_compile, _) =
+        h.run_json(&["compile", "--scope", "all", "--target", "claude-code"]);
+    assert_eq!(code, 0);
+    assert_eq!(post_prune_compile["ok"], true);
+}

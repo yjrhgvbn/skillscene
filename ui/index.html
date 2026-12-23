@@ -532,6 +532,25 @@
               </div>
             </div>
 
+            <div class="deploy-control-group takeover-box" id="deploy-takeover-box">
+              <div class="takeover-box-head">
+                <label class="checkbox-inline takeover-toggle">
+                  <input type="checkbox" id="flag-takeover">
+                  <strong>完全接管应用目录（<code class="inline-code">--takeover</code>）</strong>
+                </label>
+                <span class="badge badge-yellow">TAKEOVER</span>
+              </div>
+              <p class="takeover-box-desc">
+                自动备份并清理所选应用目录及全局 <code class="inline-code">~/.agents/skills/</code> 中不属于 SkillScene 的旧软链/未托管目录（自动跳过 <code class="inline-code">.system</code> 等系统隐藏目录），执行前请先 Dry-Run 预览。
+              </p>
+              <div class="takeover-confirm-row is-hidden" id="takeover-confirm-bar">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="flag-takeover-confirm">
+                  <span id="takeover-confirm-label">我已核对下方 Takeover 待清理清单，确认执行接管部署</span>
+                </label>
+              </div>
+            </div>
+
             <div class="deploy-action-bar">
               <button class="btn btn-primary" id="btn-compile-dryrun" type="button">1. Dry-Run 预览变更</button>
               <button class="btn btn-secondary" id="btn-compile-apply" type="button">2. 确认执行编译部署</button>

@@ -1049,6 +1049,7 @@ pub fn compute_doctor(ctx: &CliContext) -> Result<DoctorReport> {
         shared: true,
         allow_downgrade: true,
         write_lockfile: false,
+        takeover: false,
     };
     if let Ok(check_report) = compile(&ctx.paths, &mut db, &check_opts) {
         for drift in check_report.drift {
@@ -1476,6 +1477,7 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
             shared: true,
             allow_downgrade: true,
             write_lockfile: false,
+            takeover: false,
         },
     )
     .map(|r| r.drift.len())

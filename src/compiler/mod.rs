@@ -3,7 +3,7 @@ pub mod git_exclude;
 pub mod planner;
 pub mod tier1;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,12 +11,14 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::{
-    check_shared_dir_impact, commit_staged_dir, decide_sync_mode, ensure_dst_not_inside_src,
-    has_escaping_symlinks, inspect_target_state, register_shared_owners,
-    release_shared_owners_and_refcount, remove_deployed_artifact, resolve_global_write_targets,
-    resolve_project_write_targets, sync_skill_dir, verify_replace_policy, ArtifactTier,
-    DeployScope, EffectiveSyncMode, ReplacePolicy, ResolvedTargetDir, SamePartitionStaging,
-    SyncModeContext, TargetState,
+    check_shared_dir_impact, commit_staged_dir_with_backup, decide_sync_mode,
+    ensure_dst_not_inside_src, has_escaping_symlinks, inspect_target_state, register_shared_owners,
+    release_shared_owners_and_refcount, remove_deployed_artifact,
+    remove_deployed_artifact_with_backup, remove_takeover_entry, resolve_global_write_targets,
+    resolve_project_write_targets, resolve_takeover_additional_global_dirs,
+    sync_skill_dir_with_backup, verify_replace_policy, ArtifactTier, BackupTarget, DeployScope,
+    EffectiveSyncMode, ReplacePolicy, ResolvedTargetDir, SamePartitionStaging, SyncModeContext,
+    TargetState,
 };
 use crate::compiler::agents_md::{
     clean_agents_md_anchors, sync_agents_md_anchors, AgentsMdResult, AnchorSceneSummary,
@@ -58,7 +60,7 @@ pub use tier1::{
 };
 
 /// Options controlling `compile(...)`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CompileOptions {
     pub scope: CompileScope,
     pub project_root: Option<PathBuf>,
@@ -70,6 +72,7 @@ pub struct CompileOptions {
     pub shared: bool,
     pub allow_downgrade: bool,
     pub write_lockfile: bool,
+    pub takeover: bool,
 }
 
 /// Options controlling `clean(...)`.
@@ -110,6 +113,21 @@ pub struct DriftItem {
     pub detail: String,
 }
 
+/// Single unmanaged or legacy entry removed (or previewed for removal) by Takeover mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverAction {
+    pub path: PathBuf,
+    pub entry_name: String,
+    /// `"symlink" | "directory" | "file"`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    /// `"primary" | "additional_scan_dir"`
+    pub source_dir_role: String,
+}
+
 /// Complete machine-readable report returned by `compile(...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompileReport {
@@ -121,6 +139,8 @@ pub struct CompileReport {
     pub snapshot_id: Option<String>,
     pub actions: Vec<AppliedAction>,
     pub removed: Vec<AppliedAction>,
+    #[serde(default)]
+    pub takeover_removed: Vec<TakeoverAction>,
     pub drift: Vec<DriftItem>,
     pub agents_md_changes: Vec<AgentsMdResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +256,18 @@ struct PreparedStaleRemoval {
     policy: ReplacePolicy,
 }
 
+/// Internal unit of work for cleaning an unmanaged/legacy entry in Takeover mode.
+struct PreparedTakeoverRemoval {
+    scope: DeployScope,
+    skills_dir: PathBuf,
+    label: String,
+    source_dir_role: &'static str,
+    path: PathBuf,
+    entry_name: String,
+    kind: &'static str,
+    symlink_target: Option<String>,
+}
+
 fn find_recorded_deployment<'a>(
     existing: &'a [DeploymentRecord],
     resolved: &ResolvedTargetDir,
@@ -278,6 +310,7 @@ fn prepare_scope_writes<'a>(
     preview_root: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<PreparedWrite<'a>>, Vec<PreparedStaleRemoval>)> {
+    let effective_force = opts.force || opts.takeover;
     let project_root_str = scope_plan
         .project_root
         .as_deref()
@@ -317,7 +350,7 @@ fn prepare_scope_writes<'a>(
 
             let recorded =
                 find_recorded_deployment(existing_deployments, resolved, &direct.artifact_name);
-            let policy = build_replace_policy(recorded, opts.force);
+            let policy = build_replace_policy(recorded, effective_force);
 
             for tool in &resolved.owner_tools {
                 planned_keys.insert((tool.as_str().to_string(), direct.artifact_name.clone()));
@@ -378,7 +411,7 @@ fn prepare_scope_writes<'a>(
 
             let recorded =
                 find_recorded_deployment(existing_deployments, resolved, &stub.artifact_name);
-            let policy = build_replace_policy(recorded, opts.force);
+            let policy = build_replace_policy(recorded, effective_force);
 
             for tool in &resolved.owner_tools {
                 planned_keys.insert((tool.as_str().to_string(), stub.artifact_name.clone()));
@@ -438,7 +471,7 @@ fn prepare_scope_writes<'a>(
 
             let recorded =
                 find_recorded_deployment(existing_deployments, resolved, &scene.artifact_name);
-            let policy = build_replace_policy(recorded, opts.force);
+            let policy = build_replace_policy(recorded, effective_force);
 
             for tool in &resolved.owner_tools {
                 planned_keys.insert((tool.as_str().to_string(), scene.artifact_name.clone()));
@@ -485,7 +518,7 @@ fn prepare_scope_writes<'a>(
         };
         let skills_dir = PathBuf::from(&dep.target_dir);
         let target_path = skills_dir.join(&dep.artifact_name);
-        let policy = build_replace_policy(Some(dep), opts.force);
+        let policy = build_replace_policy(Some(dep), effective_force);
         stale.push(PreparedStaleRemoval {
             scope: scope_plan.scope,
             project_root_str: project_root_str.clone(),
@@ -498,6 +531,161 @@ fn prepare_scope_writes<'a>(
     }
 
     Ok((writes, stale))
+}
+
+fn plan_takeover_removals(
+    plan: &CompilePlan,
+    user_home: &Path,
+    all_writes: &[PreparedWrite<'_>],
+    all_stale: &[PreparedStaleRemoval],
+    warnings: &mut Vec<String>,
+    next_actions: &mut Vec<String>,
+) -> Result<Vec<PreparedTakeoverRemoval>> {
+    let mut skip_names_by_dir: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for w in all_writes {
+        skip_names_by_dir
+            .entry(w.resolved.skills_dir.clone())
+            .or_default()
+            .insert(w.artifact_name.clone());
+    }
+    for s in all_stale {
+        skip_names_by_dir
+            .entry(s.skills_dir.clone())
+            .or_default()
+            .insert(s.record.artifact_name.clone());
+    }
+
+    let mut scan_dirs: Vec<(DeployScope, PathBuf, String, &'static str)> = Vec::new();
+    let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    if let Some(ref g) = plan.global {
+        for resolved in &g.targets {
+            if seen_dirs.insert(resolved.skills_dir.clone()) {
+                let label = if resolved.is_shared {
+                    "agents-shared".to_string()
+                } else {
+                    resolved.primary_tool.as_str().to_string()
+                };
+                scan_dirs.push((
+                    DeployScope::Global,
+                    resolved.skills_dir.clone(),
+                    label,
+                    "primary",
+                ));
+            }
+        }
+        for extra in resolve_takeover_additional_global_dirs(user_home, &g.effective_tools) {
+            if seen_dirs.insert(extra.skills_dir.clone()) {
+                scan_dirs.push((
+                    DeployScope::Global,
+                    extra.skills_dir,
+                    extra.label,
+                    "additional_scan_dir",
+                ));
+            }
+        }
+    }
+
+    if let Some(ref p) = plan.project {
+        for resolved in &p.targets {
+            if seen_dirs.insert(resolved.skills_dir.clone()) {
+                let label = if resolved.is_shared {
+                    "agents-shared".to_string()
+                } else {
+                    resolved.primary_tool.as_str().to_string()
+                };
+                scan_dirs.push((
+                    DeployScope::Project,
+                    resolved.skills_dir.clone(),
+                    label,
+                    "primary",
+                ));
+            }
+        }
+    }
+
+    let mut legacy_skills_manager_paths: Vec<String> = Vec::new();
+
+    // Also inspect planned same-name writes so legacy `.skills-manager` symlinks replaced in-place
+    // still surface the dual-manager conflict warning.
+    for w in all_writes {
+        if let Ok(TargetState::ForeignLink { target }) =
+            inspect_target_state(&w.target_path, w.expected_source.as_deref())
+        {
+            if target.to_string_lossy().contains(".skills-manager") {
+                legacy_skills_manager_paths.push(w.target_path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let mut planned = Vec::new();
+
+    for (scope, skills_dir, label, source_dir_role) in scan_dirs {
+        let entries_iter = match fs::read_dir(&skills_dir) {
+            Ok(iter) => iter,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+
+        let mut dir_entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries_iter {
+            let entry = entry?;
+            let entry_name = entry.file_name().to_string_lossy().into_owned();
+            dir_entries.push((entry_name, entry.path()));
+        }
+        dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let skip_set = skip_names_by_dir.get(&skills_dir);
+        for (entry_name, entry_path) in dir_entries {
+            // Strictly immune: never touch dot-prefixed hidden/system entries (e.g. `.system`,
+            // `.DS_Store`, `.git`, `.skillscene-managed.json`, `.skillscene-tmp-*`).
+            if entry_name.starts_with('.') {
+                continue;
+            }
+            if skip_set.is_some_and(|set| set.contains(&entry_name)) {
+                continue;
+            }
+
+            let meta = fs::symlink_metadata(&entry_path)?;
+            let (kind, symlink_target) = if meta.file_type().is_symlink() {
+                let target_str = fs::read_link(&entry_path)?.to_string_lossy().into_owned();
+                if target_str.contains(".skills-manager") {
+                    legacy_skills_manager_paths
+                        .push(entry_path.to_string_lossy().into_owned());
+                }
+                ("symlink", Some(target_str))
+            } else if meta.is_dir() {
+                ("directory", None)
+            } else {
+                ("file", None)
+            };
+
+            planned.push(PreparedTakeoverRemoval {
+                scope,
+                skills_dir: skills_dir.clone(),
+                label: label.clone(),
+                source_dir_role,
+                path: entry_path,
+                entry_name,
+                kind,
+                symlink_target,
+            });
+        }
+    }
+
+    if !legacy_skills_manager_paths.is_empty() {
+        warnings.push(format!(
+            "Detected {} legacy `.skills-manager` symlink(s) (e.g. '{}'). Disable or uninstall legacy `skills-manager` auto-sync to avoid dual-manager conflicts.",
+            legacy_skills_manager_paths.len(),
+            legacy_skills_manager_paths[0]
+        ));
+        next_actions.push(
+            "Disable or uninstall legacy `skills-manager` so it does not recreate conflicting symlinks."
+                .to_string(),
+        );
+    }
+
+    Ok(planned)
 }
 
 fn detect_write_action(write: &PreparedWrite<'_>) -> Result<String> {
@@ -692,6 +880,20 @@ pub fn compile(
         all_stale.extend(s);
     }
 
+    // Plan Takeover mode unmanaged/legacy cleanup (if requested and not in `--check` mode)
+    let takeover_plans = if opts.takeover && !opts.check {
+        plan_takeover_removals(
+            &plan,
+            &opts.user_home,
+            &all_writes,
+            &all_stale,
+            &mut warnings,
+            &mut next_actions,
+        )?
+    } else {
+        Vec::new()
+    };
+
     // ---- Pre-flight gates (enforce BEFORE any on-disk mutation for full atomicity) ----
     let mut shared_warnings_emitted = BTreeSet::new();
     for w in &all_writes {
@@ -741,6 +943,29 @@ pub fn compile(
         if mutating {
             let expected_src = expected_src_for_deployment(paths, &stale.record);
             verify_replace_policy(&stale.target_path, expected_src.as_deref(), &stale.policy)?;
+        }
+    }
+
+    for item in &takeover_plans {
+        if let Some(impact) = check_shared_dir_impact(
+            &item.skills_dir,
+            item.scope,
+            Some(&item.entry_name),
+            db,
+            mutating,
+            opts.shared,
+        )? {
+            if !opts.shared && shared_warnings_emitted.insert(impact.shared_dir.clone()) {
+                warnings.push(format!(
+                    "Takeover cleanup in shared directory '{}' affects tools [{}]; pass --shared when applying",
+                    impact.shared_dir,
+                    impact.affected_tools.join(", ")
+                ));
+                next_actions.push(
+                    "Re-run with `--shared` after confirming takeover impact on all affected host tools."
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -868,6 +1093,7 @@ pub fn compile(
             snapshot_id: None,
             actions,
             removed: Vec::new(),
+            takeover_removed: Vec::new(),
             drift,
             agents_md_changes: agents_md_preview,
             git_exclude: git_exclude_res,
@@ -918,6 +1144,17 @@ pub fn compile(
                 kept_copy: None,
             })
             .collect();
+        let takeover_removed: Vec<TakeoverAction> = takeover_plans
+            .iter()
+            .map(|item| TakeoverAction {
+                path: item.path.clone(),
+                entry_name: item.entry_name.clone(),
+                kind: item.kind.to_string(),
+                symlink_target: item.symlink_target.clone(),
+                backup_path: None,
+                source_dir_role: item.source_dir_role.to_string(),
+            })
+            .collect();
 
         let git_exclude_res = if let Some(ref p) = plan.project {
             if let Some(ref proj_root) = p.project_root {
@@ -943,6 +1180,7 @@ pub fn compile(
             snapshot_id: None,
             actions,
             removed,
+            takeover_removed,
             drift: Vec::new(),
             agents_md_changes: agents_md_preview,
             git_exclude: git_exclude_res,
@@ -958,11 +1196,18 @@ pub fn compile(
     }
 
     // ---- Real mutating compile: take lightweight pre-compile snapshot first ----
-    let snap = create_snapshot(
+    let takeover_batch_dir = opts
+        .takeover
+        .then(|| format!("takeover-{}", Utc::now().format("%Y%m%dT%H%M%SZ")));
+    let mut snap = create_snapshot(
         paths,
         db,
         CreateSnapshotRequest {
-            reason: format!("pre-compile:{}", opts.scope.as_str()),
+            reason: if opts.takeover {
+                format!("pre-compile:takeover:{}", opts.scope.as_str())
+            } else {
+                format!("pre-compile:{}", opts.scope.as_str())
+            },
             scope: opts.scope.as_str().to_string(),
             project_root: plan
                 .project
@@ -977,14 +1222,27 @@ pub fn compile(
     let now = Utc::now().to_rfc3339();
 
     for w in all_writes {
+        let backup_label = if w.resolved.is_shared {
+            "agents-shared"
+        } else {
+            w.resolved.primary_tool.as_str()
+        };
+        let backup_target = match takeover_batch_dir.as_deref() {
+            Some(batch_dir) => BackupTarget::TakeoverBatch {
+                batch_dir,
+                label: backup_label,
+            },
+            None => BackupTarget::Standard(w.resolved.primary_tool.as_str()),
+        };
+
         let outcome = match w.tier {
             ArtifactTier::Tier0 => {
                 let direct = w.direct_skill.expect("tier0 must carry direct_skill");
-                sync_skill_dir(
+                sync_skill_dir_with_backup(
                     paths,
                     direct.source.dir(),
                     &w.target_path,
-                    w.resolved.primary_tool.as_str(),
+                    backup_target,
                     w.mode,
                     &w.policy,
                 )?
@@ -1006,11 +1264,11 @@ pub fn compile(
                     let mut staging =
                         SamePartitionStaging::create_beside(&w.target_path, "tier0-stub")?;
                     materialize_tier0_stub_into(staging.path(), stub)?;
-                    commit_staged_dir(
+                    commit_staged_dir_with_backup(
                         paths,
                         &mut staging,
                         &w.target_path,
-                        w.resolved.primary_tool.as_str(),
+                        backup_target,
                         &w.policy,
                     )?
                 }
@@ -1040,11 +1298,11 @@ pub fn compile(
                         rewrite_target,
                         &w.budget_guard,
                     )?;
-                    commit_staged_dir(
+                    commit_staged_dir_with_backup(
                         paths,
                         &mut staging,
                         &w.target_path,
-                        w.resolved.primary_tool.as_str(),
+                        backup_target,
                         &w.policy,
                     )?
                 }
@@ -1098,8 +1356,7 @@ pub fn compile(
     // Remove stale deployments grouped by physical path so multi-tool shared removals
     // release all stale owners in the batch before checking remaining refcount.
     let mut removed = Vec::new();
-    let mut stale_groups: std::collections::BTreeMap<ArtifactGroupKey, Vec<PreparedStaleRemoval>> =
-        std::collections::BTreeMap::new();
+    let mut stale_groups: BTreeMap<ArtifactGroupKey, Vec<PreparedStaleRemoval>> = BTreeMap::new();
     for stale in all_stale {
         let key = (
             stale.scope.as_str().to_string(),
@@ -1156,11 +1413,19 @@ pub fn compile(
             continue;
         }
 
-        let rem_outcome = remove_deployed_artifact(
+        let stale_backup_target = match takeover_batch_dir.as_deref() {
+            Some(batch_dir) => BackupTarget::TakeoverBatch {
+                batch_dir,
+                label: owner_tools[0].as_str(),
+            },
+            None => BackupTarget::Standard(owner_tools[0].as_str()),
+        };
+
+        let rem_outcome = remove_deployed_artifact_with_backup(
             paths,
             &target_path,
             expected_src.as_deref(),
-            owner_tools[0].as_str(),
+            stale_backup_target,
             &policy,
             false,
         )?;
@@ -1179,6 +1444,40 @@ pub fn compile(
             content_sha256,
             kept_copy: rem_outcome.kept_copy,
         });
+    }
+
+    // Execute Takeover cleanup (backing up real dirs/files before removal, unlinking symlinks)
+    let mut takeover_removed = Vec::new();
+    if let Some(ref batch_dir) = takeover_batch_dir {
+        for item in takeover_plans {
+            let outcome =
+                remove_takeover_entry(paths, batch_dir, &item.label, &item.path, false)?;
+            let backup_path = outcome.kept_copy.as_ref().map(|kc| kc.backup_path.clone());
+            if let Some(kc) = outcome.kept_copy {
+                kept_copies.push(kc);
+            }
+            takeover_removed.push(TakeoverAction {
+                path: item.path,
+                entry_name: item.entry_name,
+                kind: outcome.kind.to_string(),
+                symlink_target: outcome.symlink_target,
+                backup_path,
+                source_dir_role: item.source_dir_role.to_string(),
+            });
+        }
+    }
+
+    // Persist any collected conflict/takeover backups back into the pre-compile snapshot
+    // (both SQLite `snapshots.kept_copies_json` and `<home>/snapshots/<id>.json`).
+    if !kept_copies.is_empty() {
+        snap.kept_copies = kept_copies.clone();
+        let kept_json = serde_json::to_string(&snap.kept_copies)?;
+        db.conn().execute(
+            "UPDATE snapshots SET kept_copies_json = ?1 WHERE id = ?2",
+            rusqlite::params![kept_json, snap.id],
+        )?;
+        let snap_file = paths.snapshots_dir().join(format!("{}.json", snap.id));
+        fs::write(snap_file, serde_json::to_string_pretty(&snap)?)?;
     }
 
     // Apply project AGENTS.md, .git/info/exclude, and skillscene.lock
@@ -1238,6 +1537,7 @@ pub fn compile(
         snapshot_id: Some(snap.id),
         actions,
         removed,
+        takeover_removed,
         drift: Vec::new(),
         agents_md_changes,
         git_exclude: git_exclude_res,
@@ -1736,6 +2036,7 @@ direct:
             shared: false,
             allow_downgrade: false,
             write_lockfile: true,
+            takeover: false,
         };
 
         // 1. Dry-run succeeds without touching disk and warns about --shared
@@ -1972,6 +2273,7 @@ direct:
                 shared: true,
                 allow_downgrade: false,
                 write_lockfile: false,
+                takeover: false,
             },
         )
         .unwrap();
@@ -2044,6 +2346,7 @@ scenes:
                 shared: false,
                 allow_downgrade: false,
                 write_lockfile: false,
+                takeover: false,
             },
         )
         .unwrap();
@@ -2101,6 +2404,7 @@ scenes: {}
                 shared: false,
                 allow_downgrade: false,
                 write_lockfile: false,
+                takeover: false,
             },
         )
         .unwrap();
@@ -2149,6 +2453,7 @@ scenes: {}
                 shared: false,
                 allow_downgrade: false,
                 write_lockfile: false,
+                takeover: false,
             },
         )
         .unwrap();
@@ -2208,6 +2513,7 @@ direct:
                 shared: true,
                 allow_downgrade: false,
                 write_lockfile: false,
+                takeover: false,
             },
         )
         .unwrap();
@@ -2356,6 +2662,7 @@ direct:
                 shared: true,
                 allow_downgrade: false,
                 write_lockfile: true,
+                takeover: false,
             },
         )
         .unwrap();
@@ -2434,6 +2741,7 @@ direct:
                 shared: true,
                 allow_downgrade: false,
                 write_lockfile: false,
+                takeover: false,
             },
         )
         .unwrap();
@@ -2457,5 +2765,468 @@ direct:
         assert!(cleaned.retained_shared.is_empty());
         assert!(!repo.join(".agents/skills/playwright-runner").exists());
         assert!(!repo.join(".claude/skills/playwright-runner").exists());
+    }
+
+    fn create_test_dir_symlink(src: &Path, dst: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(src, dst).unwrap();
+        }
+    }
+
+    #[test]
+    fn takeover_dry_run_previews_removals_and_warnings_without_modifying_disk() {
+        let tmp = TempDir::new().unwrap();
+        let user_home = tmp.path().join("fake-home");
+        let ss_home = user_home.join(".skillscene");
+        fs::create_dir_all(&user_home).unwrap();
+
+        let paths = SkillScenePaths::from_home(&ss_home);
+        paths.ensure_layout().unwrap();
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        seed_store_skill(&paths, "git-workflow", false, None);
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [codex]
+direct:
+  - id: git-workflow
+scenes: {}
+"#,
+        )
+        .unwrap();
+
+        // Populate ~/.codex/skills with `.system`, legacy `.skills-manager` symlink, and unmanaged dir
+        let codex_skills = user_home.join(".codex/skills");
+        fs::create_dir_all(codex_skills.join(".system/core")).unwrap();
+        fs::write(codex_skills.join(".system/core/SKILL.md"), "system builtin").unwrap();
+
+        let legacy_store = user_home.join(".skills-manager/skills");
+        fs::create_dir_all(legacy_store.join("old-codex")).unwrap();
+        fs::create_dir_all(legacy_store.join("old-shared")).unwrap();
+        create_test_dir_symlink(
+            &legacy_store.join("old-codex"),
+            &codex_skills.join("old-codex"),
+        );
+
+        fs::create_dir_all(codex_skills.join("manual-skill")).unwrap();
+        fs::write(codex_skills.join("manual-skill/SKILL.md"), "manual").unwrap();
+
+        // Populate ~/.agents/skills (additional scan dir for Codex) with legacy symlink + stray file
+        let agents_skills = user_home.join(".agents/skills");
+        fs::create_dir_all(&agents_skills).unwrap();
+        create_test_dir_symlink(
+            &legacy_store.join("old-shared"),
+            &agents_skills.join("old-shared"),
+        );
+        fs::write(agents_skills.join("stray.md"), "notes").unwrap();
+
+        // Dry-run with takeover=true and shared=false MUST succeed without mutating disk
+        let dry = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                targets: Some(vec![ToolTarget::Codex]),
+                dry_run: true,
+                takeover: true,
+                shared: false,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(dry.dry_run);
+        assert!(dry.snapshot_id.is_none());
+        assert_eq!(dry.takeover_removed.len(), 4);
+
+        // `.system` must NEVER appear in takeover_removed
+        assert!(!dry
+            .takeover_removed
+            .iter()
+            .any(|t| t.entry_name.starts_with('.')));
+
+        // Primary entries
+        let primary_names: BTreeSet<&str> = dry
+            .takeover_removed
+            .iter()
+            .filter(|t| t.source_dir_role == "primary")
+            .map(|t| t.entry_name.as_str())
+            .collect();
+        assert_eq!(primary_names, BTreeSet::from(["manual-skill", "old-codex"]));
+
+        // Additional scan dir entries (`~/.agents/skills`)
+        let extra_names: BTreeSet<&str> = dry
+            .takeover_removed
+            .iter()
+            .filter(|t| t.source_dir_role == "additional_scan_dir")
+            .map(|t| t.entry_name.as_str())
+            .collect();
+        assert_eq!(extra_names, BTreeSet::from(["old-shared", "stray.md"]));
+
+        // All dry-run items have backup_path == None; symlinks carry symlink_target
+        assert!(dry.takeover_removed.iter().all(|t| t.backup_path.is_none()));
+        let old_shared_action = dry
+            .takeover_removed
+            .iter()
+            .find(|t| t.entry_name == "old-shared")
+            .unwrap();
+        assert_eq!(old_shared_action.kind, "symlink");
+        assert!(old_shared_action
+            .symlink_target
+            .as_deref()
+            .unwrap()
+            .contains(".skills-manager"));
+
+        // Warnings include both `.skills-manager` advice and `--shared` requirement
+        assert!(dry.warnings.iter().any(|w| w.contains(".skills-manager")));
+        assert!(dry.warnings.iter().any(|w| w.contains("--shared")));
+        assert!(dry.next_actions.iter().any(|a| a.contains("--shared")));
+
+        // Zero mutations on disk
+        assert!(!codex_skills.join("git-workflow").exists());
+        assert!(codex_skills.join(".system/core/SKILL.md").is_file());
+        assert!(fs::symlink_metadata(codex_skills.join("old-codex")).is_ok());
+        assert!(codex_skills.join("manual-skill/SKILL.md").is_file());
+        assert!(fs::symlink_metadata(agents_skills.join("old-shared")).is_ok());
+        assert!(agents_skills.join("stray.md").is_file());
+    }
+
+    #[test]
+    fn takeover_with_shared_cleans_codex_and_agents_skills_backs_up_unmanaged_and_preserves_dot_system() {
+        let tmp = TempDir::new().unwrap();
+        let user_home = tmp.path().join("fake-home");
+        let ss_home = user_home.join(".skillscene");
+        fs::create_dir_all(&user_home).unwrap();
+
+        let paths = SkillScenePaths::from_home(&ss_home);
+        paths.ensure_layout().unwrap();
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        seed_store_skill(&paths, "git-workflow", false, None);
+        seed_store_skill(&paths, "rfc-writing", false, None);
+
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [codex]
+direct:
+  - id: git-workflow
+scenes:
+  docs:
+    trigger:
+      mode: explicit
+      description: "RFC writing standards."
+    skills:
+      - id: rfc-writing
+"#,
+        )
+        .unwrap();
+
+        let codex_skills = user_home.join(".codex/skills");
+        let agents_skills = user_home.join(".agents/skills");
+        fs::create_dir_all(codex_skills.join(".system/builtin")).unwrap();
+        fs::write(codex_skills.join(".system/builtin/SKILL.md"), "system").unwrap();
+        fs::write(codex_skills.join(".DS_Store"), "finder").unwrap();
+        fs::create_dir_all(&agents_skills).unwrap();
+
+        // Same-name unmanaged real directory conflict (`git-workflow`) -> backed up & replaced
+        fs::create_dir_all(codex_skills.join("git-workflow")).unwrap();
+        fs::write(
+            codex_skills.join("git-workflow/MY_LOCAL_NOTES.md"),
+            "important notes",
+        )
+        .unwrap();
+
+        // Legacy `.skills-manager` symlinks in both `~/.codex/skills` and `~/.agents/skills`
+        let legacy_store = user_home.join(".skills-manager/skills");
+        fs::create_dir_all(legacy_store.join("legacy-codex")).unwrap();
+        fs::write(legacy_store.join("legacy-codex/SKILL.md"), "legacy 1").unwrap();
+        fs::create_dir_all(legacy_store.join("legacy-agents")).unwrap();
+        fs::write(legacy_store.join("legacy-agents/SKILL.md"), "legacy 2").unwrap();
+
+        create_test_dir_symlink(
+            &legacy_store.join("legacy-codex"),
+            &codex_skills.join("legacy-codex"),
+        );
+        create_test_dir_symlink(
+            &legacy_store.join("legacy-agents"),
+            &agents_skills.join("legacy-agents"),
+        );
+
+        // Unmanaged real directories in both `~/.codex/skills` and `~/.agents/skills`
+        fs::create_dir_all(codex_skills.join("unmanaged-codex-dir")).unwrap();
+        fs::write(
+            codex_skills.join("unmanaged-codex-dir/CUSTOM.md"),
+            "codex user data",
+        )
+        .unwrap();
+        fs::create_dir_all(agents_skills.join("unmanaged-shared-dir")).unwrap();
+        fs::write(
+            agents_skills.join("unmanaged-shared-dir/SHARED.md"),
+            "shared user data",
+        )
+        .unwrap();
+
+        let res = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                targets: Some(vec![ToolTarget::Codex]),
+                takeover: true,
+                shared: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(res.in_sync);
+        let snap_id = res.snapshot_id.as_deref().expect("snapshot created");
+
+        // 1. `.system` and `.DS_Store` are strictly untouched
+        assert_eq!(
+            fs::read_to_string(codex_skills.join(".system/builtin/SKILL.md")).unwrap(),
+            "system"
+        );
+        assert_eq!(
+            fs::read_to_string(codex_skills.join(".DS_Store")).unwrap(),
+            "finder"
+        );
+
+        // 2. Declared artifacts are cleanly deployed
+        assert!(codex_skills.join("git-workflow/SKILL.md").is_file());
+        assert!(codex_skills.join("scene-docs/SKILL.md").is_file());
+
+        // 3. Legacy `.skills-manager` symlinks deleted, pointee store dirs intact, warning emitted
+        assert!(fs::symlink_metadata(codex_skills.join("legacy-codex")).is_err());
+        assert!(fs::symlink_metadata(agents_skills.join("legacy-agents")).is_err());
+        assert!(legacy_store.join("legacy-codex/SKILL.md").is_file());
+        assert!(legacy_store.join("legacy-agents/SKILL.md").is_file());
+        assert!(res.warnings.iter().any(|w| w.contains(".skills-manager")));
+
+        // 4. Unmanaged directories deleted from host dirs AND backed up under kept-copies/takeover-...
+        assert!(!codex_skills.join("unmanaged-codex-dir").exists());
+        assert!(!agents_skills.join("unmanaged-shared-dir").exists());
+        assert_eq!(res.takeover_removed.len(), 4);
+
+        let codex_dir_action = res
+            .takeover_removed
+            .iter()
+            .find(|t| t.entry_name == "unmanaged-codex-dir")
+            .unwrap();
+        assert_eq!(codex_dir_action.kind, "directory");
+        assert_eq!(codex_dir_action.source_dir_role, "primary");
+        let codex_backup = PathBuf::from(codex_dir_action.backup_path.as_deref().unwrap());
+        assert!(codex_backup.to_string_lossy().contains("takeover-"));
+        assert_eq!(
+            fs::read_to_string(codex_backup.join("CUSTOM.md")).unwrap(),
+            "codex user data"
+        );
+
+        let shared_dir_action = res
+            .takeover_removed
+            .iter()
+            .find(|t| t.entry_name == "unmanaged-shared-dir")
+            .unwrap();
+        assert_eq!(shared_dir_action.kind, "directory");
+        assert_eq!(shared_dir_action.source_dir_role, "additional_scan_dir");
+        let shared_backup = PathBuf::from(shared_dir_action.backup_path.as_deref().unwrap());
+        assert!(shared_backup.to_string_lossy().contains("takeover-"));
+        assert_eq!(
+            fs::read_to_string(shared_backup.join("SHARED.md")).unwrap(),
+            "shared user data"
+        );
+
+        // 5. Same-name conflict (`git-workflow`) was ALSO backed up to kept-copies/takeover-.../codex/git-workflow
+        let conflict_backup = res
+            .kept_copies
+            .iter()
+            .find(|kc| kc.original_path.ends_with("git-workflow"))
+            .expect("same-name conflict must be backed up");
+        assert!(conflict_backup.backup_path.contains("takeover-"));
+        assert_eq!(
+            fs::read_to_string(Path::new(&conflict_backup.backup_path).join("MY_LOCAL_NOTES.md"))
+                .unwrap(),
+            "important notes"
+        );
+
+        // 6. Pre-compile snapshot (both SQLite DB and JSON file) records all 3 kept_copies
+        assert_eq!(res.kept_copies.len(), 3);
+        let snap = crate::store::get_snapshot(&db, snap_id).unwrap();
+        assert_eq!(snap.kept_copies.len(), 3);
+        let snap_json: crate::store::SnapshotRecord = serde_json::from_str(
+            &fs::read_to_string(paths.snapshots_dir().join(format!("{snap_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snap_json.kept_copies.len(), 3);
+    }
+
+    #[test]
+    fn takeover_targeting_shared_agents_skills_without_shared_flag_returns_e_shared_dir_impact() {
+        let tmp = TempDir::new().unwrap();
+        let user_home = tmp.path().join("fake-home");
+        let ss_home = user_home.join(".skillscene");
+        fs::create_dir_all(&user_home).unwrap();
+
+        let paths = SkillScenePaths::from_home(&ss_home);
+        paths.ensure_layout().unwrap();
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        seed_store_skill(&paths, "git-workflow", false, None);
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [codex]
+direct:
+  - id: git-workflow
+scenes: {}
+"#,
+        )
+        .unwrap();
+
+        let codex_skills = user_home.join(".codex/skills");
+        let agents_skills = user_home.join(".agents/skills");
+        fs::create_dir_all(codex_skills.join(".system")).unwrap();
+        fs::write(codex_skills.join(".system/keep.txt"), "keep").unwrap();
+        fs::create_dir_all(codex_skills.join("unmanaged-codex")).unwrap();
+        fs::write(codex_skills.join("unmanaged-codex/SKILL.md"), "unmanaged").unwrap();
+
+        let legacy_src = user_home.join(".skills-manager/skills/legacy-shared");
+        fs::create_dir_all(&legacy_src).unwrap();
+        fs::create_dir_all(&agents_skills).unwrap();
+        create_test_dir_symlink(&legacy_src, &agents_skills.join("legacy-shared"));
+
+        // Mutating takeover without shared=true MUST abort with E_SHARED_DIR_IMPACT before any disk mutation
+        let err = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                targets: Some(vec![ToolTarget::Codex]),
+                takeover: true,
+                shared: false,
+                dry_run: false,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code(), ErrorCode::E_SHARED_DIR_IMPACT);
+        let details = err.details().unwrap();
+        let affected: Vec<&str> = details["affected_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(affected.contains(&"codex"));
+        assert!(affected.contains(&"antigravity"));
+        assert!(affected.contains(&"grok-build"));
+        assert!(affected.contains(&"gemini-cli"));
+
+        // Zero files created or deleted anywhere on disk
+        assert!(!codex_skills.join("git-workflow").exists());
+        assert!(codex_skills.join(".system/keep.txt").is_file());
+        assert!(codex_skills.join("unmanaged-codex/SKILL.md").is_file());
+        assert!(fs::symlink_metadata(agents_skills.join("legacy-shared")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compile_cleans_dangling_managed_tier0_symlinks_after_central_store_removal_without_conflict()
+    {
+        let tmp = TempDir::new().unwrap();
+        let user_home = tmp.path().join("fake-home");
+        let ss_home = user_home.join(".skillscene");
+        fs::create_dir_all(&user_home).unwrap();
+
+        let paths = SkillScenePaths::from_home(&ss_home);
+        paths.ensure_layout().unwrap();
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        seed_store_skill(&paths, "web-del", false, None);
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [claude-code, codex]
+  sync_mode: auto
+direct:
+  - id: web-del
+scenes: {}
+"#,
+        )
+        .unwrap();
+
+        // 1. Deploy global Tier 0 symlinks to Claude Code and Codex
+        let first = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(first.actions.len(), 2);
+        let claude_link = user_home.join(".claude/skills/web-del");
+        let codex_link = user_home.join(".codex/skills/web-del");
+        assert!(fs::symlink_metadata(&claude_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(&codex_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // 2. Simulate `lib remove web-del --prune-refs`: delete store source dir and prune scenes.yaml
+        fs::remove_dir_all(paths.skill_dir("web-del")).unwrap();
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [claude-code, codex]
+  sync_mode: auto
+direct: []
+scenes: {}
+"#,
+        )
+        .unwrap();
+
+        // 3. Re-compile WITHOUT --force must cleanly remove both dangling managed symlinks
+        let second = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                force: false,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(second.in_sync);
+        assert_eq!(second.removed.len(), 2);
+        assert!(fs::symlink_metadata(&claude_link).is_err());
+        assert!(fs::symlink_metadata(&codex_link).is_err());
     }
 }
