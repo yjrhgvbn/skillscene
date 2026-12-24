@@ -225,8 +225,8 @@ pub fn sync_agents_md_anchors(
 
     let block = render_managed_block(scenes, tier2_pool_count)?;
     let block_bytes = block.len();
-    let has_claude = targets.contains(&ToolTarget::ClaudeCode);
-    let has_non_claude = targets.iter().any(|t| *t != ToolTarget::ClaudeCode);
+    let has_claude = targets.iter().any(ToolTarget::is_claude_code);
+    let has_non_claude = targets.iter().any(|t| !t.is_claude_code());
 
     // Determine target anchor files per strategy; NEVER emit AGENTS.override.md.
     let mut planned_rel_paths: Vec<(&'static str, bool)> = Vec::new(); // (rel_path, needs_git_exclude)
@@ -431,7 +431,7 @@ mod tests {
 
         let err = sync_agents_md_anchors(
             tmp.path(),
-            &[ToolTarget::ClaudeCode, ToolTarget::Codex],
+            &[ToolTarget::claude_code(), ToolTarget::codex()],
             GitStrategy::LocalExclude,
             AgentsMdMode::ManagedBlock,
             &sample_scenes(),
@@ -451,7 +451,7 @@ mod tests {
 
         let res = sync_agents_md_anchors(
             tmp.path(),
-            &[ToolTarget::ClaudeCode],
+            &[ToolTarget::claude_code()],
             GitStrategy::LocalExclude,
             AgentsMdMode::ManagedBlock,
             &sample_scenes(),
@@ -475,7 +475,7 @@ mod tests {
 
         let res = sync_agents_md_anchors(
             tmp.path(),
-            &[ToolTarget::ClaudeCode, ToolTarget::Codex],
+            &[ToolTarget::claude_code(), ToolTarget::codex()],
             GitStrategy::RepoCommitted,
             AgentsMdMode::ManagedBlock,
             &sample_scenes(),
@@ -496,7 +496,7 @@ mod tests {
         // Second run is idempotent
         let second = sync_agents_md_anchors(
             tmp.path(),
-            &[ToolTarget::ClaudeCode, ToolTarget::Codex],
+            &[ToolTarget::claude_code(), ToolTarget::codex()],
             GitStrategy::RepoCommitted,
             AgentsMdMode::ManagedBlock,
             &sample_scenes(),
@@ -515,7 +515,7 @@ mod tests {
 
         let res = sync_agents_md_anchors(
             tmp.path(),
-            &[ToolTarget::Codex],
+            &[ToolTarget::codex()],
             GitStrategy::RepoCommitted,
             AgentsMdMode::ManagedBlock,
             &sample_scenes(),
@@ -539,7 +539,7 @@ mod tests {
         .unwrap();
         let res2 = sync_agents_md_anchors(
             tmp2.path(),
-            &[ToolTarget::Codex],
+            &[ToolTarget::codex()],
             GitStrategy::RepoCommitted,
             AgentsMdMode::ManagedBlock,
             &sample_scenes(),

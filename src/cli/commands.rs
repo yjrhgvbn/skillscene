@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::adapters::{DetectedToolInfo, ToolRegistry};
 use crate::cli::{
     parse_tool_targets, BridgeCommand, CleanArgs, CliContext, CommandOutput, CompileArgs,
     DemoteTierArg, FindArgs, LibCommand, LoadArgs, ProjectCommand, PromoteTierArg, SceneCommand,
-    ScopeArg, SingleScopeArg, SnapshotsArgs, UiArgs, UndoArgs,
+    ScopeArg, SingleScopeArg, SnapshotsArgs, ToolsCommand, UiArgs, UndoArgs,
 };
 use crate::compiler::planner::CompileScope;
 use crate::compiler::{
@@ -16,17 +17,17 @@ use crate::compiler::{
 };
 use crate::error::{AppError, ErrorCode, ErrorDetail, Result};
 use crate::schema::{
-    validate_extends_entry, validate_project_skill_ref, validate_scene_id, validate_skill_id,
-    AgentsMdMode, DirectSkillEntry, GitStrategy, GlobalConfig, Lockfile, ProjectConfig,
-    ProjectDirectEntry, ProjectDirectPatch, ProjectScenePatch, RiskLevel, SceneConfig,
-    SceneMountMode, SceneSkillEntry, SceneTrigger, SkillCapability, Tier1CapabilityPolicy,
-    TierRestriction, TriggerMode, SCHEMA_VERSION,
+    validate_custom_tool, validate_extends_entry, validate_project_skill_ref, validate_scene_id,
+    validate_skill_id, AgentsMdMode, CustomToolConfig, DirectSkillEntry, GitStrategy, GlobalConfig,
+    Lockfile, ProjectConfig, ProjectDirectEntry, ProjectDirectPatch, ProjectScenePatch, RiskLevel,
+    SceneConfig, SceneMountMode, SceneSkillEntry, SceneTrigger, SkillCapability,
+    Tier1CapabilityPolicy, TierRestriction, ToolCategory, ToolTarget, TriggerMode, SCHEMA_VERSION,
 };
 use crate::search::{find, load, sync_index, LoadSkillResult};
 use crate::store::{
-    add_skill, adopt_skill, clear_skill_note, create_snapshot, default_tool_roots_for_home,
-    get_skill_note, get_snapshot, hash_directory, is_git_source, latest_snapshot, list_skills,
-    list_snapshots, remove_skill, scan_tools, set_skill_note, trust_skill_verified, untrust_skill,
+    add_skill, adopt_skill, clear_skill_note, create_snapshot, get_skill_note, get_snapshot,
+    hash_directory, is_git_source, latest_snapshot, list_skills, list_snapshots, remove_skill,
+    scan_tools, set_skill_note, tool_roots_for_home, trust_skill_verified, untrust_skill,
     update_skill, AddSkillOptions, BridgeStatus, CreateSnapshotRequest, KeptCopyRef,
     ListSkillsFilter, ProcessLock, SkillRecord, SkillScenePaths, SnapshotRecord, StateDb,
     TrustSkillResult, UntrustSkillResult,
@@ -1305,7 +1306,8 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
     match cmd {
         LibCommand::Scan => {
             let db = open_db(ctx)?;
-            let roots = default_tool_roots_for_home(&ctx.user_home);
+            let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+            let roots = tool_roots_for_home(&ctx.user_home, &global_cfg.custom_tools);
             let report = scan_tools(&ctx.paths, &db, &roots)?;
 
             let mut lines = Vec::new();
@@ -1349,7 +1351,8 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
             let resolved_dir = if candidate_path.is_dir() {
                 candidate_path
             } else {
-                let roots = default_tool_roots_for_home(&ctx.user_home);
+                let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+                let roots = tool_roots_for_home(&ctx.user_home, &global_cfg.custom_tools);
                 let scan = scan_tools(&ctx.paths, &db, &roots)?;
                 let matches: Vec<_> = scan
                     .discovered
@@ -2055,10 +2058,13 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
                 ));
             }
             let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+            let registry = ToolRegistry::with_custom(&global_cfg.custom_tools);
             let resolved_targets = if targets.is_empty() {
                 global_cfg.defaults.targets.clone()
             } else {
-                parse_tool_targets(&targets)?
+                let parsed = parse_tool_targets(&targets)?;
+                registry.validate_targets(&parsed)?;
+                parsed
             };
             let project_name = name.unwrap_or_else(|| {
                 ctx.project_root
@@ -2785,6 +2791,364 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
                 out.meta_skill_promoted
             );
             Ok(CommandOutput::ok(&out, human)?.with_next_actions(next_actions))
+        }
+    }
+}
+
+// ============================================================================
+// `tools` subcommands (57 built-in + custom tools, auto-detection, targets)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolsListOutput {
+    pub total: usize,
+    pub builtin_total: usize,
+    pub custom_total: usize,
+    pub detected_count: usize,
+    pub global_targets: Vec<ToolTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_targets: Option<Vec<ToolTarget>>,
+    pub tools: Vec<DetectedToolInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddCustomToolOutput {
+    pub key: String,
+    pub tool: CustomToolConfig,
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveCustomToolOutput {
+    pub removed: String,
+    pub removed_from_global_targets: bool,
+    pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetTargetsOutput {
+    pub scope: String,
+    pub previous_targets: Vec<ToolTarget>,
+    pub targets: Vec<ToolTarget>,
+    pub snapshot_id: String,
+}
+
+/// Lists built-in and custom AI tools with local detection metadata (shared by CLI & Web UI).
+pub fn list_tools_impl(
+    ctx: &CliContext,
+    category: Option<ToolCategory>,
+    detected_only: bool,
+) -> Result<ToolsListOutput> {
+    let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    let project_targets = if ctx.project_root.join(".skillscene.yaml").is_file() {
+        ProjectConfig::load_with_local(&ctx.project_root)
+            .ok()
+            .map(|loaded| loaded.config.targets)
+    } else {
+        None
+    };
+
+    let registry = ToolRegistry::with_custom(&global_cfg.custom_tools);
+    let all_with_detection = registry.list_with_detection(&ctx.user_home, None, false);
+    let detected_count = all_with_detection.iter().filter(|t| t.detected).count();
+    let tools = registry.list_with_detection(&ctx.user_home, category, detected_only);
+
+    Ok(ToolsListOutput {
+        total: tools.len(),
+        builtin_total: ToolRegistry::builtin_count(),
+        custom_total: global_cfg.custom_tools.len(),
+        detected_count,
+        global_targets: global_cfg.defaults.targets,
+        project_targets,
+        tools,
+    })
+}
+
+/// Registers (or updates) a user-defined custom AI tool in `scenes.yaml` with pre-change snapshot.
+pub fn add_custom_tool_impl(
+    ctx: &CliContext,
+    raw_key: &str,
+    cfg: CustomToolConfig,
+) -> Result<AddCustomToolOutput> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+
+    let target = ToolTarget::parse(raw_key)?;
+    let key = target.as_str().to_string();
+    if ToolRegistry::is_builtin_key(&key) {
+        return Err(AppError::with_hint(
+            ErrorCode::E_INVALID_CONFIG,
+            format!(
+                "Cannot register custom tool '{}': key collides with a built-in AI tool",
+                key
+            ),
+            "Choose a distinct custom key (e.g. `my-agent`).",
+        ));
+    }
+    validate_custom_tool(&key, &cfg)?;
+
+    let mut global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    let snapshot_id = take_config_snapshot(ctx, &db, "pre-tools-add-custom", "global", false)?;
+    global_cfg.custom_tools.insert(key.clone(), cfg.clone());
+    global_cfg.save(&ctx.paths.scenes_yaml())?;
+
+    Ok(AddCustomToolOutput {
+        key,
+        tool: cfg,
+        snapshot_id,
+    })
+}
+
+/// Removes a user-defined custom AI tool from `scenes.yaml` with pre-change snapshot.
+pub fn remove_custom_tool_impl(
+    ctx: &CliContext,
+    raw_key: &str,
+) -> Result<(RemoveCustomToolOutput, Vec<String>)> {
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+
+    let target = ToolTarget::parse(raw_key)?;
+    let key = target.as_str().to_string();
+    let mut global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    if !global_cfg.custom_tools.contains_key(&key) {
+        return Err(AppError::not_found(format!(
+            "Custom tool '{}' is not registered in {}",
+            key,
+            ctx.paths.scenes_yaml().display()
+        )));
+    }
+
+    let was_in_targets = global_cfg.defaults.targets.contains(&target);
+    if was_in_targets && global_cfg.defaults.targets.len() == 1 {
+        return Err(AppError::with_hint(
+            ErrorCode::E_INVALID_CONFIG,
+            format!(
+                "Cannot remove custom tool '{}' because it is the only active target in defaults.targets",
+                key
+            ),
+            "Run `skillscene tools set-targets <other-tool>` first before removing this custom tool.",
+        ));
+    }
+
+    let snapshot_id = take_config_snapshot(ctx, &db, "pre-tools-remove-custom", "global", false)?;
+    global_cfg.custom_tools.remove(&key);
+    if was_in_targets {
+        global_cfg.defaults.targets.retain(|t| t != &target);
+    }
+    global_cfg.save(&ctx.paths.scenes_yaml())?;
+
+    let mut warnings = Vec::new();
+    let proj_yaml = ctx.project_root.join(".skillscene.yaml");
+    if proj_yaml.is_file() {
+        if let Ok(proj_cfg) = ProjectConfig::load(&proj_yaml) {
+            if proj_cfg.targets.contains(&target) {
+                warnings.push(format!(
+                    "Project '{}' still lists '{}' in .skillscene.yaml targets; update it with `skillscene tools set-targets ... --scope project`.",
+                    proj_cfg.project, key
+                ));
+            }
+        }
+    }
+
+    Ok((
+        RemoveCustomToolOutput {
+            removed: key,
+            removed_from_global_targets: was_in_targets,
+            snapshot_id,
+        },
+        warnings,
+    ))
+}
+
+/// Updates active target tools in global `scenes.yaml` or project `.skillscene.yaml`.
+pub fn set_targets_impl(
+    ctx: &CliContext,
+    targets: &[ToolTarget],
+    scope: SingleScopeArg,
+) -> Result<SetTargetsOutput> {
+    if targets.is_empty() {
+        return Err(AppError::invalid_config(
+            "At least one target tool must be specified",
+        ));
+    }
+
+    let _lock = acquire_write_lock(ctx)?;
+    let db = open_db(ctx)?;
+
+    let mut global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+    let registry = ToolRegistry::with_custom(&global_cfg.custom_tools);
+
+    let mut deduped = Vec::new();
+    for t in targets {
+        registry.require(t)?;
+        if !deduped.contains(t) {
+            deduped.push(t.clone());
+        }
+    }
+
+    match scope {
+        SingleScopeArg::Global => {
+            let previous_targets = global_cfg.defaults.targets.clone();
+            let snapshot_id = take_config_snapshot(
+                ctx,
+                &db,
+                "pre-tools-set-targets:global",
+                "global",
+                false,
+            )?;
+            global_cfg.defaults.targets = deduped.clone();
+            global_cfg.save(&ctx.paths.scenes_yaml())?;
+            Ok(SetTargetsOutput {
+                scope: "global".to_string(),
+                previous_targets,
+                targets: deduped,
+                snapshot_id,
+            })
+        }
+        SingleScopeArg::Project => {
+            let proj_path = ctx.project_root.join(".skillscene.yaml");
+            let mut proj_cfg = ProjectConfig::load(&proj_path)?;
+            let previous_targets = proj_cfg.targets.clone();
+            let snapshot_id = take_config_snapshot(
+                ctx,
+                &db,
+                "pre-tools-set-targets:project",
+                "project",
+                true,
+            )?;
+            proj_cfg.targets = deduped.clone();
+            proj_cfg.save(&proj_path)?;
+            Ok(SetTargetsOutput {
+                scope: "project".to_string(),
+                previous_targets,
+                targets: deduped,
+                snapshot_id,
+            })
+        }
+    }
+}
+
+pub fn handle_tools(ctx: &CliContext, cmd: ToolsCommand) -> Result<CommandOutput> {
+    match cmd {
+        ToolsCommand::List { detected, category } => {
+            let out = list_tools_impl(ctx, category.map(Into::into), detected)?;
+            let active_global: BTreeSet<&str> =
+                out.global_targets.iter().map(ToolTarget::as_str).collect();
+            let mut lines = vec![format!(
+                "AI tools: {} shown ({} built-in, {} custom, {} detected on this machine)",
+                out.total, out.builtin_total, out.custom_total, out.detected_count
+            )];
+            for item in &out.tools {
+                let mut flags = Vec::new();
+                if item.detected {
+                    flags.push("detected");
+                }
+                if active_global.contains(item.key.as_str()) {
+                    flags.push("active");
+                }
+                if !item.supports_symlink {
+                    flags.push("copy-only");
+                }
+                if item.is_custom {
+                    flags.push("custom");
+                }
+                let tag = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", flags.join(", "))
+                };
+                lines.push(format!(
+                    "  - {:20} {:18} ({:9}) global={}{}",
+                    item.key,
+                    item.display_name,
+                    item.category.as_str(),
+                    item.global_skills_dir,
+                    tag
+                ));
+            }
+            CommandOutput::ok(&out, lines.join("\n"))
+        }
+        ToolsCommand::Detect => {
+            let out = list_tools_impl(ctx, None, true)?;
+            let mut lines = vec![format!(
+                "Detected {} AI tool(s) under {} ({} built-in + {} custom registered):",
+                out.total,
+                ctx.user_home.display(),
+                out.builtin_total,
+                out.custom_total
+            )];
+            for item in &out.tools {
+                let det = item
+                    .detected_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "  - {:20} {:18} ({}) via {} -> {}",
+                    item.key,
+                    item.display_name,
+                    item.category.as_str(),
+                    det,
+                    item.resolved_global_skills_dir.display()
+                ));
+            }
+            let mut next_actions = Vec::new();
+            if !out.tools.is_empty() {
+                let keys: Vec<&str> = out.tools.iter().map(|t| t.key.as_str()).collect();
+                next_actions.push(format!("skillscene tools set-targets {}", keys.join(" ")));
+            }
+            Ok(CommandOutput::ok(&out, lines.join("\n"))?.with_next_actions(next_actions))
+        }
+        ToolsCommand::AddCustom {
+            key,
+            display_name,
+            global_dir,
+            project_dir,
+            category,
+            no_symlink,
+        } => {
+            let cfg = CustomToolConfig {
+                display_name,
+                global_skills_dir: global_dir,
+                project_skills_dir: project_dir,
+                category: category.into(),
+                supports_symlink: !no_symlink,
+            };
+            let out = add_custom_tool_impl(ctx, &key, cfg)?;
+            let human = format!(
+                "Registered custom tool '{}' ({}) -> global={} (symlink: {}, snapshot: {})",
+                out.key,
+                out.tool.display_name,
+                out.tool.global_skills_dir,
+                out.tool.supports_symlink,
+                out.snapshot_id
+            );
+            let next = vec![format!(
+                "skillscene tools set-targets {} --scope global",
+                out.key
+            )];
+            Ok(CommandOutput::ok(&out, human)?.with_next_actions(next))
+        }
+        ToolsCommand::RemoveCustom { key } => {
+            let (out, warnings) = remove_custom_tool_impl(ctx, &key)?;
+            let human = format!(
+                "Removed custom tool '{}' (removed_from_global_targets: {}, snapshot: {})",
+                out.removed, out.removed_from_global_targets, out.snapshot_id
+            );
+            Ok(CommandOutput::ok(&out, human)?.with_warnings(warnings))
+        }
+        ToolsCommand::SetTargets { targets, scope } => {
+            let parsed = parse_tool_targets(&targets)?;
+            let out = set_targets_impl(ctx, &parsed, scope)?;
+            let joined: Vec<&str> = out.targets.iter().map(ToolTarget::as_str).collect();
+            let human = format!(
+                "Updated {} target tools -> [{}] (snapshot: {})",
+                out.scope,
+                joined.join(", "),
+                out.snapshot_id
+            );
+            let next = vec![format!("skillscene compile --scope {} --dry-run", out.scope)];
+            Ok(CommandOutput::ok(&out, human)?.with_next_actions(next))
         }
     }
 }

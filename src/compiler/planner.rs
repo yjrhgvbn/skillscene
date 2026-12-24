@@ -4,15 +4,13 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::{
-    resolve_global_write_targets, resolve_project_write_targets, DeployScope, ResolvedTargetDir,
-};
+use crate::adapters::{DeployScope, ResolvedTargetDir, ToolRegistry};
 use crate::error::{AppError, ErrorCode, Result};
 use crate::schema::{
     is_claude_reserved_name, scan_skill_dir, validate_extends_entry, validate_skill_id,
-    AgentsMdMode, BudgetGuard, GitStrategy, GlobalConfig, LockedSkill, Lockfile, ProjectConfig,
-    SceneConfig, SceneMountMode, SceneTrigger, SkillAnalysis, SkillCapability, SyncMode,
-    Tier1CapabilityPolicy, ToolTarget, TriggerMode, CLAUDE_COMBINED_DESC_LIMIT_CHARS,
+    AgentsMdMode, BudgetGuard, CustomToolConfig, GitStrategy, GlobalConfig, LockedSkill, Lockfile,
+    ProjectConfig, SceneConfig, SceneMountMode, SceneTrigger, SkillAnalysis, SkillCapability,
+    SyncMode, Tier1CapabilityPolicy, ToolTarget, TriggerMode, CLAUDE_COMBINED_DESC_LIMIT_CHARS,
 };
 use crate::store::{hash_directory, SkillRecord, SkillScenePaths, StateDb};
 
@@ -201,6 +199,8 @@ pub struct CompilePlan {
     pub global: Option<ScopePlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ScopePlan>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_tools: BTreeMap<String, CustomToolConfig>,
     pub warnings: Vec<String>,
     pub next_actions: Vec<String>,
     pub lockfile_entries: BTreeMap<String, LockedSkill>,
@@ -286,7 +286,7 @@ fn claude_when_to_use_len(analysis: &SkillAnalysis) -> usize {
 }
 
 fn check_claude_reserved_direct(name: &str, targets: &[ToolTarget]) -> Result<()> {
-    if targets.contains(&ToolTarget::ClaudeCode) && is_claude_reserved_name(name) {
+    if targets.iter().any(ToolTarget::is_claude_code) && is_claude_reserved_name(name) {
         return Err(AppError::with_hint(
             ErrorCode::E_INVALID_CONFIG,
             format!(
@@ -307,7 +307,7 @@ fn check_direct_budgets(
 ) -> Result<()> {
     check_claude_reserved_direct(&skill.artifact_name, targets)?;
 
-    if targets.contains(&ToolTarget::ClaudeCode) {
+    if targets.iter().any(ToolTarget::is_claude_code) {
         let combined = skill.analysis.description_chars + claude_when_to_use_len(&skill.analysis);
         if combined > CLAUDE_COMBINED_DESC_LIMIT_CHARS {
             return Err(AppError::budget_exceeded(
@@ -327,7 +327,7 @@ fn check_direct_budgets(
         ));
     }
 
-    if targets.contains(&ToolTarget::Codex)
+    if targets.iter().any(ToolTarget::is_codex)
         && skill.analysis.description_bytes > budget_guard.codex_desc_warn_bytes
     {
         warnings.push(format!(
@@ -366,7 +366,7 @@ fn check_scene_budgets(
         ));
     }
 
-    if targets.contains(&ToolTarget::ClaudeCode) && desc_chars > CLAUDE_COMBINED_DESC_LIMIT_CHARS {
+    if targets.iter().any(ToolTarget::is_claude_code) && desc_chars > CLAUDE_COMBINED_DESC_LIMIT_CHARS {
         return Err(AppError::budget_exceeded(
             format!(
                 "Scene '{}' description is {} chars, exceeding Claude Code combined cap ({})",
@@ -749,9 +749,9 @@ fn filter_targets(configured: &[ToolTarget], filter: Option<&[ToolTarget]>) -> R
         None | Some([]) => Ok(configured.to_vec()),
         Some(f) => {
             let mut out = Vec::new();
-            for &t in f {
-                if !out.contains(&t) {
-                    out.push(t);
+            for t in f {
+                if !out.contains(t) {
+                    out.push(t.clone());
                 }
             }
             Ok(out)
@@ -767,6 +767,7 @@ pub fn build_compile_plan(
     req: &PlanRequest<'_>,
 ) -> Result<CompilePlan> {
     let global_cfg = GlobalConfig::load_or_default(&paths.scenes_yaml())?;
+    let registry = ToolRegistry::with_custom(&global_cfg.custom_tools);
     let mut warnings = global_cfg.validate()?;
     let mut next_actions = Vec::new();
     let mut lockfile_entries = BTreeMap::new();
@@ -774,7 +775,8 @@ pub fn build_compile_plan(
     // ---- Global scope plan ----
     let global_plan = if req.scope.includes_global() {
         let effective_tools = filter_targets(&global_cfg.defaults.targets, req.target_filter)?;
-        let targets = resolve_global_write_targets(req.user_home, &effective_tools);
+        registry.validate_targets(&effective_tools)?;
+        let targets = registry.resolve_global_write_targets(req.user_home, &effective_tools)?;
         let budget_guard = global_cfg.defaults.budget_guard.clone();
 
         let mut direct_skills = Vec::new();
@@ -890,7 +892,19 @@ pub fn build_compile_plan(
             warnings.extend(loaded.warnings);
             let proj_cfg = loaded.config;
             let effective_tools = filter_targets(&proj_cfg.targets, req.target_filter)?;
-            let targets = resolve_project_write_targets(&project_root, &effective_tools);
+            registry.validate_targets(&effective_tools)?;
+            for tool in &effective_tools {
+                if registry
+                    .get(tool)
+                    .is_some_and(|spec| spec.project_skills_dir.is_none())
+                {
+                    warnings.push(format!(
+                        "Custom tool '{}' has no project_skills_dir configured; skipped for project scope",
+                        tool.as_str()
+                    ));
+                }
+            }
+            let targets = registry.resolve_project_write_targets(&project_root, &effective_tools)?;
             let budget_guard = global_cfg.defaults.budget_guard.clone();
 
             // 1. Resolve `extends: [global:<scene-id>]`
@@ -1114,7 +1128,7 @@ pub fn build_compile_plan(
 
             if proj_cfg.git_strategy == GitStrategy::LocalExclude
                 && proj_cfg.agents_md == AgentsMdMode::ManagedBlock
-                && effective_tools.iter().any(|t| *t != ToolTarget::ClaudeCode)
+                && effective_tools.iter().any(|t| !t.is_claude_code())
             {
                 next_actions.push(
                     "Note: under git_strategy=local-exclude, tracked AGENTS.md files will not be mutated."
@@ -1148,6 +1162,7 @@ pub fn build_compile_plan(
     Ok(CompilePlan {
         global: global_plan,
         project: project_plan,
+        custom_tools: global_cfg.custom_tools,
         warnings,
         next_actions,
         lockfile_entries,

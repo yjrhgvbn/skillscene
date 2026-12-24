@@ -49,6 +49,39 @@ const TOP5_TOOLS = [
 
 const TOOL_DISPLAY_MAP = Object.fromEntries(TOP5_TOOLS.map((t) => [t.key, t.display_name]));
 
+const TOOL_CATEGORY_LABELS = {
+  coding: '编程工具',
+  assistant: '个人助手',
+  custom: '自定义',
+};
+
+const TOOL_SEARCH_ALIASES = {
+  'claude-code': ['claude', 'anthropic'],
+  codex: ['openai', 'codex-cli'],
+  antigravity: ['google', 'agy'],
+  'grok-build': ['cursor', 'grok', 'xai'],
+  'grok-cli': ['grok', 'xai'],
+  'gemini-cli': ['gemini', 'google'],
+  'devin-local': ['windsurf', 'codeium', 'devin'],
+  'github-copilot': ['copilot', 'vscode', 'github'],
+  'mimo-code': ['mimo', 'xiaomi', '小米'],
+  trae: ['bytedance', '字节'],
+  'trae-cn': ['bytedance', '字节', '豆包'],
+  lingma: ['通义', '通义灵码', '阿里', 'alibaba'],
+  qoder: ['阿里', 'alibaba'],
+  'qwen-code': ['通义', '千问', '阿里', 'alibaba'],
+  codebuddy: ['腾讯', 'tencent'],
+  kiro: ['aws', 'amazon'],
+  augment: ['augmentcode'],
+  openclaw: ['lobster', '龙虾'],
+  hermes: ['lobster', '龙虾'],
+  qclaw: ['lobster', '龙虾', '腾讯', 'tencent'],
+  easyclaw: ['lobster', '龙虾'],
+  autoclaw: ['lobster', '龙虾'],
+  workbuddy: ['lobster', '龙虾', '腾讯', 'tencent'],
+  'workbuddy-overseas': ['lobster', '龙虾', '腾讯', 'tencent'],
+};
+
 const CAPABILITY_LABELS = {
   pure_knowledge: '纯文档',
   has_scripts: '含可执行脚本',
@@ -74,6 +107,10 @@ const SNAPSHOT_REASON_LABELS = {
   'pre-direct-demote': '移回暂存前备份',
   'pre-project-set-strategy': '修改项目设置前备份',
   'pre-lib-remove-prune': '删除技能前备份',
+  'pre-tools-add-custom': '添加自定义工具前备份',
+  'pre-tools-remove-custom': '移除自定义工具前备份',
+  'pre-tools-set-targets:global': '更新全局同步目标前备份',
+  'pre-tools-set-targets:project': '更新项目同步目标前备份',
 };
 
 const SCENE_ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -98,6 +135,8 @@ const state = {
   syncStatus: null,
   autoSync: readAutoSyncPref(),
   config: null,
+  toolsCatalog: null,
+  toolsByKey: new Map(),
   libraryRaw: [],
   library: [],
   libSearch: '',
@@ -212,7 +251,26 @@ function clamp(val, min, max) {
 }
 
 function humanizeToolName(key) {
-  return TOOL_DISPLAY_MAP[key] || key || '未知工具';
+  if (!key) return '未知工具';
+  const found = state.toolsByKey.get(key);
+  if (found && found.display_name) return found.display_name;
+  return TOOL_DISPLAY_MAP[key] || key;
+}
+
+function formatToolGlobalDir(rawDir) {
+  const s = String(rawDir || '').trim();
+  if (!s) return '';
+  if (s.startsWith('/') || s.startsWith('~/') || s.startsWith('~\\')) return s;
+  return `~/${s}`;
+}
+
+function slugifyToolKey(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
 }
 
 function humanizeReason(reason) {
@@ -500,13 +558,22 @@ function popOverlay(kind) {
   }
 }
 
-function openModal({ title = '提示', bodyHtml = '', footerHtml = '', wide = false, onOpen = null }) {
+function openModal({
+  title = '提示',
+  bodyHtml = '',
+  footerHtml = '',
+  wide = false,
+  splitFooter = false,
+  onOpen = null,
+}) {
   closeOverflowMenu();
   const backdrop = document.getElementById('modal-backdrop');
   const dialog = document.getElementById('modal-dialog');
+  const footer = document.getElementById('modal-footer');
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = bodyHtml;
-  document.getElementById('modal-footer').innerHTML = footerHtml;
+  footer.innerHTML = footerHtml;
+  footer.classList.toggle('modal-footer--split', Boolean(splitFooter));
   dialog.classList.toggle('modal-dialog--wide', Boolean(wide));
   backdrop.classList.remove('is-hidden');
   pushOverlay('modal', dialog);
@@ -526,7 +593,9 @@ function closeModal() {
   if (backdrop.classList.contains('is-hidden')) return;
   backdrop.classList.add('is-hidden');
   document.getElementById('modal-body').innerHTML = '';
-  document.getElementById('modal-footer').innerHTML = '';
+  const footer = document.getElementById('modal-footer');
+  footer.innerHTML = '';
+  footer.classList.remove('modal-footer--split');
   popOverlay('modal');
 }
 
@@ -1035,10 +1104,114 @@ function syncSegmentedActive(selector, attr, activeValue) {
 // Core Data Loaders
 // ============================================================================
 
+function normalizeToolEntry(raw) {
+  const globalDir = raw.global_skills_dir || raw.global_rel_dir || '';
+  const projectDir =
+    raw.project_skills_dir !== undefined
+      ? raw.project_skills_dir || ''
+      : raw.project_native_rel_dir || '';
+  return {
+    key: String(raw.key || ''),
+    display_name: String(raw.display_name || raw.key || ''),
+    category: String(raw.category || (raw.is_custom ? 'custom' : 'coding')).toLowerCase(),
+    is_custom: Boolean(raw.is_custom),
+    detected: Boolean(raw.detected),
+    detected_path: raw.detected_path || null,
+    global_skills_dir: globalDir,
+    global_display_dir: formatToolGlobalDir(globalDir),
+    project_skills_dir: projectDir,
+    supports_shared_agents_dir: Boolean(raw.supports_shared_agents_dir),
+    supports_symlink: raw.supports_symlink !== false,
+    recursive_scan: Boolean(raw.recursive_scan),
+  };
+}
+
+function rebuildToolsLookup(toolsList) {
+  const map = new Map();
+  for (const item of toolsList) {
+    if (item && item.key) map.set(item.key, item);
+  }
+  state.toolsByKey = map;
+}
+
+function getAllCatalogTools() {
+  if (Array.isArray(state.toolsCatalog?.tools) && state.toolsCatalog.tools.length > 0) {
+    return state.toolsCatalog.tools;
+  }
+  if (Array.isArray(state.config?.available_tools) && state.config.available_tools.length > 0) {
+    return state.config.available_tools.map(normalizeToolEntry);
+  }
+  return TOP5_TOOLS.map(normalizeToolEntry);
+}
+
+function getTargetPersistScope() {
+  if (state.deployScope === 'project' && state.config?.has_project) {
+    return 'project';
+  }
+  return 'global';
+}
+
+function getPersistedTargetsForScope(scope = getTargetPersistScope()) {
+  if (scope === 'project' && state.config?.has_project) {
+    const projTargets =
+      state.toolsCatalog?.project_targets || state.config?.project?.targets || null;
+    if (Array.isArray(projTargets) && projTargets.length > 0) return projTargets;
+  }
+  const globalTargets =
+    state.toolsCatalog?.global_targets || state.config?.global?.defaults?.targets || null;
+  if (Array.isArray(globalTargets) && globalTargets.length > 0) return globalTargets;
+  return ['claude-code', 'codex', 'antigravity'];
+}
+
+function areTargetsModifiedFromPersisted() {
+  const saved = new Set(getPersistedTargetsForScope());
+  if (saved.size !== state.deployTargets.size) return true;
+  for (const k of state.deployTargets) {
+    if (!saved.has(k)) return true;
+  }
+  return false;
+}
+
+async function loadToolsCatalog() {
+  try {
+    const env = await api('/api/tools');
+    const data = env.data || {};
+    const normalizedTools = Array.isArray(data.tools) ? data.tools.map(normalizeToolEntry) : [];
+    state.toolsCatalog = {
+      total: Number(data.total ?? normalizedTools.length),
+      builtin_total: Number(data.builtin_total ?? normalizedTools.filter((t) => !t.is_custom).length),
+      custom_total: Number(data.custom_total ?? normalizedTools.filter((t) => t.is_custom).length),
+      detected_count: Number(data.detected_count ?? normalizedTools.filter((t) => t.detected).length),
+      global_targets: Array.isArray(data.global_targets) ? data.global_targets : [],
+      project_targets: Array.isArray(data.project_targets) ? data.project_targets : null,
+      tools: normalizedTools,
+    };
+    rebuildToolsLookup(normalizedTools);
+
+    if (!state.deployTargetsInitialized) {
+      const configured = getPersistedTargetsForScope();
+      if (configured.length > 0) {
+        state.deployTargets = new Set(configured);
+      }
+      state.deployTargetsInitialized = true;
+    }
+    return state.toolsCatalog;
+  } catch {
+    return state.toolsCatalog;
+  }
+}
+
 async function loadConfig() {
   try {
     const env = await api('/api/config');
     state.config = env.data || {};
+    if (
+      state.toolsByKey.size === 0 &&
+      Array.isArray(state.config.available_tools) &&
+      state.config.available_tools.length > 0
+    ) {
+      rebuildToolsLookup(state.config.available_tools.map(normalizeToolEntry));
+    }
     if (!state.deployTargetsInitialized) {
       const configured =
         state.config.project?.targets ||
@@ -2910,8 +3083,525 @@ function openAddMemberToSceneModal(scene) {
 // ============================================================================
 
 async function loadSyncView() {
-  await Promise.all([loadConfig(), loadSnapshots(), refreshSyncStatus()]);
+  await Promise.all([loadToolsCatalog(), loadConfig(), loadSnapshots(), refreshSyncStatus()]);
   renderDeployControls();
+}
+
+function getMainVisibleTools(allTools) {
+  const selectedAndDetected = [];
+  const selectedOnly = [];
+  const detectedOnly = [];
+
+  for (const t of allTools) {
+    const isSel = state.deployTargets.has(t.key);
+    const isDet = Boolean(t.detected);
+    if (isSel && isDet) selectedAndDetected.push(t);
+    else if (isSel) selectedOnly.push(t);
+    else if (isDet) detectedOnly.push(t);
+  }
+
+  const combined = [...selectedAndDetected, ...selectedOnly, ...detectedOnly];
+  if (combined.length > 0) return combined;
+
+  // Fallback to 5 popular defaults when nothing is selected or detected
+  const fallbackKeys = new Set(TOP5_TOOLS.map((t) => t.key));
+  const fallback = allTools.filter((t) => fallbackKeys.has(t.key));
+  return fallback.length > 0 ? fallback : allTools.slice(0, 5);
+}
+
+function formatToolChipPathHint(tool) {
+  const globalDir = tool.global_display_dir || formatToolGlobalDir(tool.global_skills_dir);
+  const projectDir = tool.project_skills_dir || '';
+  if (state.deployScope === 'global' || !projectDir) {
+    if (!projectDir && state.deployScope !== 'global') {
+      return `仅全局 · ${globalDir}`;
+    }
+    return globalDir;
+  }
+  return `${projectDir}${tool.supports_shared_agents_dir ? ' · 共用目录' : ''}`;
+}
+
+function updateTargetsSaveBar() {
+  const bar = document.getElementById('deploy-targets-save-bar');
+  const note = document.getElementById('deploy-targets-save-note');
+  const saveBtn = document.getElementById('btn-save-default-targets');
+  if (!bar || !note || !saveBtn) return;
+
+  const modified = areTargetsModifiedFromPersisted();
+  const emptySelection = state.deployTargets.size === 0;
+  bar.classList.toggle('is-hidden', !modified && !emptySelection);
+
+  const scopeLabel = getTargetPersistScope() === 'project' ? '当前项目默认列表' : '全局默认同步列表';
+  if (emptySelection) {
+    note.textContent = '请至少选择 1 个 AI 工具，再保存或同步。';
+    saveBtn.disabled = true;
+  } else {
+    note.textContent = `已调整为 ${state.deployTargets.size} 个同步目标，可保存为${scopeLabel}，下次打开自动记住。`;
+    saveBtn.disabled = false;
+  }
+}
+
+async function saveTargetsForCurrentScope(targetKeys, opts = {}) {
+  const keys = Array.isArray(targetKeys) ? targetKeys.filter(Boolean) : [];
+  if (keys.length === 0) {
+    showToast('请至少选择一个 AI 工具', '', 'warn');
+    return false;
+  }
+  const scope = getTargetPersistScope();
+  try {
+    const env = await api('/api/tools/targets', {
+      method: 'PUT',
+      body: { scope, targets: keys },
+    });
+    const saved = Array.isArray(env.data?.targets) ? env.data.targets : keys;
+    state.deployTargets = new Set(saved);
+    state.deployTargetsInitialized = true;
+    resetTakeoverConfirmation();
+    await Promise.all([loadToolsCatalog(), loadConfig(), refreshSyncStatus()]);
+    if (state.activeView === 'sync') {
+      renderDeployControls();
+      await loadSnapshots();
+    }
+    if (!opts.silentToast) {
+      const scopeText = scope === 'project' ? '当前项目' : '全局';
+      showToast(
+        `已保存${scopeText}默认同步工具（${saved.length} 个）`,
+        '后续打开页面与一键同步都会自动使用这组 AI 工具。',
+        'ok',
+      );
+    }
+    return true;
+  } catch (err) {
+    handleApiError(err, '保存默认同步列表失败');
+    return false;
+  }
+}
+
+function matchesToolSearch(tool, rawQuery) {
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q) return true;
+  const aliases = TOOL_SEARCH_ALIASES[tool.key] || [];
+  const catLabel = TOOL_CATEGORY_LABELS[tool.category] || '';
+  const hay = [
+    tool.display_name,
+    tool.key,
+    tool.global_display_dir,
+    tool.global_skills_dir,
+    tool.project_skills_dir,
+    catLabel,
+    tool.category === 'assistant' ? 'assistant lobster 龙虾 个人助手' : 'coding 编程',
+    ...aliases,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return hay.includes(q);
+}
+
+async function openToolPickerModal() {
+  await loadToolsCatalog();
+  const draftSelected = new Set(state.deployTargets);
+  let activeCategory = 'all'; // all | detected | coding | assistant | custom
+  let searchQuery = '';
+  let customPanelOpen = false;
+  let pendingDeleteKey = null;
+  let keyManuallyEdited = false;
+
+  const scopeLabel = getTargetPersistScope() === 'project' ? '当前项目' : '全局';
+
+  openModal({
+    title: '选择要同步的 AI 工具',
+    wide: true,
+    splitFooter: true,
+    bodyHtml: `
+      <div class="tool-picker-shell">
+        <div class="tool-picker-toolbar">
+          <div class="search-field">
+            <svg class="search-field-icon" width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <label for="tool-picker-search" class="sr-only">搜索 AI 工具名称、别名或路径</label>
+            <input
+              type="search"
+              id="tool-picker-search"
+              class="input-plain"
+              placeholder="搜索工具名、别名（如 cursor / windsurf / 龙虾）或目录路径…"
+              autocomplete="off"
+            >
+          </div>
+          <button class="btn btn-secondary btn-sm" id="btn-toggle-custom-tool-form" type="button" aria-expanded="false">+ 添加自定义目录</button>
+        </div>
+
+        <div class="tool-picker-cats" id="tool-picker-cats" role="group" aria-label="按工具分类筛选"></div>
+
+        <div class="tool-picker-custom-panel is-hidden" id="custom-tool-form-panel">
+          <div class="tool-picker-custom-head">
+            <h3 class="tool-picker-custom-title">添加自定义 AI 工具目录</h3>
+            <button class="btn-link" id="btn-cancel-custom-tool-form" type="button">收起</button>
+          </div>
+          <form id="custom-tool-form" class="form-stack">
+            <div class="form-row-2">
+              <div class="form-field">
+                <label for="custom-tool-name">工具展示名称</label>
+                <input type="text" id="custom-tool-name" class="input-field" placeholder="例如：My Local Agent" required>
+              </div>
+              <div class="form-field">
+                <label for="custom-tool-key">唯一标识（小写字母与连字符）</label>
+                <input type="text" id="custom-tool-key" class="input-field mono" maxlength="64" placeholder="例如：my-local-agent" required>
+              </div>
+            </div>
+            <div class="form-row-2">
+              <div class="form-field">
+                <label for="custom-tool-global-dir">全局技能目录（必填）</label>
+                <input type="text" id="custom-tool-global-dir" class="input-field mono" placeholder="例如：~/.my-agent/skills" required>
+              </div>
+              <div class="form-field">
+                <label for="custom-tool-project-dir">项目内技能目录（可选）</label>
+                <input type="text" id="custom-tool-project-dir" class="input-field mono" placeholder="例如：.my-agent/skills">
+              </div>
+            </div>
+            <div class="inline-actions" style="justify-content:space-between; flex-wrap:wrap;">
+              <label class="checkbox-inline" for="custom-tool-copy-only">
+                <input type="checkbox" id="custom-tool-copy-only">
+                <span>仅使用物理文件复制（适合不支持快捷方式的工具）</span>
+              </label>
+              <button class="btn btn-primary btn-sm" id="btn-submit-custom-tool" type="submit">保存自定义工具并勾选</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="tool-picker-list" id="tool-picker-list" role="region" aria-label="支持的 AI 工具列表"></div>
+      </div>
+    `,
+    footerHtml: `
+      <span class="muted-text tabular" id="tool-picker-footer-summary">已选 ${draftSelected.size} 个 AI 工具（保存到${escapeHtml(scopeLabel)}默认列表）</span>
+      <div class="inline-actions">
+        <button class="btn btn-secondary" data-modal-close type="button">取消</button>
+        <button class="btn btn-primary" id="btn-tool-picker-save" type="button">保存同步工具 (${draftSelected.size})</button>
+      </div>
+    `,
+    onOpen: () => {
+      const searchEl = document.getElementById('tool-picker-search');
+      const toggleCustomBtn = document.getElementById('btn-toggle-custom-tool-form');
+      const cancelCustomBtn = document.getElementById('btn-cancel-custom-tool-form');
+      const customPanel = document.getElementById('custom-tool-form-panel');
+      const customForm = document.getElementById('custom-tool-form');
+      const customNameInput = document.getElementById('custom-tool-name');
+      const customKeyInput = document.getElementById('custom-tool-key');
+      const customGlobalInput = document.getElementById('custom-tool-global-dir');
+      const customProjectInput = document.getElementById('custom-tool-project-dir');
+      const customCopyOnly = document.getElementById('custom-tool-copy-only');
+      const saveBtn = document.getElementById('btn-tool-picker-save');
+
+      const setCustomPanelOpen = (open) => {
+        customPanelOpen = Boolean(open);
+        customPanel.classList.toggle('is-hidden', !customPanelOpen);
+        toggleCustomBtn.setAttribute('aria-expanded', customPanelOpen ? 'true' : 'false');
+        toggleCustomBtn.textContent = customPanelOpen ? '收起自定义表单' : '+ 添加自定义目录';
+        if (customPanelOpen) {
+          customNameInput.focus();
+        }
+      };
+
+      const updateFooter = () => {
+        const count = draftSelected.size;
+        const summaryEl = document.getElementById('tool-picker-footer-summary');
+        if (summaryEl) {
+          summaryEl.textContent =
+            count === 0
+              ? '请至少勾选 1 个 AI 工具'
+              : `已选 ${count} 个 AI 工具（将保存为${scopeLabel}默认同步列表）`;
+        }
+        if (saveBtn) {
+          saveBtn.disabled = count === 0;
+          saveBtn.textContent = `保存同步工具 (${count})`;
+        }
+      };
+
+      const renderCategories = (allTools) => {
+        const counts = {
+          all: allTools.length,
+          detected: allTools.filter((t) => t.detected).length,
+          coding: allTools.filter((t) => !t.is_custom && t.category === 'coding').length,
+          assistant: allTools.filter((t) => !t.is_custom && t.category === 'assistant').length,
+          custom: allTools.filter((t) => t.is_custom || t.category === 'custom').length,
+        };
+        const tabs = [
+          { id: 'all', label: '全部', count: counts.all },
+          { id: 'detected', label: '本机已安装', count: counts.detected },
+          { id: 'coding', label: '编程工具', count: counts.coding },
+          { id: 'assistant', label: '个人助手', count: counts.assistant },
+          { id: 'custom', label: '自定义', count: counts.custom },
+        ];
+        const catsEl = document.getElementById('tool-picker-cats');
+        catsEl.innerHTML = tabs
+          .map(
+            (tab) => `
+              <button
+                class="cat-pill-btn ${activeCategory === tab.id ? 'is-active' : ''}"
+                data-picker-cat="${tab.id}"
+                aria-pressed="${activeCategory === tab.id ? 'true' : 'false'}"
+                type="button"
+              >
+                <span>${tab.label}</span>
+                <span class="cat-pill-count">${tab.count}</span>
+              </button>
+            `,
+          )
+          .join('');
+        catsEl.querySelectorAll('[data-picker-cat]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            activeCategory = btn.getAttribute('data-picker-cat') || 'all';
+            pendingDeleteKey = null;
+            renderPicker();
+          });
+        });
+      };
+
+      const renderPicker = () => {
+        const allTools = getAllCatalogTools();
+        renderCategories(allTools);
+        updateFooter();
+
+        const filtered = allTools.filter((t) => {
+          if (activeCategory === 'detected' && !t.detected) return false;
+          if (activeCategory === 'coding' && (t.is_custom || t.category !== 'coding')) return false;
+          if (activeCategory === 'assistant' && (t.is_custom || t.category !== 'assistant')) return false;
+          if (activeCategory === 'custom' && !(t.is_custom || t.category === 'custom')) return false;
+          return matchesToolSearch(t, searchQuery);
+        });
+
+        // Sort detected & selected near top when browsing without search query
+        const sorted = [...filtered].sort((a, b) => {
+          if (searchQuery.trim()) return 0;
+          const score = (item) =>
+            (draftSelected.has(item.key) ? 2 : 0) + (item.detected ? 1 : 0);
+          return score(b) - score(a);
+        });
+
+        const listEl = document.getElementById('tool-picker-list');
+        if (sorted.length === 0) {
+          listEl.innerHTML = `
+            <div class="empty-inline">
+              ${
+                activeCategory === 'custom'
+                  ? '尚未添加自定义工具目录，点击上方“+ 添加自定义目录”即可注册任意本地路径。'
+                  : '没有匹配到符合条件的 AI 工具，试试换个名称或点击上方“+ 添加自定义目录”。'
+              }
+            </div>
+          `;
+          return;
+        }
+
+        listEl.innerHTML = sorted
+          .map((t) => {
+            const checked = draftSelected.has(t.key);
+            const safeKey = escapeAttr(t.key);
+            const catText = t.is_custom
+              ? '自定义'
+              : TOOL_CATEGORY_LABELS[t.category] || '编程工具';
+            const detectedPill = t.detected
+              ? '<span class="tool-pill tool-pill--detected"><span class="tool-dot" aria-hidden="true"></span>本机已安装</span>'
+              : '';
+            const customPill = t.is_custom
+              ? '<span class="tool-pill tool-pill--custom">自定义</span>'
+              : `<span class="tool-pill tool-pill--cat">${escapeHtml(catText)}</span>`;
+            const copyPill = !t.supports_symlink
+              ? '<span class="tool-pill tool-pill--cat" title="此工具不支持符号链接，同步时自动复制完整文件">物理复制</span>'
+              : '';
+            const projPathHtml = t.project_skills_dir
+              ? `<span>项目：${escapeHtml(t.project_skills_dir)}${t.supports_shared_agents_dir ? ' · 共用目录' : ''}</span>`
+              : '<span>仅全局目录</span>';
+
+            const deleteHtml = t.is_custom
+              ? pendingDeleteKey === t.key
+                ? `
+                  <div class="tool-picker-row-actions">
+                    <button class="btn btn-danger btn-xs" data-confirm-del-custom="${safeKey}" type="button">确认删除</button>
+                    <button class="btn btn-secondary btn-xs" data-cancel-del-custom type="button">取消</button>
+                  </div>
+                `
+                : `
+                  <div class="tool-picker-row-actions">
+                    <button class="btn btn-danger-ghost btn-xs" data-del-custom="${safeKey}" type="button">删除</button>
+                  </div>
+                `
+              : '';
+
+            return `
+              <div class="tool-picker-row ${checked ? 'is-selected' : ''}">
+                <label class="tool-picker-row-label">
+                  <input type="checkbox" data-picker-key="${safeKey}" ${checked ? 'checked' : ''}>
+                  <div class="tool-picker-row-main">
+                    <div class="tool-picker-row-top">
+                      <span class="tool-picker-row-name">${escapeHtml(t.display_name)}</span>
+                      <span class="mono-meta">${escapeHtml(t.key)}</span>
+                      ${detectedPill}
+                      ${customPill}
+                      ${copyPill}
+                    </div>
+                    <div class="tool-picker-row-paths">
+                      <span>全局：${escapeHtml(t.global_display_dir || formatToolGlobalDir(t.global_skills_dir))}</span>
+                      ${projPathHtml}
+                    </div>
+                  </div>
+                </label>
+                ${deleteHtml}
+              </div>
+            `;
+          })
+          .join('');
+
+        listEl.querySelectorAll('[data-picker-key]').forEach((chk) => {
+          chk.addEventListener('change', () => {
+            const key = chk.getAttribute('data-picker-key');
+            if (!key) return;
+            if (chk.checked) draftSelected.add(key);
+            else draftSelected.delete(key);
+            chk.closest('.tool-picker-row')?.classList.toggle('is-selected', chk.checked);
+            updateFooter();
+          });
+        });
+
+        listEl.querySelectorAll('[data-del-custom]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            pendingDeleteKey = btn.getAttribute('data-del-custom');
+            renderPicker();
+          });
+        });
+
+        listEl.querySelectorAll('[data-cancel-del-custom]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            pendingDeleteKey = null;
+            renderPicker();
+          });
+        });
+
+        listEl.querySelectorAll('[data-confirm-del-custom]').forEach((btn) => {
+          btn.addEventListener('click', async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const key = btn.getAttribute('data-confirm-del-custom');
+            if (!key) return;
+            btn.disabled = true;
+            btn.textContent = '删除中…';
+            try {
+              await api(`/api/tools/custom/${encodeURIComponent(key)}`, { method: 'DELETE' });
+              draftSelected.delete(key);
+              state.deployTargets.delete(key);
+              pendingDeleteKey = null;
+              await Promise.all([loadToolsCatalog(), loadConfig(), refreshSyncStatus()]);
+              if (state.activeView === 'sync') renderDeployControls();
+              showToast(`已移除自定义工具「${key}」`, '', 'ok');
+              renderPicker();
+            } catch (err) {
+              btn.disabled = false;
+              btn.textContent = '确认删除';
+              handleApiError(err, '删除自定义工具失败');
+            }
+          });
+        });
+      };
+
+      toggleCustomBtn?.addEventListener('click', () => setCustomPanelOpen(!customPanelOpen));
+      cancelCustomBtn?.addEventListener('click', () => setCustomPanelOpen(false));
+
+      customNameInput?.addEventListener('input', () => {
+        if (!keyManuallyEdited) {
+          customKeyInput.value = slugifyToolKey(customNameInput.value);
+        }
+      });
+      customKeyInput?.addEventListener('input', () => {
+        keyManuallyEdited = customKeyInput.value.trim().length > 0;
+      });
+
+      customForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const displayName = customNameInput.value.trim();
+        const key = customKeyInput.value.trim().toLowerCase();
+        const globalDir = customGlobalInput.value.trim();
+        const projectDir = customProjectInput.value.trim();
+        const supportsSymlink = !Boolean(customCopyOnly.checked);
+
+        if (!displayName) {
+          showToast('请填写工具展示名称', '', 'warn');
+          customNameInput.focus();
+          return;
+        }
+        if (!SCENE_ID_RE.test(key) || key.length > 64) {
+          showToast('唯一标识格式不正确', '请仅使用小写字母、数字和单连字符，例如 my-agent。', 'warn');
+          customKeyInput.focus();
+          return;
+        }
+        if (!globalDir) {
+          showToast('请填写全局技能目录路径', '例如 ~/.my-agent/skills 或绝对路径。', 'warn');
+          customGlobalInput.focus();
+          return;
+        }
+
+        const submitBtn = document.getElementById('btn-submit-custom-tool');
+        submitBtn.disabled = true;
+        submitBtn.textContent = '保存中…';
+        try {
+          const payload = {
+            key,
+            display_name: displayName,
+            global_skills_dir: globalDir,
+            category: 'custom',
+            supports_symlink: supportsSymlink,
+          };
+          if (projectDir) payload.project_skills_dir = projectDir;
+
+          const res = await api('/api/tools/custom', {
+            method: 'POST',
+            body: payload,
+          });
+          const createdKey = res.data?.key || key;
+          draftSelected.add(createdKey);
+          await Promise.all([loadToolsCatalog(), loadConfig()]);
+
+          customForm.reset();
+          keyManuallyEdited = false;
+          setCustomPanelOpen(false);
+          searchQuery = '';
+          if (searchEl) searchEl.value = '';
+          activeCategory = 'all';
+          showToast(`已添加自定义工具「${displayName}」并加入选中列表`, '点击右下角“保存同步工具”即可持久生效。', 'ok');
+          renderPicker();
+        } catch (err) {
+          handleApiError(err, '添加自定义工具失败');
+        } finally {
+          submitBtn.disabled = false;
+          submitBtn.textContent = '保存自定义工具并勾选';
+        }
+      });
+
+      searchEl?.addEventListener('input', () => {
+        searchQuery = searchEl.value;
+        pendingDeleteKey = null;
+        renderPicker();
+      });
+
+      saveBtn?.addEventListener('click', async () => {
+        if (draftSelected.size === 0) return;
+        saveBtn.disabled = true;
+        saveBtn.textContent = '保存中…';
+        const ok = await saveTargetsForCurrentScope(Array.from(draftSelected));
+        if (ok) {
+          closeModal();
+        } else {
+          updateFooter();
+        }
+      });
+
+      renderPicker();
+    },
+  });
 }
 
 function currentTakeoverKey() {
@@ -2958,26 +3648,45 @@ function syncTakeoverUi() {
 }
 
 function renderDeployControls() {
-  const tools =
-    Array.isArray(state.config?.available_tools) && state.config.available_tools.length > 0
-      ? state.config.available_tools
-      : TOP5_TOOLS;
+  const allTools = getAllCatalogTools();
+  const visibleTools = getMainVisibleTools(allTools);
+  const detectedCount =
+    state.toolsCatalog?.detected_count ?? allTools.filter((t) => t.detected).length;
+  const customCount =
+    state.toolsCatalog?.custom_total ?? allTools.filter((t) => t.is_custom).length;
+  const totalSupported = state.toolsCatalog?.total ?? allTools.length;
+
+  const summaryEl = document.getElementById('deploy-targets-summary');
+  if (summaryEl) {
+    const customPart = customCount > 0 ? `（含 ${customCount} 个自定义）` : '';
+    summaryEl.textContent = `已选 ${state.deployTargets.size} 个 · 本机检测到 ${detectedCount} 个 · 共支持 ${totalSupported} 个工具${customPart}`;
+  }
+
+  const selectDetBtn = document.getElementById('btn-select-detected-tools');
+  if (selectDetBtn) {
+    selectDetBtn.classList.toggle('is-hidden', detectedCount === 0);
+  }
 
   const listEl = document.getElementById('deploy-targets-list');
-  listEl.innerHTML = tools
+  listEl.innerHTML = visibleTools
     .map((t) => {
       const checked = state.deployTargets.has(t.key);
-      const displayName = humanizeToolName(t.key);
-      const pathHint =
-        state.deployScope === 'global'
-          ? t.global_rel_dir || ''
-          : `${t.project_native_rel_dir || ''}${t.supports_shared_agents_dir ? ' · 共用目录' : ''}`;
+      const displayName = t.display_name || humanizeToolName(t.key);
+      const pathHint = formatToolChipPathHint(t);
+      const pillHtml = t.detected
+        ? '<span class="tool-pill tool-pill--detected"><span class="tool-dot" aria-hidden="true"></span>本机已安装</span>'
+        : t.is_custom
+          ? '<span class="tool-pill tool-pill--custom">自定义</span>'
+          : '';
       return `
         <label class="target-chip ${checked ? 'is-checked' : ''}">
           <input type="checkbox" data-deploy-target="${escapeAttr(t.key)}" ${checked ? 'checked' : ''}>
-          <div>
-            <div class="target-chip-title">${escapeHtml(displayName)}</div>
-            <div class="target-chip-path">${escapeHtml(pathHint)}</div>
+          <div class="target-chip-body">
+            <div class="target-chip-head">
+              <span class="target-chip-title">${escapeHtml(displayName)}</span>
+              ${pillHtml}
+            </div>
+            <div class="target-chip-path" title="${escapeAttr(pathHint)}">${escapeHtml(pathHint)}</div>
           </div>
         </label>
       `;
@@ -2990,9 +3699,16 @@ function renderDeployControls() {
       if (input.checked) state.deployTargets.add(key);
       else state.deployTargets.delete(key);
       input.closest('.target-chip')?.classList.toggle('is-checked', input.checked);
+      if (summaryEl) {
+        const customPart = customCount > 0 ? `（含 ${customCount} 个自定义）` : '';
+        summaryEl.textContent = `已选 ${state.deployTargets.size} 个 · 本机检测到 ${detectedCount} 个 · 共支持 ${totalSupported} 个工具${customPart}`;
+      }
       resetTakeoverConfirmation();
+      updateTargetsSaveBar();
     });
   });
+
+  updateTargetsSaveBar();
 
   const hasProject = Boolean(state.config?.has_project);
   const proj = state.config?.project;
@@ -4311,18 +5027,31 @@ function bindEvents() {
   document.querySelectorAll('#deploy-scope-tabs .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (btn.disabled) return;
+      const wasClean = !areTargetsModifiedFromPersisted();
       state.deployScope = btn.dataset.scope || 'all';
       syncSegmentedActive('#deploy-scope-tabs', 'data-scope', state.deployScope);
+      if (wasClean) {
+        state.deployTargets = new Set(getPersistedTargetsForScope());
+      }
       resetTakeoverConfirmation();
       renderDeployControls();
     });
   });
-  document.getElementById('btn-toggle-all-targets')?.addEventListener('click', () => {
-    if (state.deployTargets.size < TOP5_TOOLS.length) {
-      state.deployTargets = new Set(TOP5_TOOLS.map((t) => t.key));
-    } else {
-      state.deployTargets = new Set(['claude-code', 'codex', 'antigravity']);
-    }
+  document.getElementById('btn-open-tool-picker')?.addEventListener('click', openToolPickerModal);
+  document.getElementById('btn-select-detected-tools')?.addEventListener('click', () => {
+    const detectedKeys = getAllCatalogTools()
+      .filter((t) => t.detected)
+      .map((t) => t.key);
+    if (detectedKeys.length === 0) return;
+    state.deployTargets = new Set(detectedKeys);
+    resetTakeoverConfirmation();
+    renderDeployControls();
+  });
+  document.getElementById('btn-save-default-targets')?.addEventListener('click', () => {
+    saveTargetsForCurrentScope(Array.from(state.deployTargets));
+  });
+  document.getElementById('btn-reset-default-targets')?.addEventListener('click', () => {
+    state.deployTargets = new Set(getPersistedTargetsForScope());
     resetTakeoverConfirmation();
     renderDeployControls();
   });
@@ -4468,7 +5197,7 @@ function bindEvents() {
 async function init() {
   bindEvents();
   const route = parseHashRoute();
-  await Promise.allSettled([loadConfig(), refreshSyncStatus()]);
+  await Promise.allSettled([loadToolsCatalog(), loadConfig(), refreshSyncStatus()]);
   // Fetch lightweight overview in background so sidebar health pill stays accurate
   api('/api/overview?scope=all')
     .then((env) => {

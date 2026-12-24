@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
+use crate::schema::CustomToolConfig;
 
 pub const ENV_SKILLSCENE_HOME: &str = "SKILLSCENE_HOME";
 
@@ -29,6 +31,8 @@ pub struct ToolRoot {
     pub tool: String,
     pub path: PathBuf,
     pub is_shared: bool,
+    #[serde(default)]
+    pub recursive_scan: bool,
 }
 
 impl SkillScenePaths {
@@ -195,51 +199,19 @@ pub fn resolve_user_home() -> Result<PathBuf> {
     ))
 }
 
-/// Builds the Top 5 global tool discovery roots + shared `~/.agents/skills` + legacy `~/.skills-manager/skills`
-/// relative to an arbitrary `user_home` (pass `TempDir::path()` in tests for full isolation).
+/// Builds deduplicated global tool discovery roots across all 57 built-in AI tools +
+/// shared `~/.agents/skills` + legacy `~/.skills-manager/skills` relative to `user_home`.
 pub fn default_tool_roots_for_home(user_home: &Path) -> Vec<ToolRoot> {
-    vec![
-        ToolRoot {
-            tool: "claude-code".to_string(),
-            path: user_home.join(".claude").join("skills"),
-            is_shared: false,
-        },
-        ToolRoot {
-            tool: "codex".to_string(),
-            path: user_home.join(".codex").join("skills"),
-            is_shared: false,
-        },
-        ToolRoot {
-            tool: "antigravity".to_string(),
-            path: user_home.join(".gemini").join("config").join("skills"),
-            is_shared: false,
-        },
-        ToolRoot {
-            tool: "grok-build".to_string(),
-            path: user_home.join(".cursor").join("skills"),
-            is_shared: false,
-        },
-        ToolRoot {
-            tool: "grok-cli".to_string(),
-            path: user_home.join(".grok").join("skills"),
-            is_shared: false,
-        },
-        ToolRoot {
-            tool: "gemini-cli".to_string(),
-            path: user_home.join(".gemini").join("skills"),
-            is_shared: false,
-        },
-        ToolRoot {
-            tool: "agents-shared".to_string(),
-            path: user_home.join(".agents").join("skills"),
-            is_shared: true,
-        },
-        ToolRoot {
-            tool: "skills-manager".to_string(),
-            path: user_home.join(".skills-manager").join("skills"),
-            is_shared: false,
-        },
-    ]
+    crate::adapters::ToolRegistry::builtins().tool_roots_for_home(user_home)
+}
+
+/// Builds deduplicated global tool discovery roots across all 57 built-in AI tools +
+/// user-defined `custom_tools` + shared `~/.agents/skills` + legacy `~/.skills-manager/skills`.
+pub fn tool_roots_for_home(
+    user_home: &Path,
+    custom_tools: &BTreeMap<String, CustomToolConfig>,
+) -> Vec<ToolRoot> {
+    crate::adapters::ToolRegistry::with_custom(custom_tools).tool_roots_for_home(user_home)
 }
 
 /// Returns the host system's default tool roots based on `$HOME`.
@@ -307,10 +279,35 @@ mod tests {
     fn tool_roots_respect_isolated_user_home() {
         let tmp = TempDir::new().unwrap();
         let roots = default_tool_roots_for_home(tmp.path());
-        assert_eq!(roots.len(), 8);
+        assert!(roots.len() >= 50, "expected full built-in tool coverage, got {}", roots.len());
         assert!(roots.iter().all(|r| r.path.starts_with(tmp.path())));
-        let shared: Vec<_> = roots.iter().filter(|r| r.is_shared).collect();
-        assert_eq!(shared.len(), 1);
-        assert_eq!(shared[0].tool, "agents-shared");
+
+        let unique_paths: std::collections::BTreeSet<&Path> =
+            roots.iter().map(|r| r.path.as_path()).collect();
+        assert_eq!(unique_paths.len(), roots.len(), "tool roots must be path-deduplicated");
+
+        assert!(roots
+            .iter()
+            .any(|r| r.tool == "agents-shared" && r.is_shared));
+        assert!(roots.iter().any(|r| r.tool == "skills-manager"));
+        assert!(roots.iter().any(|r| r.tool == "hermes" && r.recursive_scan));
+        assert!(roots.iter().any(|r| r.tool == "opencode"));
+
+        // Custom tool roots are included cleanly
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            "my-agent".to_string(),
+            CustomToolConfig {
+                display_name: "My Agent".to_string(),
+                global_skills_dir: ".my-agent/skills".to_string(),
+                project_skills_dir: None,
+                category: crate::schema::ToolCategory::Custom,
+                supports_symlink: true,
+            },
+        );
+        let with_custom = tool_roots_for_home(tmp.path(), &custom);
+        assert!(with_custom
+            .iter()
+            .any(|r| r.tool == "my-agent" && r.path == tmp.path().join(".my-agent/skills")));
     }
 }

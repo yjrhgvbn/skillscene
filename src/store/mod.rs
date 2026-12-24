@@ -22,8 +22,8 @@ pub use library::{
 };
 pub use lock::ProcessLock;
 pub use paths::{
-    default_tool_roots_for_home, resolve_user_home, system_tool_roots, BridgeStatus,
-    SkillScenePaths, ToolRoot, ENV_SKILLSCENE_HOME,
+    default_tool_roots_for_home, resolve_user_home, system_tool_roots, tool_roots_for_home,
+    BridgeStatus, SkillScenePaths, ToolRoot, ENV_SKILLSCENE_HOME,
 };
 pub use snapshot::{
     create_snapshot, get_snapshot, latest_snapshot, list_snapshots, restore_snapshot,

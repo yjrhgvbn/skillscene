@@ -20,6 +20,7 @@ Always invoke the fixed CLI bridge `~/.skillscene/bin/skillscene` (fallback: `sk
 - **Library**: `lib scan` | `lib adopt` | `lib add <local|git>` | `lib list` | `lib note <id> [text] [--clear]` *(local SQLite only; never edits `SKILL.md`)* | `lib trust <id>` | `lib untrust <id>` | `lib update` | `lib remove <id> [--prune-refs]`
 - **Scenes**: `scene list` | `scene show` | `scene create` | `scene edit` | `scene delete` | `scene add-skill --mount auto|inline|stub` | `scene remove-skill` | `scene set-note` | `scene promote <id> --to tier0` | `scene demote <id> --to tier1|tier2`
 - **Project**: `project init` | `project sync` | `project diff` | `project set-strategy <local-exclude|repo-committed>`
+- **Tools (57 built-in: 50 coding + 7 assistant, plus custom paths)**: `tools list [--detected] [--category coding|assistant|custom]` | `tools detect` | `tools add-custom <key> --name <display> --global-dir <dir> [--project-dir <dir>] [--no-symlink]` | `tools remove-custom <key>` | `tools set-targets <targets...> [--scope global|project]`
 - **Compile**: `compile [--scope global|project|all] [--target <t>] [--dry-run] [--check] [--force] [--shared] [--takeover] [--allow-downgrade]` | `clean`
 - **Tier 2 Runtime**: `find "<query>" [--scene <s>] [--limit 5]` | `load <id> [--resource <rel-path>]`
 - **Observe & UI**: `status` | `doctor` | `audit [--days 30]` | `snapshots` | `undo [snap_id]` | `bridge install|status` | `ui [--port <p>]`
@@ -30,7 +31,7 @@ Always stop, explain the impact clearly, and get explicit user approval before:
 - Running full takeover (`compile --takeover`): MUST preview with `--dry-run` first, list every legacy symlink/unmanaged directory to be cleaned across target dirs and `~/.agents/skills/` (noting backups in `kept-copies/takeover-*` and `.system` preservation), and request `--shared` confirmation.
 - Approving script trust (`lib trust <id>`) or adopting/promoting untrusted skills flagged with `has_scripts` / `risk_level != clean` (trust is hash-bound and auto-revokes on change).
 - Overwriting unmanaged or user-edited directories on `E_TARGET_CONFLICT` (`--force`; explain backup in `~/.skillscene/kept-copies/`).
-- Touching multi-tool shared directories such as `~/.agents/skills` on `E_SHARED_DIR_IMPACT` (`--shared`; list every affected host).
+- Touching multi-tool shared directories such as `~/.agents/skills` (13 shared hosts) on `E_SHARED_DIR_IMPACT` (`--shared`; list every affected host).
 - Forcing `--allow-downgrade`, switching `git_strategy` to `repo-committed`, or modifying tracked files blocked by `E_TRACKED_FILE_MUTATION`.
 
 ## Error Code Handling

@@ -111,6 +111,7 @@ pub struct SyncModeContext {
     pub strict_sandbox: bool,
     pub has_escaping_internal_symlinks: bool,
     pub is_windows: bool,
+    pub supports_symlink: bool,
 }
 
 /// Outcome of syncing or committing a single deployment artifact.
@@ -229,11 +230,17 @@ pub fn decide_sync_mode(ctx: &SyncModeContext) -> EffectiveSyncMode {
         return EffectiveSyncMode::Copy;
     }
 
+    // Tools that forbid symlinks (MiMo Code, Gemini CLI, or `--no-symlink` custom tools)
+    // ALWAYS use physical Copy.
+    if !ctx.supports_symlink || ctx.target.is_mimo_code() || ctx.target.is_gemini_cli() {
+        return EffectiveSyncMode::Copy;
+    }
+
     // Antigravity special rules (#653, #762):
     // - Project `.agents/skills` does not load symlinks pointing outside workspace -> Copy
     // - Windows skips directory junctions -> Copy
     // - macOS/Linux global Auto defaults to Copy (only explicit Symlink overrides)
-    if ctx.target == ToolTarget::Antigravity {
+    if ctx.target.is_antigravity() {
         if ctx.scope == DeployScope::Project || ctx.is_windows {
             return EffectiveSyncMode::Copy;
         }
@@ -243,7 +250,7 @@ pub fn decide_sync_mode(ctx: &SyncModeContext) -> EffectiveSyncMode {
         };
     }
 
-    // Claude Code, Codex, Grok Build, and Gemini CLI (top-level symlink with no internal escapes)
+    // Symlink-capable hosts (Claude Code, Codex, Grok Build, OpenCode, etc.)
     EffectiveSyncMode::Symlink
 }
 
@@ -1032,13 +1039,14 @@ mod tests {
     fn decide_sync_mode_enforces_tier_platform_and_sandbox_matrix() {
         let base = SyncModeContext {
             tier: ArtifactTier::Tier0,
-            target: ToolTarget::ClaudeCode,
+            target: ToolTarget::claude_code(),
             scope: DeployScope::Project,
             configured_mode: SyncMode::Auto,
             git_strategy: GitStrategy::LocalExclude,
             strict_sandbox: false,
             has_escaping_internal_symlinks: false,
             is_windows: false,
+            supports_symlink: true,
         };
         assert_eq!(decide_sync_mode(&base), EffectiveSyncMode::Symlink);
 
@@ -1083,7 +1091,7 @@ mod tests {
         // Antigravity project and Windows global force Copy
         assert_eq!(
             decide_sync_mode(&SyncModeContext {
-                target: ToolTarget::Antigravity,
+                target: ToolTarget::antigravity(),
                 scope: DeployScope::Project,
                 ..base.clone()
             }),
@@ -1091,7 +1099,7 @@ mod tests {
         );
         assert_eq!(
             decide_sync_mode(&SyncModeContext {
-                target: ToolTarget::Antigravity,
+                target: ToolTarget::antigravity(),
                 scope: DeployScope::Global,
                 configured_mode: SyncMode::Symlink,
                 is_windows: true,
@@ -1100,10 +1108,37 @@ mod tests {
             EffectiveSyncMode::Copy
         );
 
-        // Internal escaping symlink forces Copy even for Gemini CLI
+        // Gemini CLI, MiMo Code, and `--no-symlink` custom tools ALWAYS force Copy
         assert_eq!(
             decide_sync_mode(&SyncModeContext {
-                target: ToolTarget::GeminiCli,
+                target: ToolTarget::gemini_cli(),
+                configured_mode: SyncMode::Symlink,
+                ..base.clone()
+            }),
+            EffectiveSyncMode::Copy
+        );
+        assert_eq!(
+            decide_sync_mode(&SyncModeContext {
+                target: ToolTarget::mimo_code(),
+                configured_mode: SyncMode::Symlink,
+                ..base.clone()
+            }),
+            EffectiveSyncMode::Copy
+        );
+        assert_eq!(
+            decide_sync_mode(&SyncModeContext {
+                target: ToolTarget::parse("my-custom").unwrap(),
+                configured_mode: SyncMode::Symlink,
+                supports_symlink: false,
+                ..base.clone()
+            }),
+            EffectiveSyncMode::Copy
+        );
+
+        // Internal escaping symlink forces Copy even for symlink-capable tools
+        assert_eq!(
+            decide_sync_mode(&SyncModeContext {
+                target: ToolTarget::codex(),
                 has_escaping_internal_symlinks: true,
                 ..base
             }),

@@ -9,12 +9,12 @@ use std::thread::{self, JoinHandle};
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use crate::adapters::all_adapters;
+use crate::adapters::ToolRegistry;
 use crate::cli::commands::{
-    add_skill_to_scene_impl, create_scene_impl, delete_scene_impl, demote_skill_impl,
-    edit_scene_impl, handle_clean, handle_compile, handle_lib, promote_skill_impl,
-    remove_skill_from_scene_impl, run_undo_impl, set_project_strategy_impl, trust_skill_impl,
-    untrust_skill_impl,
+    add_custom_tool_impl, add_skill_to_scene_impl, create_scene_impl, delete_scene_impl,
+    demote_skill_impl, edit_scene_impl, handle_clean, handle_compile, handle_lib, list_tools_impl,
+    promote_skill_impl, remove_custom_tool_impl, remove_skill_from_scene_impl, run_undo_impl,
+    set_project_strategy_impl, set_targets_impl, trust_skill_impl, untrust_skill_impl,
 };
 use crate::cli::inspect::{
     compute_audit, compute_doctor, compute_status, AuditReport, DoctorReport, HostBudgetSummary,
@@ -29,14 +29,14 @@ use crate::compiler::{compile, preview_scene, CompileOptions, ScenePreview, Scen
 use crate::error::{AppError, ErrorCode, ErrorDetail, JsonEnvelope, Result};
 use crate::schema::{
     find_skill_md_file, parse_skill_md_lenient, scan_skill_dir_lenient, validate_skill_id,
-    AgentsMdMode, GitStrategy, GlobalConfig, ProjectConfig, RiskLevel, SceneMountMode,
-    SceneSkillEntry, SceneTrigger, SkillCapability, Tier1CapabilityPolicy, ToolTarget, TriggerMode,
-    DEFAULT_MAX_SCENE_BODY_KB,
+    AgentsMdMode, CustomToolConfig, GitStrategy, GlobalConfig, ProjectConfig, RiskLevel,
+    SceneMountMode, SceneSkillEntry, SceneTrigger, SkillCapability, Tier1CapabilityPolicy,
+    ToolCategory, ToolTarget, TriggerMode, DEFAULT_MAX_SCENE_BODY_KB,
 };
 use crate::search::{find, load, sync_index};
 use crate::store::{
-    adopt_skill, default_tool_roots_for_home, generate_csrf_token, hash_directory, list_skills,
-    list_snapshots, scan_tools, set_skill_note, ListSkillsFilter, ProcessLock, SkillRecord,
+    adopt_skill, generate_csrf_token, hash_directory, list_skills, list_snapshots, scan_tools,
+    set_skill_note, tool_roots_for_home, ListSkillsFilter, ProcessLock, SkillRecord,
     SkillScenePaths, StateDb,
 };
 
@@ -788,7 +788,19 @@ fn dispatch(
             Ok(HttpPayload::ok_with_meta(report, warnings, Vec::new()))
         }
 
-        // 6. Tier 2 Search Playground
+        // 6. AI Tools Registry, Detection, Custom Tools & Targets
+        (Method::Get, ["api", "tools"]) => api_tools_list(ctx, query),
+        (Method::Put, ["api", "tools", "targets"]) => {
+            let body: SetTargetsBody = read_json_body(request)?;
+            api_tools_set_targets(ctx, body)
+        }
+        (Method::Post, ["api", "tools", "custom"]) => {
+            let body: AddCustomToolBody = read_json_body(request)?;
+            api_tools_add_custom(ctx, body)
+        }
+        (Method::Delete, ["api", "tools", "custom", key]) => api_tools_remove_custom(ctx, key),
+
+        // 7. Tier 2 Search Playground
         (Method::Get, ["api", "search"]) => api_search(ctx, query),
         (Method::Get, ["api", "load", skill_id]) => api_load(ctx, skill_id, query),
 
@@ -801,6 +813,9 @@ fn dispatch(
                     | ["api", "library"]
                     | ["api", "library", "adopt-batch"]
                     | ["api", "config"]
+                    | ["api", "tools"]
+                    | ["api", "tools", "targets"]
+                    | ["api", "tools", "custom"]
                     | ["api", "snapshots"]
                     | ["api", "search"]
                     | ["api", "compile"]
@@ -845,6 +860,27 @@ struct AdoptBatchBody {
     targets: Vec<String>,
     #[serde(default)]
     overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetTargetsBody {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    targets: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddCustomToolBody {
+    key: String,
+    display_name: String,
+    global_skills_dir: String,
+    #[serde(default)]
+    project_skills_dir: Option<String>,
+    #[serde(default)]
+    category: Option<ToolCategory>,
+    #[serde(default)]
+    supports_symlink: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1066,7 +1102,7 @@ fn compute_max_scene_body_bytes(
                     scope: preview_scope,
                     project_root: project_opt,
                     user_home: &ctx.user_home,
-                    target: Some(ToolTarget::Antigravity),
+                    target: Some(ToolTarget::antigravity()),
                     allow_downgrade: true,
                 },
             ) {
@@ -1331,7 +1367,8 @@ fn api_library_adopt_batch(ctx: &CliContext, body: AdoptBatchBody) -> Result<Htt
             Ok(candidate)
         } else {
             if cached_scan.is_none() {
-                let roots = default_tool_roots_for_home(&ctx.user_home);
+                let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+                let roots = tool_roots_for_home(&ctx.user_home, &global_cfg.custom_tools);
                 cached_scan = Some(scan_tools(&ctx.paths, &db, &roots)?);
             }
             let scan = cached_scan.as_ref().expect("populated");
@@ -1682,15 +1719,28 @@ fn api_config(ctx: &CliContext) -> Result<HttpPayload> {
         (None, false, Vec::new())
     };
 
-    let available_tools: Vec<serde_json::Value> = all_adapters()
-        .iter()
+    let registry = ToolRegistry::with_custom(&global.custom_tools);
+    let available_tools: Vec<serde_json::Value> = registry
+        .list_with_detection(&ctx.user_home, None, false)
+        .into_iter()
         .map(|a| {
+            let global_display = if a.global_skills_dir.starts_with('/')
+                || a.global_skills_dir.starts_with("~/")
+            {
+                a.global_skills_dir.clone()
+            } else {
+                format!("~/{}", a.global_skills_dir)
+            };
             serde_json::json!({
                 "key": a.key,
                 "display_name": a.display_name,
-                "global_rel_dir": format!("~/{}", a.global_rel_dir),
-                "project_native_rel_dir": a.project_native_rel_dir,
+                "category": a.category,
+                "is_custom": a.is_custom,
+                "detected": a.detected,
+                "global_rel_dir": global_display,
+                "project_native_rel_dir": a.project_skills_dir.unwrap_or_default(),
                 "supports_shared_agents_dir": a.supports_shared_agents_dir,
+                "supports_symlink": a.supports_symlink,
             })
         })
         .collect();
@@ -1704,6 +1754,54 @@ fn api_config(ctx: &CliContext) -> Result<HttpPayload> {
         "available_tools": available_tools,
     });
     Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+fn api_tools_list(ctx: &CliContext, query: &BTreeMap<String, String>) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let category = match query
+        .get("category")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    {
+        Some(raw) => Some(raw.parse::<ToolCategory>()?),
+        None => None,
+    };
+    let detected_only = query
+        .get("detected")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let out = list_tools_impl(ctx, category, detected_only)?;
+    Ok(HttpPayload::ok(out))
+}
+
+fn api_tools_set_targets(ctx: &CliContext, body: SetTargetsBody) -> Result<HttpPayload> {
+    let scope = parse_single_scope(body.scope.as_deref())?;
+    let mut parsed_targets = Vec::with_capacity(body.targets.len());
+    for raw in body.targets {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        parsed_targets.push(ToolTarget::parse(trimmed)?);
+    }
+    let out = set_targets_impl(ctx, &parsed_targets, scope)?;
+    Ok(HttpPayload::ok(out))
+}
+
+fn api_tools_add_custom(ctx: &CliContext, body: AddCustomToolBody) -> Result<HttpPayload> {
+    let cfg = CustomToolConfig {
+        display_name: body.display_name.trim().to_string(),
+        global_skills_dir: body.global_skills_dir.trim().to_string(),
+        project_skills_dir: clean_opt_string(body.project_skills_dir),
+        category: body.category.unwrap_or(ToolCategory::Custom),
+        supports_symlink: body.supports_symlink.unwrap_or(true),
+    };
+    let out = add_custom_tool_impl(ctx, body.key.trim(), cfg)?;
+    Ok(HttpPayload::ok(out))
+}
+
+fn api_tools_remove_custom(ctx: &CliContext, key: &str) -> Result<HttpPayload> {
+    let (out, warnings) = remove_custom_tool_impl(ctx, key.trim())?;
+    Ok(HttpPayload::ok_with_meta(out, warnings, Vec::new()))
 }
 
 fn api_direct_promote(ctx: &CliContext, body: PromoteBody) -> Result<HttpPayload> {
@@ -3190,6 +3288,168 @@ mod tests {
         assert_eq!(st2["data"]["in_sync"], true);
         assert_eq!(st2["data"]["pending_changes"], 0);
         assert_eq!(st2["data"]["drift_count"], 0);
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_tools_registry_detect_custom_and_targets_endpoints() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let user_home = ctx.user_home.clone();
+
+        // Seed only claude-code + openclaw footprints, plus an empty ~/.agents/skills dir
+        // (empty ~/.agents must NOT trigger false detection on other shared-dir tools).
+        std::fs::create_dir_all(user_home.join(".claude/skills")).unwrap();
+        std::fs::create_dir_all(user_home.join(".openclaw")).unwrap();
+        std::fs::create_dir_all(user_home.join(".agents/skills")).unwrap();
+
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_headers = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // 1. GET /api/tools lists >= 57 built-in tools and accurately detects exactly 2
+        let all_res = http_request(port, "GET", "/api/tools", &[], None);
+        assert_eq!(all_res.status, 200, "GET /api/tools failed: {}", all_res.body);
+        assert_eq!(
+            all_res.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let all_json = all_res.json();
+        let builtin_total = all_json["data"]["builtin_total"].as_u64().unwrap();
+        assert!(
+            builtin_total >= 57,
+            "expected >= 57 builtin tools, got {}",
+            builtin_total
+        );
+        assert_eq!(all_json["data"]["detected_count"], 2);
+        assert_eq!(all_json["data"]["custom_total"], 0);
+
+        // 2. Query filters: ?detected=true and ?category=assistant
+        let det_json = http_request(port, "GET", "/api/tools?detected=true", &[], None).json();
+        let det_keys: Vec<String> = det_json["data"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["key"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(det_keys.len(), 2);
+        assert!(det_keys.contains(&"claude-code".to_string()));
+        assert!(det_keys.contains(&"openclaw".to_string()));
+
+        let asst_json =
+            http_request(port, "GET", "/api/tools?category=assistant", &[], None).json();
+        assert_eq!(asst_json["data"]["tools"].as_array().unwrap().len(), 7);
+
+        // 3. Method not allowed on POST /api/tools
+        let bad_method = http_request(port, "POST", "/api/tools", &auth_headers, Some("{}"));
+        assert_eq!(bad_method.status, 405);
+
+        // 4. Security guardrail: mutating endpoints without CSRF -> 403
+        assert_eq!(
+            http_request(
+                port,
+                "PUT",
+                "/api/tools/targets",
+                &[],
+                Some(r#"{"scope":"global","targets":["claude-code"]}"#),
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/tools/custom",
+                &[],
+                Some(
+                    r#"{"key":"my-agent","display_name":"My Agent","global_skills_dir":"~/.my-agent/skills"}"#
+                ),
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            http_request(port, "DELETE", "/api/tools/custom/my-agent", &[], None).status,
+            403
+        );
+
+        // 5. POST /api/tools/custom registers custom tool with snapshot
+        let add_res = http_request(
+            port,
+            "POST",
+            "/api/tools/custom",
+            &auth_headers,
+            Some(
+                r#"{"key":"my-agent","display_name":"My Local Agent","global_skills_dir":"~/.my-agent/skills","project_skills_dir":".my-agent/skills","supports_symlink":false}"#,
+            ),
+        );
+        assert_eq!(add_res.status, 200, "add custom failed: {}", add_res.body);
+        let add_json = add_res.json();
+        assert_eq!(add_json["data"]["key"], "my-agent");
+        assert_eq!(add_json["data"]["tool"]["supports_symlink"], false);
+        assert!(!add_json["data"]["snapshot_id"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+
+        let custom_list =
+            http_request(port, "GET", "/api/tools?category=custom", &[], None).json();
+        assert_eq!(custom_list["data"]["custom_total"], 1);
+        assert_eq!(custom_list["data"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(custom_list["data"]["tools"][0]["key"], "my-agent");
+
+        // 6. PUT /api/tools/targets normalizes alias ("cursor" -> "grok-build") & persists
+        let targets_res = http_request(
+            port,
+            "PUT",
+            "/api/tools/targets",
+            &auth_headers,
+            Some(r#"{"scope":"global","targets":["claude-code","cursor","my-agent"]}"#),
+        );
+        assert_eq!(
+            targets_res.status, 200,
+            "set targets failed: {}",
+            targets_res.body
+        );
+        let targets_json = targets_res.json();
+        assert_eq!(targets_json["data"]["scope"], "global");
+        assert_eq!(
+            targets_json["data"]["targets"],
+            serde_json::json!(["claude-code", "grok-build", "my-agent"])
+        );
+
+        let after_set = http_request(port, "GET", "/api/tools", &[], None).json();
+        assert_eq!(
+            after_set["data"]["global_targets"],
+            serde_json::json!(["claude-code", "grok-build", "my-agent"])
+        );
+
+        // 7. DELETE /api/tools/custom/my-agent removes custom tool & prunes global_targets
+        let del_res = http_request(
+            port,
+            "DELETE",
+            "/api/tools/custom/my-agent",
+            &auth_headers,
+            None,
+        );
+        assert_eq!(del_res.status, 200, "delete custom failed: {}", del_res.body);
+        let del_json = del_res.json();
+        assert_eq!(del_json["data"]["removed"], "my-agent");
+        assert_eq!(del_json["data"]["removed_from_global_targets"], true);
+
+        let after_del = http_request(port, "GET", "/api/tools", &[], None).json();
+        assert_eq!(after_del["data"]["custom_total"], 0);
+        assert_eq!(
+            after_del["data"]["global_targets"],
+            serde_json::json!(["claude-code", "grok-build"])
+        );
 
         server.stop();
     }

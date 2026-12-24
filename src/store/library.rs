@@ -269,14 +269,81 @@ fn sanitize_suggested_id(raw: &str) -> String {
     }
 }
 
-/// Scans the supplied tool roots (e.g. Top 5 host tools + `~/.agents/skills`),
-/// deduplicating shared directories and symlink aliases by canonical path.
+fn collect_candidate_skill_dirs_recursive(
+    root_tool: &str,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+    skipped_managed: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    if depth > max_depth {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            warnings.push(format!(
+                "Unable to read tool directory {}: {}",
+                dir.display(),
+                err
+            ));
+            return;
+        }
+    };
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                warnings.push(format!("Directory entry read error: {err}"));
+                continue;
+            }
+        };
+        let entry_path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let is_dir = fs::metadata(&entry_path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        if entry_path.join(".skillscene-managed.json").is_file() {
+            skipped_managed.push(format!("{root_tool}:{file_name}"));
+            continue;
+        }
+        if find_skill_md_file(&entry_path).is_some() {
+            out.push((file_name, entry_path));
+            continue;
+        }
+        if depth < max_depth {
+            collect_candidate_skill_dirs_recursive(
+                root_tool,
+                &entry_path,
+                depth + 1,
+                max_depth,
+                out,
+                skipped_managed,
+                warnings,
+            );
+        }
+    }
+}
+
+/// Scans the supplied tool roots (all 57 built-in tools + custom tools + `~/.agents/skills`),
+/// deduplicating shared directories and symlink aliases by canonical path while skipping
+/// nonexistent directories with zero overhead.
 pub fn scan_tools(
     paths: &SkillScenePaths,
     db: &StateDb,
     tool_roots: &[ToolRoot],
 ) -> Result<ScanReport> {
     let mut scanned_roots = Vec::new();
+    let mut seen_canonical_roots: BTreeSet<PathBuf> = BTreeSet::new();
     let mut skipped_managed = Vec::new();
     let mut warnings = Vec::new();
     let mut by_canonical: BTreeMap<PathBuf, ScannedSkill> = BTreeMap::new();
@@ -285,50 +352,70 @@ pub fn scan_tools(
         if !root.path.is_dir() {
             continue;
         }
+        let canonical_root = fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+        if !seen_canonical_roots.insert(canonical_root) {
+            continue;
+        }
         scanned_roots.push(root.path.clone());
 
-        let entries = match fs::read_dir(&root.path) {
-            Ok(rd) => rd,
-            Err(err) => {
-                warnings.push(format!(
-                    "Unable to read tool directory {}: {}",
-                    root.path.display(),
-                    err
-                ));
-                continue;
-            }
-        };
-
-        for entry_res in entries {
-            let entry = match entry_res {
-                Ok(e) => e,
+        let mut candidate_dirs: Vec<(String, PathBuf)> = Vec::new();
+        if root.recursive_scan {
+            collect_candidate_skill_dirs_recursive(
+                &root.tool,
+                &root.path,
+                1,
+                4,
+                &mut candidate_dirs,
+                &mut skipped_managed,
+                &mut warnings,
+            );
+        } else {
+            let entries = match fs::read_dir(&root.path) {
+                Ok(rd) => rd,
                 Err(err) => {
-                    warnings.push(format!("Directory entry read error: {err}"));
+                    warnings.push(format!(
+                        "Unable to read tool directory {}: {}",
+                        root.path.display(),
+                        err
+                    ));
                     continue;
                 }
             };
-            let entry_path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            if file_name.starts_with('.') {
-                continue;
-            }
 
-            let is_dir = fs::metadata(&entry_path)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-            if !is_dir {
-                continue;
-            }
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        warnings.push(format!("Directory entry read error: {err}"));
+                        continue;
+                    }
+                };
+                let entry_path = entry.path();
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                if file_name.starts_with('.') {
+                    continue;
+                }
 
-            if entry_path.join(".skillscene-managed.json").is_file() {
-                skipped_managed.push(format!("{}:{}", root.tool, file_name));
-                continue;
-            }
+                let is_dir = fs::metadata(&entry_path)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                if !is_dir {
+                    continue;
+                }
 
-            if find_skill_md_file(&entry_path).is_none() {
-                continue;
-            }
+                if entry_path.join(".skillscene-managed.json").is_file() {
+                    skipped_managed.push(format!("{}:{}", root.tool, file_name));
+                    continue;
+                }
 
+                if find_skill_md_file(&entry_path).is_none() {
+                    continue;
+                }
+                candidate_dirs.push((file_name, entry_path));
+            }
+        }
+
+        for (file_name, entry_path) in candidate_dirs {
             let canonical = fs::canonicalize(&entry_path).unwrap_or_else(|_| entry_path.clone());
 
             if let Some(existing) = by_canonical.get_mut(&canonical) {

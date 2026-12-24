@@ -15,10 +15,9 @@ use crate::adapters::{
     ensure_dst_not_inside_src, has_escaping_symlinks, inspect_target_state, register_shared_owners,
     release_shared_owners_and_refcount, remove_deployed_artifact,
     remove_deployed_artifact_with_backup, remove_takeover_entry, resolve_global_write_targets,
-    resolve_project_write_targets, resolve_takeover_additional_global_dirs,
-    sync_skill_dir_with_backup, verify_replace_policy, ArtifactTier, BackupTarget, DeployScope,
-    EffectiveSyncMode, ReplacePolicy, ResolvedTargetDir, SamePartitionStaging, SyncModeContext,
-    TargetState,
+    resolve_project_write_targets, sync_skill_dir_with_backup, verify_replace_policy, ArtifactTier,
+    BackupTarget, DeployScope, EffectiveSyncMode, ReplacePolicy, ResolvedTargetDir,
+    SamePartitionStaging, SyncModeContext, TargetState, ToolRegistry,
 };
 use crate::compiler::agents_md::{
     clean_agents_md_anchors, sync_agents_md_anchors, AgentsMdResult, AnchorSceneSummary,
@@ -305,6 +304,7 @@ fn build_replace_policy(
 
 fn prepare_scope_writes<'a>(
     scope_plan: &'a ScopePlan,
+    registry: &ToolRegistry,
     existing_deployments: &[DeploymentRecord],
     opts: &CompileOptions,
     preview_root: &Path,
@@ -327,17 +327,23 @@ fn prepare_scope_writes<'a>(
             let escaping = has_escaping_symlinks(source_dir)?;
             // Evaluate sync mode across EVERY owner tool sharing this target directory:
             // if ANY owner requires physical Copy (e.g. Antigravity sharing `.agents/skills`
-            // alongside Codex), the entire shared directory MUST use Copy (#653).
-            let effective_mode = if resolved.owner_tools.iter().any(|&owner_tool| {
+            // alongside Codex, or Gemini CLI / MiMo Code / `--no-symlink` custom tool),
+            // the entire directory MUST use Copy (#653).
+            let effective_mode = if resolved.owner_tools.iter().any(|owner_tool| {
+                let supports_symlink = registry
+                    .get(owner_tool)
+                    .map(|spec| spec.supports_symlink)
+                    .unwrap_or(true);
                 decide_sync_mode(&SyncModeContext {
                     tier: ArtifactTier::Tier0,
-                    target: owner_tool,
+                    target: owner_tool.clone(),
                     scope: scope_plan.scope,
                     configured_mode: scope_plan.sync_mode,
                     git_strategy: scope_plan.git_strategy,
                     strict_sandbox: scope_plan.strict_sandbox,
                     has_escaping_internal_symlinks: escaping,
                     is_windows: cfg!(windows),
+                    supports_symlink,
                 }) == EffectiveSyncMode::Copy
             }) {
                 EffectiveSyncMode::Copy
@@ -400,13 +406,14 @@ fn prepare_scope_writes<'a>(
 
             let effective_mode = decide_sync_mode(&SyncModeContext {
                 tier: ArtifactTier::Tier0Stub,
-                target: resolved.primary_tool,
+                target: resolved.primary_tool.clone(),
                 scope: scope_plan.scope,
                 configured_mode: scope_plan.sync_mode,
                 git_strategy: scope_plan.git_strategy,
                 strict_sandbox: scope_plan.strict_sandbox,
                 has_escaping_internal_symlinks: false,
                 is_windows: cfg!(windows),
+                supports_symlink: false,
             });
 
             let recorded =
@@ -535,6 +542,7 @@ fn prepare_scope_writes<'a>(
 
 fn plan_takeover_removals(
     plan: &CompilePlan,
+    registry: &ToolRegistry,
     user_home: &Path,
     all_writes: &[PreparedWrite<'_>],
     all_stale: &[PreparedStaleRemoval],
@@ -574,7 +582,7 @@ fn plan_takeover_removals(
                 ));
             }
         }
-        for extra in resolve_takeover_additional_global_dirs(user_home, &g.effective_tools) {
+        for extra in registry.resolve_takeover_additional_global_dirs(user_home, &g.effective_tools) {
             if seen_dirs.insert(extra.skills_dir.clone()) {
                 scan_dirs.push((
                     DeployScope::Global,
@@ -840,6 +848,7 @@ pub fn compile(
         },
     )?;
 
+    let registry = ToolRegistry::with_custom(&plan.custom_tools);
     let mut warnings = plan.warnings.clone();
     let mut next_actions = plan.next_actions.clone();
 
@@ -862,7 +871,14 @@ pub fn compile(
 
     if let Some(ref g) = plan.global {
         let existing = db.list_deployments(Some("global"), Some(""))?;
-        let (w, s) = prepare_scope_writes(g, &existing, opts, &preview_base.join("global"), &mut warnings)?;
+        let (w, s) = prepare_scope_writes(
+            g,
+            &registry,
+            &existing,
+            opts,
+            &preview_base.join("global"),
+            &mut warnings,
+        )?;
         all_writes.extend(w);
         all_stale.extend(s);
     }
@@ -874,8 +890,14 @@ pub fn compile(
             .map(|r| r.to_string_lossy().into_owned())
             .unwrap_or_default();
         let existing = db.list_deployments(Some("project"), Some(&proj_str))?;
-        let (w, s) =
-            prepare_scope_writes(p, &existing, opts, &preview_base.join("project"), &mut warnings)?;
+        let (w, s) = prepare_scope_writes(
+            p,
+            &registry,
+            &existing,
+            opts,
+            &preview_base.join("project"),
+            &mut warnings,
+        )?;
         all_writes.extend(w);
         all_stale.extend(s);
     }
@@ -884,6 +906,7 @@ pub fn compile(
     let takeover_plans = if opts.takeover && !opts.check {
         plan_takeover_removals(
             &plan,
+            &registry,
             &opts.user_home,
             &all_writes,
             &all_stale,
@@ -997,7 +1020,7 @@ pub fn compile(
             check_write_drift(w, &mut drift)?;
             actions.push(AppliedAction {
                 scope: w.scope,
-                primary_tool: w.resolved.primary_tool,
+                primary_tool: w.resolved.primary_tool.clone(),
                 owner_tools: w.resolved.owner_tools.clone(),
                 target_path: w.target_path.clone(),
                 artifact_name: w.artifact_name.clone(),
@@ -1117,7 +1140,7 @@ pub fn compile(
             }
             actions.push(AppliedAction {
                 scope: w.scope,
-                primary_tool: w.resolved.primary_tool,
+                primary_tool: w.resolved.primary_tool.clone(),
                 owner_tools: w.resolved.owner_tools.clone(),
                 target_path: w.target_path.clone(),
                 artifact_name: w.artifact_name.clone(),
@@ -1132,8 +1155,8 @@ pub fn compile(
             .iter()
             .map(|s| AppliedAction {
                 scope: s.scope,
-                primary_tool: s.tool,
-                owner_tools: vec![s.tool],
+                primary_tool: s.tool.clone(),
+                owner_tools: vec![s.tool.clone()],
                 target_path: s.target_path.clone(),
                 artifact_name: s.record.artifact_name.clone(),
                 tier: s.record.tier.clone(),
@@ -1341,7 +1364,7 @@ pub fn compile(
 
         actions.push(AppliedAction {
             scope: w.scope,
-            primary_tool: w.resolved.primary_tool,
+            primary_tool: w.resolved.primary_tool.clone(),
             owner_tools: w.resolved.owner_tools.clone(),
             target_path: w.target_path,
             artifact_name: w.artifact_name,
@@ -1377,7 +1400,7 @@ pub fn compile(
         let content_sha256 = group[0].record.content_sha256.clone();
         let policy = group[0].policy.clone();
         let expected_src = expected_src_for_deployment(paths, &group[0].record);
-        let owner_tools: Vec<ToolTarget> = group.iter().map(|s| s.tool).collect();
+        let owner_tools: Vec<ToolTarget> = group.iter().map(|s| s.tool.clone()).collect();
 
         for tool in &owner_tools {
             db.delete_deployment(
@@ -1400,7 +1423,7 @@ pub fn compile(
         if remaining_owners > 0 {
             removed.push(AppliedAction {
                 scope,
-                primary_tool: owner_tools[0],
+                primary_tool: owner_tools[0].clone(),
                 owner_tools,
                 target_path,
                 artifact_name,
@@ -1434,7 +1457,7 @@ pub fn compile(
         }
         removed.push(AppliedAction {
             scope,
-            primary_tool: owner_tools[0],
+            primary_tool: owner_tools[0].clone(),
             owner_tools,
             target_path,
             artifact_name,
@@ -1715,7 +1738,7 @@ pub fn clean(
         if remaining > 0 {
             retained_shared.push(AppliedAction {
                 scope,
-                primary_tool: owner_tools[0],
+                primary_tool: owner_tools[0].clone(),
                 owner_tools,
                 target_path,
                 artifact_name,
@@ -1743,7 +1766,7 @@ pub fn clean(
         }
         removed.push(AppliedAction {
             scope,
-            primary_tool: owner_tools[0],
+            primary_tool: owner_tools[0].clone(),
             owner_tools,
             target_path,
             artifact_name,
@@ -1790,7 +1813,7 @@ pub fn preview_scene(
     db: &StateDb,
     req: &ScenePreviewRequest<'_>,
 ) -> Result<ScenePreview> {
-    let target_filter = req.target.map(|t| vec![t]);
+    let target_filter = req.target.as_ref().map(|t| vec![t.clone()]);
     let plan = build_compile_plan(
         paths,
         db,
@@ -1832,16 +1855,20 @@ pub fn preview_scene(
 
     let resolved = req
         .target
+        .as_ref()
         .and_then(|t| {
             scope_plan
                 .targets
                 .iter()
-                .find(|r| r.owner_tools.contains(&t) || r.primary_tool == t)
+                .find(|r| r.owner_tools.contains(t) || &r.primary_tool == t)
         })
         .or_else(|| scope_plan.targets.first())
         .ok_or_else(|| AppError::invalid_config("No target host configured for scene preview"))?;
 
-    let target = req.target.unwrap_or(resolved.primary_tool);
+    let target = req
+        .target
+        .clone()
+        .unwrap_or_else(|| resolved.primary_tool.clone());
     let rewrite_target =
         PathRewriteTarget::from_resolved(scope_plan.scope, resolved, &scene.artifact_name);
 
@@ -1915,12 +1942,12 @@ pub fn resolve_scope_targets(
     targets: &[ToolTarget],
 ) -> Result<Vec<ResolvedTargetDir>> {
     match scope {
-        DeployScope::Global => Ok(resolve_global_write_targets(user_home, targets)),
+        DeployScope::Global => resolve_global_write_targets(user_home, targets),
         DeployScope::Project => {
             let root = project_root.ok_or_else(|| {
                 AppError::invalid_config("Project scope requires project_root")
             })?;
-            Ok(resolve_project_write_targets(root, targets))
+            resolve_project_write_targets(root, targets)
         }
     }
 }
@@ -2173,7 +2200,7 @@ direct:
                 scope: CompileScope::Project,
                 project_root: Some(repo.clone()),
                 user_home: user_home.clone(),
-                targets: Some(vec![ToolTarget::Codex]),
+                targets: Some(vec![ToolTarget::codex()]),
                 dry_run: false,
                 force: false,
                 shared: true,
@@ -2519,10 +2546,10 @@ direct:
         .unwrap();
 
         assert_eq!(res.actions.len(), 1);
-        assert_eq!(res.actions[0].primary_tool, ToolTarget::Codex);
+        assert_eq!(res.actions[0].primary_tool, ToolTarget::codex());
         assert_eq!(
             res.actions[0].owner_tools,
-            vec![ToolTarget::Codex, ToolTarget::Antigravity]
+            vec![ToolTarget::codex(), ToolTarget::antigravity()]
         );
         assert_eq!(res.actions[0].sync_mode, EffectiveSyncMode::Copy);
 
@@ -2626,7 +2653,7 @@ direct:
                 scope: CompileScope::Project,
                 project_root: Some(&repo),
                 user_home: &user_home,
-                target: Some(ToolTarget::Codex),
+                target: Some(ToolTarget::codex()),
                 allow_downgrade: false,
             },
         )
@@ -2835,7 +2862,7 @@ scenes: {}
             &CompileOptions {
                 scope: CompileScope::Global,
                 user_home: user_home.clone(),
-                targets: Some(vec![ToolTarget::Codex]),
+                targets: Some(vec![ToolTarget::codex()]),
                 dry_run: true,
                 takeover: true,
                 shared: false,
@@ -2984,7 +3011,7 @@ scenes:
             &CompileOptions {
                 scope: CompileScope::Global,
                 user_home: user_home.clone(),
-                targets: Some(vec![ToolTarget::Codex]),
+                targets: Some(vec![ToolTarget::codex()]),
                 takeover: true,
                 shared: true,
                 ..CompileOptions::default()
@@ -3117,7 +3144,7 @@ scenes: {}
             &CompileOptions {
                 scope: CompileScope::Global,
                 user_home: user_home.clone(),
-                targets: Some(vec![ToolTarget::Codex]),
+                targets: Some(vec![ToolTarget::codex()]),
                 takeover: true,
                 shared: false,
                 dry_run: false,
@@ -3228,5 +3255,171 @@ scenes: {}
         assert_eq!(second.removed.len(), 2);
         assert!(fs::symlink_metadata(&claude_link).is_err());
         assert!(fs::symlink_metadata(&codex_link).is_err());
+    }
+
+    #[test]
+    fn custom_tool_end_to_end_compile_scan_and_clean_respects_no_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let user_home = tmp.path().join("fake-home");
+        let ss_home = user_home.join(".skillscene");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let paths = SkillScenePaths::from_home(&ss_home);
+        paths.ensure_layout().unwrap();
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        seed_store_skill(&paths, "git-workflow", false, None);
+        seed_store_skill(&paths, "react-rules", false, None);
+
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [my-custom-bot, opencode]
+  sync_mode: auto
+direct:
+  - id: git-workflow
+scenes:
+  ui:
+    trigger:
+      mode: explicit
+      description: "Frontend React patterns."
+    skills:
+      - id: react-rules
+custom_tools:
+  my-custom-bot:
+    display_name: "My Custom Bot"
+    global_skills_dir: ".my-custom-bot/skills"
+    project_skills_dir: ".my-custom-bot/skills"
+    category: custom
+    supports_symlink: false
+"#,
+        )
+        .unwrap();
+
+        // 1. Compile global -> custom tool gets physical Copy (supports_symlink=false), OpenCode gets symlink
+        let res = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(res.in_sync);
+
+        let custom_direct = user_home.join(".my-custom-bot/skills/git-workflow");
+        assert!(custom_direct.join("SKILL.md").is_file());
+        assert!(
+            !fs::symlink_metadata(&custom_direct)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "custom tool with supports_symlink=false MUST deploy physical Copy"
+        );
+        assert!(user_home
+            .join(".my-custom-bot/skills/scene-ui/references/react-rules/guide.md")
+            .is_file());
+        assert!(user_home
+            .join(".config/opencode/skills/git-workflow/SKILL.md")
+            .is_file());
+
+        // 2. Scan with custom_tools discovers an unmanaged skill placed in custom tool dir
+        let extra_skill = user_home.join(".my-custom-bot/skills/handcrafted");
+        fs::create_dir_all(&extra_skill).unwrap();
+        fs::write(
+            extra_skill.join("SKILL.md"),
+            "---\nname: handcrafted\ndescription: Custom bot skill.\n---\n# Body\n",
+        )
+        .unwrap();
+        let cfg = crate::schema::GlobalConfig::load(&paths.scenes_yaml()).unwrap();
+        let roots = crate::store::tool_roots_for_home(&user_home, &cfg.custom_tools);
+        let scan = crate::store::scan_tools(&paths, &db, &roots).unwrap();
+        assert!(scan
+            .discovered
+            .iter()
+            .any(|s| s.suggested_id == "handcrafted" && s.found_in_tools.contains(&"my-custom-bot".to_string())));
+
+        // 3. Clean custom tool removes managed deployments cleanly
+        let cleaned = clean(
+            &paths,
+            &mut db,
+            &CleanOptions {
+                scope: CompileScope::Global,
+                project_root: None,
+                user_home: user_home.clone(),
+                targets: Some(vec![ToolTarget::parse("my-custom-bot").unwrap()]),
+                dry_run: false,
+                force: false,
+                shared: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(cleaned.removed.len(), 2);
+        assert!(!custom_direct.exists());
+        assert!(!user_home.join(".my-custom-bot/skills/scene-ui").exists());
+        // Unmanaged skill untouched by clean
+        assert!(extra_skill.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn global_cline_targeting_shared_agents_dir_enforces_shared_gate() {
+        let tmp = TempDir::new().unwrap();
+        let user_home = tmp.path().join("fake-home");
+        let ss_home = user_home.join(".skillscene");
+        fs::create_dir_all(&user_home).unwrap();
+
+        let paths = SkillScenePaths::from_home(&ss_home);
+        paths.ensure_layout().unwrap();
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        seed_store_skill(&paths, "git-workflow", false, None);
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [cline]
+direct:
+  - id: git-workflow
+scenes: {}
+"#,
+        )
+        .unwrap();
+
+        // Cline writes globally to `~/.agents/skills` -> MUST require `--shared`
+        let err = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                shared: false,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::E_SHARED_DIR_IMPACT);
+        assert!(!user_home.join(".agents/skills/git-workflow").exists());
+
+        // With shared=true it succeeds cleanly
+        let ok = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                shared: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(ok.in_sync);
+        assert!(user_home.join(".agents/skills/git-workflow/SKILL.md").is_file());
     }
 }

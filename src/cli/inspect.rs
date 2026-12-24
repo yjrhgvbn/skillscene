@@ -4,7 +4,7 @@ use std::path::Path;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::adapter_for;
+use crate::adapters::ToolRegistry;
 use crate::cli::{AuditArgs, CliContext, CommandOutput, StatusArgs};
 use crate::compiler::planner::{build_compile_plan, CompileScope, PlanRequest, ResolvedMountMode};
 use crate::compiler::tier1::{render_scene_entry_skill_md, PathRewriteTarget};
@@ -12,7 +12,7 @@ use crate::compiler::{compile, CompileOptions};
 use crate::error::Result;
 use crate::schema::{
     is_claude_reserved_name, scan_skill_dir_lenient, validate_extends_entry, GlobalConfig,
-    ProjectConfig, SceneMountMode, SkillCapability, Tier1CapabilityPolicy, ToolTarget, TriggerMode,
+    ProjectConfig, SceneMountMode, SkillCapability, Tier1CapabilityPolicy, TriggerMode,
     CLAUDE_COMBINED_DESC_LIMIT_CHARS,
 };
 use crate::search::preprocess_search_tokens;
@@ -187,6 +187,7 @@ fn render_bar(used: usize, total: usize, width: usize) -> String {
 
 fn build_host_budgets(
     scope_plan: &crate::compiler::planner::ScopePlan,
+    registry: &ToolRegistry,
     deployed: &[DeploymentRecord],
 ) -> Vec<HostBudgetSummary> {
     let mut out = Vec::new();
@@ -195,8 +196,11 @@ fn build_host_budgets(
     let tier0_stub_count = scope_plan.tier0_stubs.len();
     let stub_noise_exceeded = tier0_count + tier0_stub_count > max_stub_entries_warn;
 
-    for &tool in &scope_plan.effective_tools {
-        let adapter = adapter_for(tool);
+    for tool in &scope_plan.effective_tools {
+        let display_name = registry
+            .get(tool)
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| tool.as_str().to_string());
         let mut desc_chars = 0usize;
         let mut desc_bytes = 0usize;
         let mut stub_desc_bytes = 0usize;
@@ -227,9 +231,10 @@ fn build_host_budgets(
             }
         }
 
-        let (reference_budget, reference_unit, used_metric) = match tool {
-            ToolTarget::Codex => (DEFAULT_CODEX_BUDGET_BYTES, "B".to_string(), desc_bytes),
-            _ => (DEFAULT_CLAUDE_BUDGET_CHARS, "chars".to_string(), desc_chars),
+        let (reference_budget, reference_unit, used_metric) = if tool.is_codex() {
+            (DEFAULT_CODEX_BUDGET_BYTES, "B".to_string(), desc_bytes)
+        } else {
+            (DEFAULT_CLAUDE_BUDGET_CHARS, "chars".to_string(), desc_chars)
         };
         let utilization_pct = if reference_budget == 0 {
             0.0
@@ -243,7 +248,7 @@ fn build_host_budgets(
 
         out.push(HostBudgetSummary {
             tool: tool.as_str().to_string(),
-            display_name: adapter.display_name.to_string(),
+            display_name,
             tier0_count,
             tier0_stub_count,
             tier1_scene_count: scope_plan.scenes.len(),
@@ -264,9 +269,10 @@ fn build_host_budgets(
 
 fn summarize_scope_from_plan(
     scope_plan: &crate::compiler::planner::ScopePlan,
+    registry: &ToolRegistry,
     deployed: Vec<DeploymentRecord>,
 ) -> ScopeStatusSummary {
-    let host_budgets = build_host_budgets(scope_plan, &deployed);
+    let host_budgets = build_host_budgets(scope_plan, registry, &deployed);
     let declared_stubs: Vec<StubStatusEntry> = scope_plan
         .tier0_stubs
         .iter()
@@ -362,11 +368,12 @@ pub fn compute_status(ctx: &CliContext, scope: CompileScope) -> Result<(StatusRe
         },
     ) {
         Ok(plan) => {
+            let registry = ToolRegistry::with_custom(&plan.custom_tools);
             warnings.extend(plan.warnings);
             if let Some(ref g) = plan.global {
                 tier2_pool_count = g.tier2_pool_ids.len();
                 let deployed = db.list_deployments(Some("global"), Some(""))?;
-                global_summary = Some(summarize_scope_from_plan(g, deployed));
+                global_summary = Some(summarize_scope_from_plan(g, &registry, deployed));
             }
             if let Some(ref p) = plan.project {
                 let pr_str = ctx.project_root.to_string_lossy().into_owned();
@@ -374,7 +381,7 @@ pub fn compute_status(ctx: &CliContext, scope: CompileScope) -> Result<(StatusRe
                 if global_summary.is_none() {
                     tier2_pool_count = p.tier2_pool_ids.len();
                 }
-                project_summary = Some(summarize_scope_from_plan(p, deployed));
+                project_summary = Some(summarize_scope_from_plan(p, &registry, deployed));
             }
         }
         Err(err) => {

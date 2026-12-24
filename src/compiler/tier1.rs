@@ -11,7 +11,7 @@ use crate::compiler::planner::{
 };
 use crate::error::{AppError, Result};
 use crate::schema::{
-    find_skill_md_file, parse_skill_md_lenient, BudgetGuard, ToolTarget, TriggerMode,
+    find_skill_md_file, parse_skill_md_lenient, BudgetGuard, TriggerMode,
 };
 use crate::store::copy_skill_dir_safely;
 use crate::store::hash::hash_directory_with_excludes;
@@ -51,8 +51,9 @@ impl PathRewriteTarget {
         resolved: &ResolvedTargetDir,
         artifact_name: &str,
     ) -> Self {
-        if resolved.primary_tool == ToolTarget::ClaudeCode
-            && resolved.owner_tools == [ToolTarget::ClaudeCode]
+        if resolved.primary_tool.is_claude_code()
+            && resolved.owner_tools.len() == 1
+            && resolved.owner_tools[0].is_claude_code()
         {
             Self::ClaudeSkillDir
         } else if scope == DeployScope::Project {

@@ -389,7 +389,7 @@
         <header class="view-header">
           <div>
             <h1 class="view-title">同步到 AI 工具</h1>
-            <p class="view-subtitle">选择需要同步的 AI 编程工具，先预览将要更新的文件，确认无误后一键应用；每次同步都会自动留档，随时可恢复。</p>
+            <p class="view-subtitle">选择需要同步的 AI 工具，先预览将要更新的文件，确认无误后一键应用；每次同步都会自动留档，随时可恢复。</p>
           </div>
           <div class="header-actions">
             <button class="btn btn-secondary" id="btn-refresh-snapshots" type="button">刷新记录</button>
@@ -400,11 +400,24 @@
           <!-- Primary 2-Step Sync Flow -->
           <div class="bento-card deploy-controls-card">
             <div class="step-block">
-              <div class="field-label-row">
-                <h2 class="card-title">第 1 步：选择同步到哪些 AI 工具</h2>
-                <button class="btn-link" id="btn-toggle-all-targets" type="button">全选 / 常用三项</button>
+              <div class="step-header-row">
+                <div>
+                  <h2 class="card-title">第 1 步：选择同步到哪些 AI 工具</h2>
+                  <p class="card-sub tabular" id="deploy-targets-summary">正在检测本机已安装的 AI 工具…</p>
+                </div>
+                <div class="inline-actions">
+                  <button class="btn-link is-hidden" id="btn-select-detected-tools" type="button">仅选本机已安装</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-open-tool-picker" type="button">+ 添加更多 AI 工具</button>
+                </div>
               </div>
               <div class="target-checklist" id="deploy-targets-list"></div>
+              <div class="targets-save-bar is-hidden" id="deploy-targets-save-bar" role="status" aria-live="polite">
+                <span class="targets-save-note" id="deploy-targets-save-note">同步目标已调整，保存后下次打开仍自动记住。</span>
+                <div class="inline-actions">
+                  <button class="btn btn-secondary btn-xs" id="btn-reset-default-targets" type="button">恢复已保存</button>
+                  <button class="btn btn-primary btn-xs" id="btn-save-default-targets" type="button">保存为默认同步列表</button>
+                </div>
+              </div>
             </div>
 
             <div class="step-block step-block--bordered">

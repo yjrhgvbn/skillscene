@@ -1568,3 +1568,162 @@ fn playbook_7_lib_local_skill_notes() {
     assert_eq!(missing_err["ok"], false);
     assert_eq!(missing_err["errors"][0]["code"], "E_NOT_FOUND");
 }
+
+/// Playbook 8: 57-tool registry, local auto-detection (no false positive on empty ~/.agents),
+/// custom tool registration (`--no-symlink`), `tools set-targets` (with alias normalization),
+/// full compile + scan + clean + `remove-custom`.
+#[test]
+fn playbook_8_tools_registry_detect_custom_and_targets() {
+    let h = Harness::new();
+
+    // 1. `tools list --json` returns >= 56 built-in tools (50 Coding + 7 Assistant = 57)
+    let (code, all_tools, _) = h.run_json(&["tools", "list"]);
+    assert_eq!(code, 0);
+    assert!(all_tools["data"]["builtin_total"].as_u64().unwrap() >= 56);
+    assert_eq!(all_tools["data"]["total"].as_u64().unwrap(), 57);
+
+    // Filter by category=assistant -> exactly 7 personal assistant (Lobster) tools
+    let (code, assistants, _) = h.run_json(&["tools", "list", "--category", "assistant"]);
+    assert_eq!(code, 0);
+    assert_eq!(assistants["data"]["total"].as_u64().unwrap(), 7);
+
+    // 2. Empty `~/.agents/skills/` MUST NOT trigger false-positive detections
+    fs::create_dir_all(h.user_home.join(".agents/skills")).unwrap();
+    let (code, det_empty, _) = h.run_json(&["tools", "detect"]);
+    assert_eq!(code, 0);
+    assert_eq!(det_empty["data"]["total"].as_u64().unwrap(), 0);
+
+    // Create real footprints for Antigravity, OpenCode, and Hermes -> exact 3 detected (NOT gemini-cli!)
+    fs::create_dir_all(h.user_home.join(".gemini/antigravity")).unwrap();
+    fs::create_dir_all(h.user_home.join(".config/opencode")).unwrap();
+    fs::create_dir_all(h.user_home.join(".hermes")).unwrap();
+
+    let (code, det_real, _) = h.run_json(&["tools", "detect"]);
+    assert_eq!(code, 0);
+    let det_keys: Vec<&str> = det_real["data"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["key"].as_str())
+        .collect();
+    assert_eq!(det_keys, vec!["antigravity", "opencode", "hermes"]);
+
+    // 3. Register a custom tool with `--no-symlink`
+    let (code, added, _) = h.run_json(&[
+        "tools",
+        "add-custom",
+        "my_lab_bot",
+        "--name",
+        "My Lab Bot",
+        "--global-dir",
+        ".my-lab-bot/skills",
+        "--project-dir",
+        ".my-lab-bot/skills",
+        "--no-symlink",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(added["data"]["key"], "my-lab-bot");
+    assert_eq!(added["data"]["tool"]["supports_symlink"], false);
+    assert!(added["data"]["snapshot_id"].as_str().is_some());
+
+    // Attempting to shadow a built-in tool key fails cleanly with E_INVALID_CONFIG
+    let (code, shadow_err, _) = h.run_json(&[
+        "tools",
+        "add-custom",
+        "cursor",
+        "--name",
+        "Fake",
+        "--global-dir",
+        ".fake/skills",
+    ]);
+    assert_ne!(code, 0);
+    assert_eq!(shadow_err["errors"][0]["code"], "E_INVALID_CONFIG");
+
+    // 4. `tools set-targets` accepts aliases (`claude_code`, `cursor`, `windsurf`) + custom tool
+    let (code, set_res, _) = h.run_json(&[
+        "tools",
+        "set-targets",
+        "claude_code",
+        "cursor",
+        "windsurf",
+        "my-lab-bot",
+        "--scope",
+        "global",
+    ]);
+    assert_eq!(code, 0);
+    let active: Vec<&str> = set_res["data"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        active,
+        vec!["claude-code", "grok-build", "devin-local", "my-lab-bot"]
+    );
+
+    // 5. Add a skill, promote to global Tier 0, compile -> verify custom tool gets Copy & Windsurf/Claude get deployed
+    let src = h.sources.join("lab-guide");
+    h.write_skill(
+        &src,
+        "lab-guide",
+        "Lab automation standards.",
+        "",
+        "Run deterministic checks.",
+        &[],
+    );
+    assert_eq!(h.run_json(&["lib", "add", src.to_str().unwrap()]).0, 0);
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "promote",
+            "lab-guide",
+            "--to",
+            "tier0",
+            "--scope",
+            "global"
+        ])
+        .0,
+        0
+    );
+    let (code, comp, _) = h.run_json(&["compile", "--scope", "global"]);
+    assert_eq!(code, 0);
+    assert_eq!(comp["data"]["in_sync"], true);
+
+    let lab_deployed = h.user_home.join(".my-lab-bot/skills/lab-guide");
+    assert!(lab_deployed.join("SKILL.md").is_file());
+    assert!(
+        !fs::symlink_metadata(&lab_deployed)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "custom tool with --no-symlink must deploy as physical copy"
+    );
+    assert!(h
+        .user_home
+        .join(".codeium/windsurf/skills/lab-guide/SKILL.md")
+        .is_file());
+
+    // 6. `lib scan` discovers skills inside custom tool dir & recursive Hermes category subdir
+    h.write_skill(
+        &h.user_home.join(".hermes/skills/ops/k8s-helper"),
+        "k8s-helper",
+        "Kubernetes triage guide.",
+        "",
+        "Check pod events.",
+        &[],
+    );
+    let (code, scanned, _) = h.run_json(&["lib", "scan"]);
+    assert_eq!(code, 0);
+    assert!(scanned["data"]["discovered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["suggested_id"] == "k8s-helper"));
+
+    // 7. `tools remove-custom` cleans up custom tool and removes it from global defaults.targets
+    let (code, removed, _) = h.run_json(&["tools", "remove-custom", "my-lab-bot"]);
+    assert_eq!(code, 0);
+    assert_eq!(removed["data"]["removed"], "my-lab-bot");
+    assert_eq!(removed["data"]["removed_from_global_targets"], true);
+}

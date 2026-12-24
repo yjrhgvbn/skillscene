@@ -10,7 +10,8 @@ use serde::Serialize;
 use crate::compiler::planner::CompileScope;
 use crate::error::{AppError, ErrorDetail, JsonEnvelope, Result};
 use crate::schema::{
-    AgentsMdMode, GitStrategy, RiskLevel, SceneMountMode, TierRestriction, ToolTarget, TriggerMode,
+    AgentsMdMode, GitStrategy, RiskLevel, SceneMountMode, TierRestriction, ToolCategory,
+    ToolTarget, TriggerMode,
 };
 use crate::store::{resolve_user_home, SkillScenePaths};
 
@@ -134,6 +135,11 @@ pub enum Commands {
     Bridge {
         #[command(subcommand)]
         command: BridgeCommand,
+    },
+    /// Inspect supported AI tools (57 built-in + custom), auto-detect installed tools, and manage target selection
+    Tools {
+        #[command(subcommand)]
+        command: ToolsCommand,
     },
     /// Launch the embedded local Web UI (binds strictly to 127.0.0.1)
     Ui(UiArgs),
@@ -536,6 +542,73 @@ pub enum BridgeCommand {
     Status,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum ToolsCommand {
+    /// List supported built-in and custom AI tools (with optional detection and category filters)
+    List {
+        /// Only show tools detected under user_home (plus user-defined custom tools)
+        #[arg(long)]
+        detected: bool,
+        /// Filter by tool category (`coding`, `assistant`, or `custom`)
+        #[arg(long, value_enum)]
+        category: Option<ToolCategoryArg>,
+    },
+    /// Detect which AI tools are installed on this machine (strictly ignores empty ~/.agents)
+    Detect,
+    /// Register a user-defined custom AI tool in ~/.skillscene/scenes.yaml
+    AddCustom {
+        /// Custom tool key (normalized to kebab-case, e.g. `my-agent`)
+        key: String,
+        /// Human-readable display name
+        #[arg(long = "name")]
+        display_name: String,
+        /// Global skills directory (absolute path, `~/...`, or home-relative such as `.my-agent/skills`)
+        #[arg(long = "global-dir")]
+        global_dir: String,
+        /// Optional project-relative skills directory (e.g. `.my-agent/skills`)
+        #[arg(long = "project-dir")]
+        project_dir: Option<String>,
+        /// Tool category (`coding`, `assistant`, or `custom`; defaults to `custom`)
+        #[arg(long, value_enum, default_value_t = ToolCategoryArg::Custom)]
+        category: ToolCategoryArg,
+        /// Forbid symlinks and force physical copy mode for this tool
+        #[arg(long = "no-symlink")]
+        no_symlink: bool,
+    },
+    /// Remove a user-defined custom AI tool from ~/.skillscene/scenes.yaml
+    RemoveCustom {
+        /// Custom tool key to remove
+        key: String,
+    },
+    /// Set active compilation target tools for global scenes.yaml or project .skillscene.yaml
+    SetTargets {
+        /// Target tool keys (space-separated or comma-separated; supports aliases like cursor, windsurf, claude_code)
+        #[arg(required = true, value_delimiter = ',')]
+        targets: Vec<String>,
+        /// Configuration scope to update (`global` or `project`)
+        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
+        scope: SingleScopeArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ToolCategoryArg {
+    Coding,
+    #[value(alias = "lobster")]
+    Assistant,
+    Custom,
+}
+
+impl From<ToolCategoryArg> for ToolCategory {
+    fn from(value: ToolCategoryArg) -> Self {
+        match value {
+            ToolCategoryArg::Coding => Self::Coding,
+            ToolCategoryArg::Assistant => Self::Assistant,
+            ToolCategoryArg::Custom => Self::Custom,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ScopeArg {
     Global,
@@ -854,6 +927,7 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
         Some(Commands::Snapshots(args)) => commands::handle_snapshots(&ctx, args)?,
         Some(Commands::Undo(args)) => commands::handle_undo(&ctx, args)?,
         Some(Commands::Bridge { command }) => commands::handle_bridge(&ctx, command)?,
+        Some(Commands::Tools { command }) => commands::handle_tools(&ctx, command)?,
         Some(Commands::Ui(args)) => commands::handle_ui(&ctx, args)?,
     };
 

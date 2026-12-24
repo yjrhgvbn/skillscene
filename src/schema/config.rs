@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{AppError, Result};
 use crate::schema::frontmatter::{RiskLevel, SkillCapability, TierRestriction};
@@ -48,40 +48,237 @@ fn default_targets() -> Vec<ToolTarget> {
     ToolTarget::mvp0_defaults()
 }
 
-/// Supported target agent tools (Top 5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ToolTarget {
-    ClaudeCode,
-    Codex,
-    Antigravity,
-    GrokBuild,
-    GeminiCli,
+fn default_custom_category() -> ToolCategory {
+    ToolCategory::Custom
 }
 
-impl ToolTarget {
+/// High-level grouping for supported AI tools (`coding`, `assistant` / `lobster`, or `custom`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolCategory {
+    /// Coding IDEs and CLI agents (Claude Code, Codex, Grok Build, OpenCode, etc.).
+    #[default]
+    Coding,
+    /// Personal AI assistants (OpenClaw / Lobster ecosystem, Hermes Agent, WorkBuddy, etc.).
+    #[serde(alias = "lobster")]
+    Assistant,
+    /// User-defined custom tools registered under `custom_tools` in `scenes.yaml`.
+    Custom,
+}
+
+impl ToolCategory {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "claude-code",
-            Self::Codex => "codex",
-            Self::Antigravity => "antigravity",
-            Self::GrokBuild => "grok-build",
-            Self::GeminiCli => "gemini-cli",
+            Self::Coding => "coding",
+            Self::Assistant => "assistant",
+            Self::Custom => "custom",
         }
+    }
+}
+
+impl fmt::Display for ToolCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ToolCategory {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "coding" => Ok(Self::Coding),
+            "assistant" | "lobster" => Ok(Self::Assistant),
+            "custom" => Ok(Self::Custom),
+            other => Err(AppError::invalid_config(format!(
+                "Unknown tool category '{}'. Valid values: coding, assistant, custom",
+                other
+            ))),
+        }
+    }
+}
+
+/// Validates a canonical kebab-case tool key (`^[a-z0-9]+(-[a-z0-9]+)*$`, 1..=64 chars).
+pub fn validate_tool_key(key: &str) -> Result<()> {
+    if key.is_empty() || key.len() > MAX_SKILL_ID_LEN {
+        return Err(AppError::invalid_config(format!(
+            "tool key '{}' must be 1..={} characters",
+            key, MAX_SKILL_ID_LEN
+        )));
+    }
+    let bytes = key.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return Err(AppError::invalid_config(format!(
+            "tool key '{}' must match ^[a-z0-9]+(-[a-z0-9]+)*$",
+            key
+        )));
+    }
+    let mut prev_hyphen = false;
+    for &b in bytes {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_hyphen = false;
+        } else if b == b'-' {
+            if prev_hyphen {
+                return Err(AppError::invalid_config(format!(
+                    "tool key '{}' must not contain consecutive hyphens",
+                    key
+                )));
+            }
+            prev_hyphen = true;
+        } else {
+            return Err(AppError::invalid_config(format!(
+                "tool key '{}' contains invalid character '{}'; allowed: [a-z0-9-]",
+                key, b as char
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Extensible, alias-normalized target agent tool key (built-in 57 tools or user-defined custom tool).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ToolTarget(String);
+
+impl ToolTarget {
+    pub const CLAUDE_CODE: &'static str = "claude-code";
+    pub const CODEX: &'static str = "codex";
+    pub const ANTIGRAVITY: &'static str = "antigravity";
+    pub const GROK_BUILD: &'static str = "grok-build";
+    pub const GROK_CLI: &'static str = "grok-cli";
+    pub const GEMINI_CLI: &'static str = "gemini-cli";
+    pub const DEVIN_LOCAL: &'static str = "devin-local";
+    pub const MIMO_CODE: &'static str = "mimo-code";
+
+    pub fn claude_code() -> Self {
+        Self(Self::CLAUDE_CODE.to_string())
+    }
+
+    pub fn codex() -> Self {
+        Self(Self::CODEX.to_string())
+    }
+
+    pub fn antigravity() -> Self {
+        Self(Self::ANTIGRAVITY.to_string())
+    }
+
+    pub fn grok_build() -> Self {
+        Self(Self::GROK_BUILD.to_string())
+    }
+
+    pub fn grok_cli() -> Self {
+        Self(Self::GROK_CLI.to_string())
+    }
+
+    pub fn gemini_cli() -> Self {
+        Self(Self::GEMINI_CLI.to_string())
+    }
+
+    pub fn devin_local() -> Self {
+        Self(Self::DEVIN_LOCAL.to_string())
+    }
+
+    pub fn mimo_code() -> Self {
+        Self(Self::MIMO_CODE.to_string())
+    }
+
+    /// Constructs a `ToolTarget` from a known-canonical built-in key.
+    pub fn from_canonical(canonical: &str) -> Self {
+        debug_assert!(validate_tool_key(canonical).is_ok());
+        Self(canonical.to_string())
+    }
+
+    /// Normalizes a raw tool key (trims, lowercases, maps `_` -> `-`, resolves known aliases)
+    /// and validates kebab-case syntax.
+    pub fn normalize_raw(raw: &str) -> Result<String> {
+        let lowered = raw.trim().to_ascii_lowercase().replace('_', "-");
+        if lowered.is_empty() {
+            return Err(AppError::invalid_config("Target tool key must not be empty"));
+        }
+        let mapped = match lowered.as_str() {
+            "claude" | "claude-code" => Self::CLAUDE_CODE,
+            "codex" | "codex-cli" | "openai-codex" => Self::CODEX,
+            "antigravity" | "agy" => Self::ANTIGRAVITY,
+            "cursor" | "grok-build" => Self::GROK_BUILD,
+            "grok" | "grok-cli" | "grok-build-cli" => Self::GROK_CLI,
+            "gemini" | "gemini-cli" => Self::GEMINI_CLI,
+            "windsurf" | "devin-local" => Self::DEVIN_LOCAL,
+            "copilot" | "github-copilot" => "github-copilot",
+            "roo" | "roo-code" => "roo-code",
+            "kilo" | "kilo-code" => "kilo-code",
+            "kimi" | "kimi-code" | "kimi-code-cli" => "kimi",
+            "omp" | "omp-agent" => "omp-agent",
+            "mimo" | "mimo-code" | "mimocode" => Self::MIMO_CODE,
+            "minimax" | "minimax-code" => "minimax-code",
+            "qwen" | "qwen-code" => "qwen-code",
+            "deepseek" | "deepseek-harness" => "deepseek-harness",
+            "gitlab" | "gitlab-duo" => "gitlab-duo",
+            "mistral" | "mistral-vibe" => "mistral-vibe",
+            "hermes" | "hermes-agent" => "hermes",
+            "workbuddy-ai" | "workbuddy-overseas" => "workbuddy-overseas",
+            other => {
+                validate_tool_key(other)?;
+                return Ok(other.to_string());
+            }
+        };
+        Ok(mapped.to_string())
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        Ok(Self(Self::normalize_raw(raw)?))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_claude_code(&self) -> bool {
+        self.0 == Self::CLAUDE_CODE
+    }
+
+    pub fn is_codex(&self) -> bool {
+        self.0 == Self::CODEX
+    }
+
+    pub fn is_antigravity(&self) -> bool {
+        self.0 == Self::ANTIGRAVITY
+    }
+
+    pub fn is_grok_build(&self) -> bool {
+        self.0 == Self::GROK_BUILD
+    }
+
+    pub fn is_gemini_cli(&self) -> bool {
+        self.0 == Self::GEMINI_CLI
+    }
+
+    pub fn is_mimo_code(&self) -> bool {
+        self.0 == Self::MIMO_CODE
     }
 
     pub fn mvp0_defaults() -> Vec<Self> {
-        vec![Self::ClaudeCode, Self::Codex, Self::Antigravity]
+        vec![Self::claude_code(), Self::codex(), Self::antigravity()]
     }
 
-    pub fn all() -> Vec<Self> {
+    pub fn top5() -> Vec<Self> {
         vec![
-            Self::ClaudeCode,
-            Self::Codex,
-            Self::Antigravity,
-            Self::GrokBuild,
-            Self::GeminiCli,
+            Self::claude_code(),
+            Self::codex(),
+            Self::antigravity(),
+            Self::grok_build(),
+            Self::gemini_cli(),
         ]
+    }
+
+    /// Returns the Top 5 default core tools (preserved for backwards compatibility).
+    pub fn all() -> Vec<Self> {
+        Self::top5()
+    }
+}
+
+impl AsRef<str> for ToolTarget {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 
@@ -95,18 +292,100 @@ impl FromStr for ToolTarget {
     type Err = AppError;
 
     fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "claude-code" | "claude" => Ok(Self::ClaudeCode),
-            "codex" => Ok(Self::Codex),
-            "antigravity" => Ok(Self::Antigravity),
-            "grok-build" | "cursor" | "grok" => Ok(Self::GrokBuild),
-            "gemini-cli" | "gemini" => Ok(Self::GeminiCli),
-            other => Err(AppError::invalid_config(format!(
-                "Unknown target tool '{}'. Valid values: claude-code, codex, antigravity, grok-build, gemini-cli",
-                other
-            ))),
+        Self::parse(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolTarget {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// User-defined custom AI tool configured in `~/.skillscene/scenes.yaml` under `custom_tools`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomToolConfig {
+    pub display_name: String,
+    /// Global skills directory (absolute path, `~/...`, or home-relative such as `.my-agent/skills`).
+    pub global_skills_dir: String,
+    /// Optional project-relative skills directory (e.g. `.my-agent/skills`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_skills_dir: Option<String>,
+    #[serde(default = "default_custom_category")]
+    pub category: ToolCategory,
+    #[serde(default = "default_true")]
+    pub supports_symlink: bool,
+}
+
+/// Validates a custom tool definition (key format and safe global/project directory paths).
+pub fn validate_custom_tool(key: &str, cfg: &CustomToolConfig) -> Result<()> {
+    validate_tool_key(key)?;
+    if cfg.display_name.trim().is_empty() {
+        return Err(AppError::invalid_config(format!(
+            "custom_tools.{key}.display_name must not be empty"
+        )));
+    }
+
+    let global_dir = cfg.global_skills_dir.trim();
+    if global_dir.is_empty() || global_dir.contains('\0') {
+        return Err(AppError::invalid_config(format!(
+            "custom_tools.{key}.global_skills_dir must be a non-empty valid path"
+        )));
+    }
+    let global_check_str = global_dir
+        .strip_prefix("~/")
+        .or_else(|| global_dir.strip_prefix("~\\"))
+        .unwrap_or(global_dir);
+    if global_check_str.is_empty() || global_dir == "~" {
+        return Err(AppError::invalid_config(format!(
+            "custom_tools.{key}.global_skills_dir must point to a skills subdirectory, not '~'"
+        )));
+    }
+    if Path::new(global_check_str)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(AppError::invalid_config(format!(
+            "custom_tools.{key}.global_skills_dir '{}' must not contain '..' traversal segments",
+            cfg.global_skills_dir
+        )));
+    }
+
+    if let Some(ref proj_dir) = cfg.project_skills_dir {
+        let trimmed = proj_dir.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(AppError::invalid_config(format!(
+                "custom_tools.{key}.project_skills_dir must not be empty when specified"
+            )));
+        }
+        if trimmed.starts_with('~') {
+            return Err(AppError::invalid_config(format!(
+                "custom_tools.{key}.project_skills_dir '{}' must be a project-relative path (not '~')",
+                proj_dir
+            )));
+        }
+        let proj_path = Path::new(trimmed);
+        if proj_path.is_absolute()
+            || proj_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(AppError::invalid_config(format!(
+                "custom_tools.{key}.project_skills_dir '{}' must be a safe relative path inside the project",
+                proj_dir
+            )));
         }
     }
+
+    Ok(())
 }
 
 /// Tier 0 synchronization strategy (`auto` chooses symlink/copy per host matrix; Tier 1 is always materialized copy).
@@ -369,6 +648,8 @@ pub struct GlobalConfig {
     pub scenes: BTreeMap<String, SceneConfig>,
     #[serde(default)]
     pub tier2: Tier2Config,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_tools: BTreeMap<String, CustomToolConfig>,
 }
 
 impl Default for GlobalConfig {
@@ -379,6 +660,7 @@ impl Default for GlobalConfig {
             direct: Vec::new(),
             scenes: BTreeMap::new(),
             tier2: Tier2Config::default(),
+            custom_tools: BTreeMap::new(),
         }
     }
 }
@@ -645,6 +927,10 @@ impl GlobalConfig {
 
         for excluded in &self.tier2.exclude_from_search {
             validate_skill_id(excluded)?;
+        }
+
+        for (custom_key, custom_cfg) in &self.custom_tools {
+            validate_custom_tool(custom_key, custom_cfg)?;
         }
 
         Ok(warnings)
@@ -1152,7 +1438,7 @@ scenes:
         assert!(loaded.has_local_override);
         assert_eq!(
             loaded.config.targets,
-            vec![ToolTarget::ClaudeCode, ToolTarget::GeminiCli]
+            vec![ToolTarget::claude_code(), ToolTarget::gemini_cli()]
         );
         assert_eq!(loaded.config.agents_md, AgentsMdMode::ManagedBlock);
         assert_eq!(loaded.config.direct.exclude, vec!["playwright-e2e"]);
@@ -1299,5 +1585,89 @@ scenes:
             Tier1CapabilityPolicy::Block
         );
         assert!("invalid".parse::<Tier1CapabilityPolicy>().is_err());
+    }
+
+    #[test]
+    fn tool_target_normalizes_aliases_underscores_and_validates_custom_tools() {
+        assert_eq!(
+            "claude_code".parse::<ToolTarget>().unwrap(),
+            ToolTarget::claude_code()
+        );
+        assert_eq!(
+            "cursor".parse::<ToolTarget>().unwrap(),
+            ToolTarget::grok_build()
+        );
+        assert_eq!(
+            "windsurf".parse::<ToolTarget>().unwrap(),
+            ToolTarget::devin_local()
+        );
+        assert_eq!(
+            "gemini_cli".parse::<ToolTarget>().unwrap(),
+            ToolTarget::gemini_cli()
+        );
+        assert_eq!(
+            "github_copilot".parse::<ToolTarget>().unwrap().as_str(),
+            "github-copilot"
+        );
+        assert_eq!(
+            "grok".parse::<ToolTarget>().unwrap(),
+            ToolTarget::grok_cli()
+        );
+        assert_eq!(
+            "mimo_code".parse::<ToolTarget>().unwrap(),
+            ToolTarget::mimo_code()
+        );
+        assert_eq!(
+            "my_custom_bot".parse::<ToolTarget>().unwrap().as_str(),
+            "my-custom-bot"
+        );
+        assert!("../evil".parse::<ToolTarget>().is_err());
+        assert!("".parse::<ToolTarget>().is_err());
+
+        // YAML with aliases + custom_tools round-trips cleanly
+        let yaml = r#"
+version: 1
+defaults:
+  targets: [claude_code, cursor, windsurf, my-agent]
+custom_tools:
+  my-agent:
+    display_name: "My Agent"
+    global_skills_dir: ".my-agent/skills"
+    project_skills_dir: ".my-agent/skills"
+    category: custom
+    supports_symlink: false
+"#;
+        let cfg: GlobalConfig = serde_yaml::from_str(yaml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.defaults.targets,
+            vec![
+                ToolTarget::claude_code(),
+                ToolTarget::grok_build(),
+                ToolTarget::devin_local(),
+                ToolTarget::parse("my-agent").unwrap(),
+            ]
+        );
+        assert_eq!(cfg.custom_tools.len(), 1);
+        assert!(!cfg.custom_tools["my-agent"].supports_symlink);
+
+        // Traversal in global_skills_dir or absolute project_skills_dir MUST be rejected
+        let bad_global = CustomToolConfig {
+            display_name: "Bad".into(),
+            global_skills_dir: "../escape".into(),
+            project_skills_dir: None,
+            category: ToolCategory::Custom,
+            supports_symlink: true,
+        };
+        assert!(validate_custom_tool("bad-tool", &bad_global).is_err());
+
+        let bad_proj = CustomToolConfig {
+            display_name: "Bad".into(),
+            global_skills_dir: ".ok/skills".into(),
+            project_skills_dir: Some("/abs/skills".into()),
+            category: ToolCategory::Custom,
+            supports_symlink: true,
+        };
+        assert!(validate_custom_tool("bad-tool", &bad_proj).is_err());
     }
 }
