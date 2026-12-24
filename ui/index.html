@@ -4,14 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="skillscene-token" content="__SKILLSCENE_CSRF_TOKEN__">
-  <title>SkillScene — AI-Native 技能编排台</title>
+  <title>SkillScene · AI 技能管家</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <div class="ambient-layer" aria-hidden="true"></div>
 
-  <div class="app-shell">
-    <!-- Left Navigation Sidebar -->
+  <div class="app-shell" id="app-shell">
+    <!-- Left Navigation Sidebar (3 + 1 Minimal Structure) -->
     <aside class="sidebar" aria-label="主导航">
       <div class="sidebar-top">
         <div class="brand-header">
@@ -26,8 +26,8 @@
           <div class="brand-copy">
             <div class="brand-title">SkillScene</div>
             <div class="brand-meta">
-              <span class="brand-subtitle">四层编排台</span>
-              <span id="sidebar-version" class="mono-micro">v—</span>
+              <span class="brand-subtitle">AI 技能管家</span>
+              <span id="sidebar-version" class="mono-meta">v0.1</span>
             </div>
           </div>
         </div>
@@ -35,37 +35,42 @@
         <div class="workspace-card" id="sidebar-workspace">
           <div class="workspace-card-label">
             <span class="status-dot" id="workspace-dot" aria-hidden="true"></span>
-            <span id="workspace-mode-label">检测工作区中…</span>
+            <span id="workspace-mode-label">正在检查工作区…</span>
           </div>
-          <div class="workspace-path mono" id="sidebar-project-path" title="">—</div>
+          <div class="workspace-path mono" id="sidebar-project-path" title="">正在读取路径</div>
         </div>
 
-        <nav class="nav-list" role="tablist" aria-label="功能视图">
-          <button class="nav-item is-active" data-view="overview" role="tab" aria-selected="true">
-            <span class="nav-icon" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
-                <rect x="2.5" y="2.5" width="6.5" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.8"/>
-                <rect x="11" y="2.5" width="6.5" height="4" rx="1.2" stroke="currentColor" stroke-width="1.8"/>
-                <rect x="2.5" y="11" width="6.5" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.8"/>
-                <rect x="11" y="8.5" width="6.5" height="9" rx="1.2" stroke="currentColor" stroke-width="1.8"/>
-              </svg>
-            </span>
-            <span class="nav-label">总览与体检</span>
-            <kbd class="nav-kbd">1</kbd>
-          </button>
-
-          <button class="nav-item" data-view="library" role="tab" aria-selected="false">
+        <nav class="nav-list" id="primary-nav" role="tablist" aria-label="功能导航" aria-orientation="vertical">
+          <button
+            class="nav-item is-active"
+            id="tab-library"
+            data-view="library"
+            role="tab"
+            aria-selected="true"
+            aria-controls="view-library"
+            tabindex="0"
+            type="button"
+          >
             <span class="nav-icon" aria-hidden="true">
               <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
                 <path d="M3.5 4.5C3.5 3.67 4.17 3 5 3H15C15.83 3 16.5 3.67 16.5 4.5V16.5L10 13.5L3.5 16.5V4.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
               </svg>
             </span>
-            <span class="nav-label">技能库</span>
+            <span class="nav-label">我的技能</span>
             <span class="nav-count mono" id="nav-count-library">0</span>
-            <kbd class="nav-kbd">2</kbd>
+            <kbd class="nav-kbd">1</kbd>
           </button>
 
-          <button class="nav-item" data-view="scenes" role="tab" aria-selected="false">
+          <button
+            class="nav-item"
+            id="tab-scenes"
+            data-view="scenes"
+            role="tab"
+            aria-selected="false"
+            aria-controls="view-scenes"
+            tabindex="-1"
+            type="button"
+          >
             <span class="nav-icon" aria-hidden="true">
               <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
                 <path d="M10 2.5L17.5 6.5L10 10.5L2.5 6.5L10 2.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
@@ -73,12 +78,21 @@
                 <path d="M2.5 14L10 18L17.5 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </span>
-            <span class="nav-label">场景编排</span>
+            <span class="nav-label">场景分组</span>
             <span class="nav-count mono" id="nav-count-scenes">0</span>
-            <kbd class="nav-kbd">3</kbd>
+            <kbd class="nav-kbd">2</kbd>
           </button>
 
-          <button class="nav-item" data-view="deploy" role="tab" aria-selected="false">
+          <button
+            class="nav-item"
+            id="tab-sync"
+            data-view="sync"
+            role="tab"
+            aria-selected="false"
+            aria-controls="view-sync"
+            tabindex="-1"
+            type="button"
+          >
             <span class="nav-icon" aria-hidden="true">
               <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
                 <path d="M4 10H15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
@@ -86,194 +100,78 @@
                 <path d="M4 4.5V15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
               </svg>
             </span>
-            <span class="nav-label">编译部署与快照</span>
-            <kbd class="nav-kbd">4</kbd>
+            <span class="nav-label">同步到 AI 工具</span>
+            <span class="nav-sync-dot is-hidden" id="nav-sync-dot" aria-label="有未同步改动"></span>
+            <kbd class="nav-kbd">3</kbd>
           </button>
 
-          <button class="nav-item" data-view="search" role="tab" aria-selected="false">
+          <div class="nav-separator" role="separator"></div>
+
+          <button
+            class="nav-item nav-item--secondary"
+            id="tab-health"
+            data-view="health"
+            role="tab"
+            aria-selected="false"
+            aria-controls="view-health"
+            tabindex="-1"
+            type="button"
+          >
             <span class="nav-icon" aria-hidden="true">
               <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
-                <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/>
-                <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M10 6.5V10.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                <circle cx="10" cy="13.5" r="0.9" fill="currentColor"/>
               </svg>
             </span>
-            <span class="nav-label">Tier 2 检索台</span>
-            <kbd class="nav-kbd">5</kbd>
+            <span class="nav-label">健康与诊断</span>
+            <span class="nav-alert-pill is-hidden mono" id="nav-health-pill">0</span>
+            <kbd class="nav-kbd">4</kbd>
           </button>
         </nav>
       </div>
 
       <div class="sidebar-footer">
-        <div class="sidebar-quick-title">快捷操作</div>
-        <button class="btn btn-primary btn-block" id="btn-quick-preview" type="button">
-          <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M4.5 10.5L8.2 14.2L15.8 6.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span>预览编译 Diff</span>
-        </button>
-        <button class="btn btn-secondary btn-block" id="btn-quick-undo" type="button">
-          <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M7.5 6L3.5 10L7.5 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M4 10H12.5C14.7 10 16.5 11.8 16.5 14V14.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-          </svg>
-          <span>撤销回滚</span>
-        </button>
-        <div class="sidebar-hint">
-          <span>本地安全隔离 · 零外链</span>
-          <span id="sidebar-home-path" class="mono-micro" title="">~/.skillscene</span>
-        </div>
+        <div class="sidebar-trust-note">本机运行 · 数据仅存本地</div>
+        <div id="sidebar-home-path" class="mono-meta" title="">~/.skillscene</div>
       </div>
     </aside>
 
     <!-- Main Workspace Area -->
     <main class="main-content" id="main-content">
-      <!-- ==================== VIEW 1: OVERVIEW ==================== -->
-      <section class="view is-active" id="view-overview" data-view-panel="overview">
-        <header class="view-header">
-          <div>
-            <div class="eyebrow">OVERVIEW &amp; DIAGNOSTICS</div>
-            <h1 class="view-title">总览与体检</h1>
-            <p class="view-subtitle">实时掌握四层技能拓扑、多宿主上下文预算与诚实分口径遥测状态。</p>
+      <!-- Sticky Global Sync Status Banner -->
+      <div class="sync-banner is-hidden" id="global-sync-banner" role="region" aria-label="待同步改动提示">
+        <div class="sync-banner-left">
+          <span class="status-dot status-dot--warn" aria-hidden="true"></span>
+          <div class="sync-banner-copy">
+            <strong id="sync-banner-title">有未同步的配置改动</strong>
+            <span id="sync-banner-detail" class="muted-text"></span>
           </div>
-          <div class="header-actions">
-            <div class="segmented" id="overview-scope-tabs" role="group" aria-label="统计作用域">
-              <button class="seg-btn is-active" data-scope="all" type="button">全部</button>
-              <button class="seg-btn" data-scope="global" type="button">全局</button>
-              <button class="seg-btn" data-scope="project" type="button">项目</button>
-            </div>
-            <button class="btn btn-secondary" id="btn-refresh-overview" type="button">刷新状态</button>
-          </div>
-        </header>
-
-        <!-- Bento KPI Cards -->
-        <div class="bento-kpi-grid" id="overview-kpi-grid">
-          <article class="bento-card kpi-card kpi-card--featured" style="--index:0">
-            <div class="kpi-top">
-              <span class="badge badge-neutral">Central Store</span>
-              <span class="kpi-en">Library</span>
-            </div>
-            <div class="kpi-value" id="kpi-library">—</div>
-            <div class="kpi-label">中央库技能总数</div>
-            <div class="kpi-foot" id="kpi-library-sub">所有版本与元数据的唯一真源</div>
-          </article>
-
-          <article class="bento-card kpi-card" style="--index:1">
-            <div class="kpi-top">
-              <span class="badge badge-blue">Tier 0</span>
-              <span class="kpi-en">Direct</span>
-            </div>
-            <div class="kpi-value" id="kpi-tier0">—</div>
-            <div class="kpi-label">Tier 0 原生直挂</div>
-            <div class="kpi-foot">高频核心与特权技能</div>
-          </article>
-
-          <article class="bento-card kpi-card" style="--index:2">
-            <div class="kpi-top">
-              <span class="badge badge-yellow">Tier 0-Stub</span>
-              <span class="kpi-en">Silent Stub</span>
-            </div>
-            <div class="kpi-value" id="kpi-tier0-stub">—</div>
-            <div class="kpi-label">Tier 0-Stub 静默原生</div>
-            <div class="kpi-foot">场景内含脚本/特权成员原生副本</div>
-          </article>
-
-          <article class="bento-card kpi-card" style="--index:3">
-            <div class="kpi-top">
-              <span class="badge badge-green">Tier 1</span>
-              <span class="kpi-en">Scenes</span>
-            </div>
-            <div class="kpi-value" id="kpi-tier1">—</div>
-            <div class="kpi-label">Tier 1 场景包</div>
-            <div class="kpi-foot">按领域聚合的实体编译路由</div>
-          </article>
-
-          <article class="bento-card kpi-card" style="--index:4">
-            <div class="kpi-top">
-              <span class="badge badge-neutral">Tier 2</span>
-              <span class="kpi-en">Search Pool</span>
-            </div>
-            <div class="kpi-value" id="kpi-tier2">—</div>
-            <div class="kpi-label">Tier 2 检索池</div>
-            <div class="kpi-foot">零常驻开销 · 按需 FTS5 检索</div>
-          </article>
         </div>
+        <div class="sync-banner-actions">
+          <label class="checkbox-inline sync-auto-label" for="toggle-auto-sync" title="开启后，每次修改常驻、场景或删除技能会自动安全同步受管目录（绝不覆盖未托管旧文件）">
+            <input type="checkbox" id="toggle-auto-sync">
+            <span>改动后自动同步</span>
+          </label>
+          <button class="btn btn-secondary btn-sm" id="btn-banner-preview" type="button">查看变更</button>
+          <button class="btn btn-primary btn-sm" id="btn-banner-sync" type="button">立即同步</button>
+        </div>
+      </div>
 
-        <!-- Host Budgets Section -->
-        <section class="panel-section">
-          <div class="section-head">
-            <div>
-              <h2 class="section-title">各 AI 工具上下文预算</h2>
-              <p class="section-desc">按宿主实测上限监控系统提示词占用：Claude Code 1% 预算、Codex 8,000B / 256B 警戒、Antigravity 20k tokens / 24KB 正文。</p>
-            </div>
-            <span class="mono-micro" id="overview-bridge-pill">CLI Bridge: —</span>
-          </div>
-          <div class="budget-grid" id="overview-budgets">
-            <div class="empty-inline">正在加载宿主预算…</div>
-          </div>
-        </section>
-
-        <!-- Doctor Diagnostics Section -->
-        <section class="panel-section">
-          <div class="section-head">
-            <div>
-              <h2 class="section-title">Doctor 静态体检与告警</h2>
-              <p class="section-desc">检查能力门禁、触发词重叠、256B/24KB 体积警戒、CLI 桥接及磁盘漂移。</p>
-            </div>
-            <div class="pill-group" id="doctor-summary-pills"></div>
-          </div>
-          <div class="bento-card card-flush" id="overview-doctor-list">
-            <div class="empty-inline">正在执行体检…</div>
-          </div>
-        </section>
-
-        <!-- Honest Split Audit Section -->
-        <section class="panel-section">
-          <div class="section-head">
-            <div>
-              <h2 class="section-title">诚实分口径 Audit 面板</h2>
-              <p class="section-desc">严格区分可精确观测的 CLI 检索遥测与宿主直读的静态健康体检，绝不伪造调用次数。</p>
-            </div>
-          </div>
-          <div class="audit-split-grid">
-            <article class="bento-card" id="audit-tier2-panel">
-              <div class="card-header-row">
-                <div>
-                  <span class="badge badge-blue">精确计数 · exact_cli_telemetry</span>
-                  <h3 class="card-title">Tier 2 检索池真实 load 统计</h3>
-                </div>
-                <span class="mono-micro" id="audit-t2-window">近 30 天</span>
-              </div>
-              <div id="audit-tier2-body">
-                <div class="empty-inline">加载中…</div>
-              </div>
-            </article>
-
-            <article class="bento-card" id="audit-static-panel">
-              <div class="card-header-row">
-                <div>
-                  <span class="badge badge-neutral">仅静态体检 · static_health_only</span>
-                  <h3 class="card-title">Tier 0 / Tier 1 静态健康清单</h3>
-                </div>
-                <span class="mono-micro" id="audit-drift-badge">漂移: —</span>
-              </div>
-              <div class="honest-callout" id="audit-static-disclaimer">
-                Tier 0 与 Tier 1 产物由 AI 宿主直接读取，不经过 SkillScene CLI，系统绝不伪造其调用次数，仅如实呈现静态预算、能力与漂移体检。
-              </div>
-              <div id="audit-static-body">
-                <div class="empty-inline">加载中…</div>
-              </div>
-            </article>
-          </div>
-        </section>
-      </section>
-
-      <!-- ==================== VIEW 2: LIBRARY ==================== -->
-      <section class="view" id="view-library" data-view-panel="library">
+      <!-- ==================== VIEW 1 (DEFAULT): MY SKILLS ==================== -->
+      <section class="view is-active" id="view-library" data-view-panel="library" role="tabpanel" aria-labelledby="tab-library">
         <header class="view-header">
           <div>
-            <div class="eyebrow">CENTRAL SKILL STORE</div>
-            <h1 class="view-title">技能库</h1>
-            <p class="view-subtitle">统一管理中央库技能、脚本供应链信任态与四层挂载归属。</p>
+            <div class="title-with-help">
+              <h1 class="view-title">我的技能</h1>
+              <button
+                class="help-tip-btn"
+                type="button"
+                data-help-tip="常驻开启：每次对话 AI 都能直接看到；场景分组：按主题打包，只在需要时加载；暂存：零占用存放在本地，需要时 AI 仍可按需搜到。"
+                aria-label="了解三种技能状态的区别"
+              >?</button>
+            </div>
+            <p class="view-subtitle">集中管理本机所有 AI 技能，按需设为常驻、编入场景分组或留作暂存，节省对话上下文空间。</p>
           </div>
           <div class="header-actions">
             <button class="btn btn-secondary" id="btn-open-scan" type="button">扫描本机技能</button>
@@ -281,53 +179,70 @@
           </div>
         </header>
 
-        <div class="toolbar-card">
+        <div class="toolbar-card" id="lib-toolbar">
           <div class="search-field">
-            <svg class="search-field-icon" width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <svg class="search-field-icon" width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/>
               <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
             </svg>
-            <input type="search" id="lib-search-input" class="input-plain" placeholder="搜索技能 ID、名称、描述或本地备注… (快捷键 /)" autocomplete="off">
+            <label for="lib-search-input" class="sr-only">搜索技能名称、说明或个人备忘</label>
+            <input
+              type="search"
+              id="lib-search-input"
+              class="input-plain"
+              placeholder="搜索技能名称、说明或个人备忘…（按 / 聚焦）"
+              autocomplete="off"
+            >
           </div>
 
           <div class="toolbar-filters">
-            <div class="segmented" id="lib-tier-filter" role="group" aria-label="按层级过滤">
-              <button class="seg-btn is-active" data-tier="all" type="button">全部</button>
-              <button class="seg-btn" data-tier="tier0" type="button">Tier 0</button>
-              <button class="seg-btn" data-tier="tier0_stub" type="button">Tier 0-Stub</button>
-              <button class="seg-btn" data-tier="tier1" type="button">Tier 1</button>
-              <button class="seg-btn" data-tier="tier2" type="button">Tier 2</button>
+            <div class="segmented" id="lib-state-filter" role="group" aria-label="按启用状态筛选">
+              <button class="seg-btn is-active" data-state="all" aria-pressed="true" type="button">全部</button>
+              <button class="seg-btn" data-state="always_on" aria-pressed="false" type="button">常驻开启</button>
+              <button class="seg-btn" data-state="grouped" aria-pressed="false" type="button">场景分组</button>
+              <button class="seg-btn" data-state="stashed" aria-pressed="false" type="button">暂存未常驻</button>
             </div>
 
-            <select id="lib-cap-filter" class="select-compact" aria-label="按能力与脚本过滤">
-              <option value="all">全部能力 / 脚本</option>
-              <option value="pure_knowledge">纯知识 (Pure)</option>
-              <option value="scripts_unreviewed">含脚本 (未审)</option>
-              <option value="scripts_reviewed">含脚本 (已信任)</option>
-              <option value="context_fork">Fork 隔离</option>
-              <option value="elevated_perms">工具权限 / Hooks / Paths</option>
-              <option value="tier0_only">仅限原生 (Tier 0 / Stub)</option>
+            <label for="lib-type-filter" class="sr-only">按技能类型筛选</label>
+            <select id="lib-type-filter" class="select-compact">
+              <option value="all">全部类型</option>
+              <option value="scripts_unreviewed">含脚本 · 待审阅</option>
+              <option value="scripts_reviewed">已信任脚本</option>
+              <option value="pure_doc">纯文档技能</option>
             </select>
           </div>
         </div>
 
         <div class="list-meta-bar">
-          <span id="lib-result-count" class="muted-text">共 0 项技能</span>
-          <button class="btn-link" id="btn-refresh-library" type="button">重新加载</button>
+          <span id="lib-result-count" class="muted-text tabular">正在加载技能列表…</span>
+          <div class="inline-actions">
+            <button class="btn-link is-hidden" id="btn-lib-reset-filters" type="button">重置筛选</button>
+            <button class="btn-link" id="btn-refresh-library" type="button">刷新列表</button>
+          </div>
         </div>
 
         <div class="skill-card-grid" id="lib-card-grid">
-          <div class="empty-state">正在加载技能库…</div>
+          <div class="empty-state">
+            <h2>正在读取本地技能库</h2>
+            <p>请稍候片刻…</p>
+          </div>
         </div>
       </section>
 
-      <!-- ==================== VIEW 3: SCENES ==================== -->
-      <section class="view" id="view-scenes" data-view-panel="scenes">
+      <!-- ==================== VIEW 2: SCENES ==================== -->
+      <section class="view" id="view-scenes" data-view-panel="scenes" role="tabpanel" aria-labelledby="tab-scenes">
         <header class="view-header">
           <div>
-            <div class="eyebrow">TIER 1 SCENE ORCHESTRATION</div>
-            <h1 class="view-title">场景编排</h1>
-            <p class="view-subtitle">将相关技能编排为场景路由包，精准控制 220B 触发关键词、Inline / Tier 0-Stub 挂载策略与 24KB 正文体积。</p>
+            <div class="title-with-help">
+              <h1 class="view-title">场景分组</h1>
+              <button
+                class="help-tip-btn"
+                type="button"
+                data-help-tip="把同一类工作的多个技能打成一个场景包（如 UI 精修、研发质检）。对话时只需匹配一个场景入口，大幅减少无关提示词占用。"
+                aria-label="了解场景分组的作用"
+              >?</button>
+            </div>
+            <p class="view-subtitle">按工作场景把相关技能打包组合，让 AI 在合适时机精准加载整套经验。</p>
           </div>
           <div class="header-actions">
             <button class="btn btn-primary" id="btn-open-create-scene" type="button">新建场景</button>
@@ -335,82 +250,119 @@
         </header>
 
         <div class="scenes-split">
-          <!-- Left: Scene List -->
-          <aside class="bento-card scenes-sidebar-pane">
+          <!-- Left: Scene List (Global + Project) -->
+          <aside class="bento-card scenes-sidebar-pane" aria-label="场景列表">
             <div class="pane-head">
-              <span class="pane-title">已配置场景</span>
-              <span class="mono-micro" id="scenes-total-count">0 个</span>
+              <h2 class="pane-title">全部场景</h2>
+              <span class="mono-meta tabular" id="scenes-total-count">0 个</span>
             </div>
             <div class="scene-list" id="scene-list">
-              <div class="empty-inline">加载中…</div>
+              <div class="empty-inline">正在加载场景…</div>
             </div>
           </aside>
 
-          <!-- Right: Scene Editor + Live Preview -->
+          <!-- Right: Scene Editor -->
           <div class="scenes-editor-pane" id="scene-editor-pane">
             <div class="empty-state" id="scene-empty-selection">
-              <h3>选择一个场景开始编排</h3>
-              <p>从左侧列表选择已有场景，或点击右上角“新建场景”创建首个 Tier 1 场景包。</p>
+              <h2>选择一个场景开始整理</h2>
+              <p>从左侧选择已有场景，或点击右上角“新建场景”把常用技能按工作流归组。</p>
+              <div class="inline-actions" style="justify-content:center;">
+                <button class="btn btn-primary" id="btn-empty-create-scene" type="button">新建第一个场景</button>
+              </div>
             </div>
 
             <div class="scene-workspace is-hidden" id="scene-workspace">
-              <!-- Editor Header -->
               <div class="bento-card scene-meta-card">
                 <div class="scene-meta-header">
-                  <div>
-                    <div class="scene-id-row">
-                      <h2 class="scene-artifact-name mono" id="scene-edit-artifact">scene-—</h2>
-                      <span class="badge badge-green">Tier 1 场景包</span>
-                      <span class="badge badge-neutral" id="scene-edit-scope-badge">global</span>
-                    </div>
+                  <div class="scene-id-row">
+                    <h2 class="scene-artifact-name" id="scene-edit-title">未选择</h2>
+                    <span class="badge badge-neutral" id="scene-edit-scope-badge">全局</span>
+                    <span class="badge badge-yellow is-hidden" id="scene-dirty-pill">有未保存修改</span>
                   </div>
                   <div class="inline-actions">
-                    <button class="btn btn-danger-ghost" id="btn-delete-scene" type="button">删除场景</button>
-                    <button class="btn btn-primary" id="btn-save-scene" type="button">保存场景配置</button>
+                    <button class="btn btn-danger-ghost btn-sm" id="btn-delete-scene" type="button">删除场景</button>
+                    <button class="btn btn-primary btn-sm" id="btn-save-scene" type="button">保存修改</button>
                   </div>
                 </div>
 
-                <!-- Trigger Metadata Form -->
                 <form id="scene-meta-form" class="form-stack">
                   <div class="form-field">
                     <div class="field-label-row">
-                      <label for="scene-desc-input">触发描述 <span class="mono-micro">trigger.description</span></label>
-                      <div class="byte-meter-status" id="scene-desc-status">
-                        <span class="status-dot" id="scene-desc-dot"></span>
-                        <span class="mono" id="scene-desc-counter">0 B · 0 chars</span>
+                      <label for="scene-desc-input">何时启用这组技能？</label>
+                      <div class="length-status" id="scene-desc-status" title="">
+                        <span class="status-dot status-dot--ok" id="scene-desc-dot" aria-hidden="true"></span>
+                        <span id="scene-desc-summary">长度适中</span>
                       </div>
                     </div>
-                    <textarea id="scene-desc-input" class="textarea-input" rows="3" placeholder="将最核心的路由关键词放在前 220 字节以内，兼顾 Codex 分组截断与 Claude Code 检索精度…"></textarea>
-                    <div class="byte-gauge-wrap" aria-hidden="true">
-                      <div class="byte-gauge-track">
-                        <div class="byte-gauge-fill" id="scene-desc-gauge-fill"></div>
-                        <div class="byte-gauge-marker" style="left: 21.5%" title="220B Codex 黄金警戒线"></div>
-                        <div class="byte-gauge-marker byte-gauge-marker--warn" style="left: 25%" title="256B Codex 分组提醒线"></div>
-                      </div>
-                      <div class="byte-gauge-legend mono-micro">
-                        <span>0</span>
-                        <span>220B Codex 核心区</span>
-                        <span>256B 警戒</span>
-                        <span>1,024 chars 硬上限</span>
-                      </div>
-                    </div>
+                    <textarea
+                      id="scene-desc-input"
+                      class="textarea-input"
+                      rows="3"
+                      placeholder="用一两句自然语言说明什么任务该用这组技能，把最关键的场景词放在最前面…"
+                    ></textarea>
                   </div>
 
-                  <div class="form-row-2">
-                    <div class="form-field">
-                      <label for="scene-mode-select">触发模式 <span class="mono-micro">trigger.mode</span></label>
-                      <select id="scene-mode-select" class="input-field">
-                        <option value="explicit">explicit — 显式路由（推荐 &lt;= 20 技能）</option>
-                        <option value="implicit">implicit — 隐式触发（推荐 &lt;= 8 技能）</option>
-                        <option value="agents_md">agents_md — 锚点协同（推荐 &lt;= 20 技能）</option>
-                      </select>
-                    </div>
+                  <!-- Advanced Trigger Settings & Compiled Preview (Collapsed by Default) -->
+                  <details class="disclosure-panel" id="scene-advanced-details">
+                    <summary class="disclosure-summary">
+                      <span>高级触发设置与同步文档预览</span>
+                      <span class="mono-meta tabular" id="scene-preview-size-pill">0.0 KB / 24 KB</span>
+                    </summary>
+                    <div class="disclosure-body">
+                      <div class="form-row-2">
+                        <div class="form-field">
+                          <label for="scene-mode-select">触发方式</label>
+                          <select id="scene-mode-select" class="input-field">
+                            <option value="explicit">按需路由（推荐，适合 20 个以内技能）</option>
+                            <option value="implicit">高频自动匹配（建议 8 个以内技能）</option>
+                            <option value="agents_md">同时写入项目指引文件</option>
+                          </select>
+                        </div>
 
-                    <div class="form-field">
-                      <label for="scene-notfor-input">排除边界 <span class="mono-micro">not_for</span></label>
-                      <input type="text" id="scene-notfor-input" class="input-field" placeholder="例如：不用于数据库迁移或纯后端性能调优">
+                        <div class="form-field">
+                          <label for="scene-notfor-input">不适用范围（可选）</label>
+                          <input
+                            type="text"
+                            id="scene-notfor-input"
+                            class="input-field"
+                            placeholder="例如：不用于数据库迁移或纯后端调优"
+                          >
+                        </div>
+                      </div>
+
+                      <div class="volume-meter-box">
+                        <div class="volume-meter-row">
+                          <span class="muted-text">合并后的场景文档体积（单场景上限 24 KB）</span>
+                          <span class="mono tabular" id="scene-preview-size-label">0.0 KB / 24 KB</span>
+                        </div>
+                        <div
+                          class="progress-track"
+                          id="scene-preview-progressbar"
+                          role="progressbar"
+                          aria-label="场景文档体积占比"
+                          aria-valuemin="0"
+                          aria-valuemax="100"
+                          aria-valuenow="0"
+                        >
+                          <div class="progress-fill" id="scene-preview-size-bar" style="width:0%"></div>
+                        </div>
+                      </div>
+
+                      <div id="scene-preview-warnings"></div>
+                      <div id="scene-preview-stubs"></div>
+
+                      <div class="faux-window">
+                        <div class="faux-window-bar">
+                          <span class="mono-meta" id="scene-preview-bar-title">场景入口文档预览</span>
+                          <div class="inline-actions">
+                            <button class="btn btn-secondary btn-xs" id="btn-refresh-preview" type="button">刷新预览</button>
+                            <button class="btn btn-secondary btn-xs" id="btn-copy-preview" type="button">复制内容</button>
+                          </div>
+                        </div>
+                        <pre class="code-viewer" id="scene-preview-code">展开后将显示同步生成的场景文档…</pre>
+                      </div>
                     </div>
-                  </div>
+                  </details>
                 </form>
               </div>
 
@@ -418,52 +370,13 @@
               <div class="bento-card">
                 <div class="card-header-row">
                   <div>
-                    <h3 class="card-title">场景成员与挂载模式</h3>
-                    <p class="card-sub">纯知识成员默认内联至 <code class="inline-code">guide.md</code>；含脚本或特权成员自动解析为 <code class="inline-code">Tier 0-Stub</code> 静默原生副本。</p>
+                    <h2 class="card-title">场景包含的技能</h2>
+                    <p class="card-sub">纯文档技能会自动合并成一个轻巧入口；含脚本或特殊权限的技能会自动以独立方式运行，保留全部功能。</p>
                   </div>
-                  <button class="btn btn-secondary" id="btn-open-add-member" type="button">从库添加成员</button>
+                  <button class="btn btn-secondary btn-sm" id="btn-open-add-member" type="button">从技能库添加</button>
                 </div>
                 <div class="member-list" id="scene-member-list">
-                  <div class="empty-inline">该场景暂无成员</div>
-                </div>
-              </div>
-
-              <!-- Live Compiled Preview -->
-              <div class="bento-card preview-card">
-                <div class="card-header-row">
-                  <div>
-                    <div class="preview-title-row">
-                      <h3 class="card-title">实时编译预览</h3>
-                      <span class="mono-micro" id="scene-preview-filename">scene-—/SKILL.md</span>
-                    </div>
-                    <p class="card-sub">直接预览编译器即将产出的入口文档与 Antigravity 24 KB 正文体积占用。</p>
-                  </div>
-                  <div class="inline-actions">
-                    <button class="btn btn-secondary btn-sm" id="btn-refresh-preview" type="button">重新预览</button>
-                    <button class="btn btn-secondary btn-sm" id="btn-copy-preview" type="button">复制内容</button>
-                  </div>
-                </div>
-
-                <div class="volume-meter-box">
-                  <div class="volume-meter-row">
-                    <span class="muted-text">编译正文体积进度（Antigravity 24 KB 硬上限）</span>
-                    <span class="mono" id="scene-preview-size-label">0.0 KB / 24 KB</span>
-                  </div>
-                  <div class="progress-track">
-                    <div class="progress-fill" id="scene-preview-size-bar" style="width:0%"></div>
-                  </div>
-                </div>
-
-                <div id="scene-preview-warnings"></div>
-                <div id="scene-preview-stubs"></div>
-
-                <div class="faux-window">
-                  <div class="faux-window-bar">
-                    <span class="faux-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                    <span class="mono-micro" id="scene-preview-bar-title">SKILL.md</span>
-                    <span class="mono-micro" id="scene-preview-bytes-meta">0 B</span>
-                  </div>
-                  <pre class="code-viewer" id="scene-preview-code">选择场景后自动生成实时预览…</pre>
+                  <div class="empty-inline">该场景还没有添加技能</div>
                 </div>
               </div>
             </div>
@@ -471,207 +384,364 @@
         </div>
       </section>
 
-      <!-- ==================== VIEW 4: DEPLOY & UNDO ==================== -->
-      <section class="view" id="view-deploy" data-view-panel="deploy">
+      <!-- ==================== VIEW 3: SYNC TO AI TOOLS ==================== -->
+      <section class="view" id="view-sync" data-view-panel="sync" role="tabpanel" aria-labelledby="tab-sync">
         <header class="view-header">
           <div>
-            <div class="eyebrow">COMPILE, SYNC &amp; SNAPSHOTS</div>
-            <h1 class="view-title">编译部署与快照</h1>
-            <p class="view-subtitle">先 Dry-Run 预览全部 Tier 0 / Tier 0-Stub / Tier 1 文件变更，确认无误后再原子化写入宿主目录；随时一键回滚。</p>
+            <h1 class="view-title">同步到 AI 工具</h1>
+            <p class="view-subtitle">选择需要同步的 AI 编程工具，先预览将要更新的文件，确认无误后一键应用；每次同步都会自动留档，随时可恢复。</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-secondary" id="btn-refresh-snapshots" type="button">刷新快照</button>
+            <button class="btn btn-secondary" id="btn-refresh-snapshots" type="button">刷新记录</button>
           </div>
         </header>
 
         <div class="deploy-grid">
-          <!-- Left / Top: Compile Controls -->
+          <!-- Primary 2-Step Sync Flow -->
           <div class="bento-card deploy-controls-card">
-            <h2 class="card-title">部署范围与目标宿主</h2>
-
-            <div class="deploy-control-group">
-              <label class="control-label">部署作用域 <span class="mono-micro">scope</span></label>
-              <div class="segmented" id="deploy-scope-tabs" role="group" aria-label="部署作用域">
-                <button class="seg-btn is-active" data-scope="all" type="button">全部 (all)</button>
-                <button class="seg-btn" data-scope="global" type="button">仅全局 (global)</button>
-                <button class="seg-btn" data-scope="project" type="button">仅项目 (project)</button>
-              </div>
-            </div>
-
-            <div class="deploy-control-group">
+            <div class="step-block">
               <div class="field-label-row">
-                <label class="control-label">目标 AI 工具（Top 5）</label>
-                <button class="btn-link" id="btn-toggle-all-targets" type="button">全选 / 默认</button>
+                <h2 class="card-title">第 1 步：选择同步到哪些 AI 工具</h2>
+                <button class="btn-link" id="btn-toggle-all-targets" type="button">全选 / 常用三项</button>
               </div>
               <div class="target-checklist" id="deploy-targets-list"></div>
             </div>
 
-            <div class="deploy-control-group project-strategy-box" id="project-strategy-box">
-              <div class="field-label-row">
-                <label class="control-label">项目仓库策略 <span class="mono-micro">.skillscene.yaml</span></label>
-                <span class="mono-micro" id="strategy-status-note">—</span>
-              </div>
-              <div class="form-row-2">
-                <div class="form-field">
-                  <label for="strategy-git-select">Git 隔离策略 <span class="mono-micro">git_strategy</span></label>
-                  <select id="strategy-git-select" class="input-field">
-                    <option value="local-exclude">local-exclude（仅写入 .git/info/exclude，不污染仓库）</option>
-                    <option value="repo-committed">repo-committed（产物可提交入库共享）</option>
-                  </select>
-                </div>
-                <div class="form-field">
-                  <label for="strategy-agents-select">AGENTS.md 锚点 <span class="mono-micro">agents_md</span></label>
-                  <select id="strategy-agents-select" class="input-field">
-                    <option value="off">off（关闭托管块）</option>
-                    <option value="managed-block">managed-block（写入受控锚点块）</option>
-                  </select>
-                </div>
-              </div>
-              <div class="strategy-actions">
-                <button class="btn btn-secondary btn-sm" id="btn-save-strategy" type="button">保存项目策略</button>
-              </div>
-            </div>
-
-            <div class="deploy-control-group takeover-box" id="deploy-takeover-box">
-              <div class="takeover-box-head">
-                <label class="checkbox-inline takeover-toggle">
-                  <input type="checkbox" id="flag-takeover">
-                  <strong>完全接管应用目录（<code class="inline-code">--takeover</code>）</strong>
+            <div class="step-block step-block--bordered">
+              <h2 class="card-title">第 2 步：预览并应用同步</h2>
+              <p class="card-sub">默认仅更新由 SkillScene 管理的技能文件，绝不会误删你手动放置的其他目录。</p>
+              <div class="deploy-action-bar">
+                <button class="btn btn-secondary" id="btn-compile-dryrun" type="button">预览将要变更的文件</button>
+                <button class="btn btn-primary" id="btn-compile-apply" type="button">同步到所选 AI 工具</button>
+                <label class="checkbox-inline" for="sync-page-auto-toggle" style="margin-left:auto;">
+                  <input type="checkbox" id="sync-page-auto-toggle">
+                  <span>后续修改自动同步</span>
                 </label>
-                <span class="badge badge-yellow">TAKEOVER</span>
               </div>
-              <p class="takeover-box-desc">
-                自动备份并清理所选应用目录及全局 <code class="inline-code">~/.agents/skills/</code> 中不属于 SkillScene 的旧软链/未托管目录（自动跳过 <code class="inline-code">.system</code> 等系统隐藏目录），执行前请先 Dry-Run 预览。
-              </p>
               <div class="takeover-confirm-row is-hidden" id="takeover-confirm-bar">
-                <label class="checkbox-inline">
+                <label class="checkbox-inline" for="flag-takeover-confirm">
                   <input type="checkbox" id="flag-takeover-confirm">
-                  <span id="takeover-confirm-label">我已核对下方 Takeover 待清理清单，确认执行接管部署</span>
+                  <span id="takeover-confirm-label">我已核对下方接管清理清单，确认执行</span>
                 </label>
               </div>
             </div>
 
-            <div class="deploy-action-bar">
-              <button class="btn btn-primary" id="btn-compile-dryrun" type="button">1. Dry-Run 预览变更</button>
-              <button class="btn btn-secondary" id="btn-compile-apply" type="button">2. 确认执行编译部署</button>
-              <div class="action-divider" aria-hidden="true"></div>
-              <button class="btn btn-secondary btn-sm" id="btn-clean-dryrun" type="button">预览清理 (Clean)</button>
-              <button class="btn btn-danger-ghost btn-sm" id="btn-clean-apply" type="button">执行清理</button>
-            </div>
+            <!-- Migration & Advanced Options (Collapsed by Default) -->
+            <details class="disclosure-panel" id="sync-advanced-details">
+              <summary class="disclosure-summary">
+                <span>迁移与高级选项</span>
+                <span class="muted-text">作用域、项目协作策略、接管旧技能与清理目录</span>
+              </summary>
+              <div class="disclosure-body">
+                <div class="deploy-control-group">
+                  <span class="control-label">同步范围</span>
+                  <div class="segmented" id="deploy-scope-tabs" role="group" aria-label="同步范围">
+                    <button class="seg-btn is-active" data-scope="all" aria-pressed="true" type="button">全部</button>
+                    <button class="seg-btn" data-scope="global" aria-pressed="false" type="button">仅全局</button>
+                    <button class="seg-btn" data-scope="project" aria-pressed="false" type="button">仅当前项目</button>
+                  </div>
+                </div>
 
-            <div class="deploy-flags-row">
-              <label class="checkbox-inline">
-                <input type="checkbox" id="flag-shared">
-                <span>允许变更共享目录 <code class="inline-code">--shared</code></span>
-              </label>
-              <label class="checkbox-inline">
-                <input type="checkbox" id="flag-force">
-                <span>覆盖冲突目标并自动备份 <code class="inline-code">--force</code></span>
-              </label>
-              <label class="checkbox-inline">
-                <input type="checkbox" id="flag-downgrade">
-                <span>允许能力降级 <code class="inline-code">--allow-downgrade</code></span>
-              </label>
-            </div>
+                <div class="project-strategy-box" id="project-strategy-box">
+                  <div class="field-label-row">
+                    <span class="control-label">当前项目仓库协作设置</span>
+                    <span class="muted-text" id="strategy-status-note">未检测到项目配置</span>
+                  </div>
+                  <div class="form-row-2" style="margin-top:10px;">
+                    <div class="form-field">
+                      <label for="strategy-git-select">Git 忽略方式</label>
+                      <select id="strategy-git-select" class="input-field">
+                        <option value="local-exclude">仅本机隐藏（不污染仓库变更记录）</option>
+                        <option value="repo-committed">提交到仓库（与团队成员共享）</option>
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label for="strategy-agents-select">项目指引文件（AGENTS.md）</label>
+                      <select id="strategy-agents-select" class="input-field">
+                        <option value="off">关闭自动写入</option>
+                        <option value="managed-block">自动维护技能索引段落</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="strategy-actions">
+                    <button class="btn btn-secondary btn-sm" id="btn-save-strategy" type="button">保存项目设置</button>
+                  </div>
+                </div>
+
+                <div class="takeover-box" id="deploy-takeover-box">
+                  <div class="takeover-box-head">
+                    <label class="checkbox-inline takeover-toggle" for="flag-takeover">
+                      <input type="checkbox" id="flag-takeover">
+                      <strong>接管并清理旧技能目录（全量迁移）</strong>
+                    </label>
+                    <span class="badge badge-yellow">谨慎开启</span>
+                  </div>
+                  <p class="takeover-box-desc">
+                    适合从旧工具切换到 SkillScene 时使用：会自动备份并清理所选工具目录及公共共享目录中不属于 SkillScene 的旧快捷方式与文件夹（自动跳过系统自带隐藏目录），执行前必须先预览确认。
+                  </p>
+                </div>
+
+                <div class="deploy-flags-row">
+                  <label class="checkbox-inline" for="flag-shared">
+                    <input type="checkbox" id="flag-shared">
+                    <span>允许更新多个工具共用的技能目录</span>
+                  </label>
+                  <label class="checkbox-inline" for="flag-force">
+                    <input type="checkbox" id="flag-force">
+                    <span>覆盖已存在的同名文件（原文件先自动备份）</span>
+                  </label>
+                  <label class="checkbox-inline" for="flag-downgrade">
+                    <input type="checkbox" id="flag-downgrade">
+                    <span>允许将受限技能降级为纯文本合并</span>
+                  </label>
+                </div>
+
+                <div class="danger-zone-row">
+                  <div>
+                    <div class="control-label">清理已同步的宿主目录</div>
+                    <div class="muted-text">仅移除由 SkillScene 写入的文件，保留你原本的个人文件。</div>
+                  </div>
+                  <div class="inline-actions">
+                    <button class="btn btn-secondary btn-sm" id="btn-clean-dryrun" type="button">预览清理清单</button>
+                    <button class="btn btn-danger-ghost btn-sm" id="btn-clean-apply" type="button">清理宿主目录…</button>
+                  </div>
+                </div>
+              </div>
+            </details>
           </div>
 
-          <!-- Guardrail Alerts (E_SHARED_DIR_IMPACT / E_TARGET_CONFLICT / E_CAPABILITY_VIOLATION) -->
+          <!-- Guardrail Confirmation Area -->
           <div id="deploy-guardrail-box" class="is-hidden"></div>
 
-          <!-- Dry-Run / Execution Result Diff Panel -->
+          <!-- Diff / Sync Result Panel -->
           <div class="bento-card" id="deploy-diff-panel">
             <div class="card-header-row">
               <div>
-                <h2 class="card-title">编译 / 清理 Diff 清单</h2>
-                <p class="card-sub" id="deploy-diff-subtitle">点击“Dry-Run 预览变更”查看即将写入的 Tier 0 / Tier 0-Stub / Tier 1 文件与目录。</p>
+                <h2 class="card-title">变更清单</h2>
+                <p class="card-sub" id="deploy-diff-subtitle">点击上方“预览将要变更的文件”即可先查看清单，不会改动任何文件。</p>
               </div>
               <div id="deploy-diff-badges" class="pill-group"></div>
             </div>
             <div id="deploy-diff-body">
-              <div class="empty-inline">尚未执行预览。建议先运行 Dry-Run 检查所有变更与告警。</div>
+              <div class="empty-inline">尚未生成预览。点击“预览将要变更的文件”检查本次同步影响。</div>
             </div>
           </div>
 
-          <!-- Snapshot History & Undo -->
+          <!-- Snapshot History & One-Click Restore -->
           <div class="bento-card">
             <div class="card-header-row">
               <div>
-                <h2 class="card-title">轻量快照历史与一键回滚</h2>
-                <p class="card-sub">每次配置修改、编译或清理前自动记录配置与部署元数据快照，可随时无损恢复。</p>
+                <h2 class="card-title">历史快照与一键恢复</h2>
+                <p class="card-sub">每次调整或同步前都会自动保存一份配置快照，随时可以无损退回。</p>
               </div>
-              <button class="btn btn-secondary btn-sm" id="btn-undo-latest" type="button">回滚至最新快照</button>
+              <button class="btn btn-secondary btn-sm" id="btn-undo-latest" type="button">恢复到最近快照</button>
             </div>
             <div id="snapshots-list">
-              <div class="empty-inline">正在加载快照历史…</div>
+              <div class="empty-inline">正在读取历史快照…</div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- ==================== VIEW 5: SEARCH PLAYGROUND ==================== -->
-      <section class="view" id="view-search" data-view-panel="search">
+      <!-- ==================== VIEW 4 (SECONDARY): HEALTH & DIAGNOSTICS ==================== -->
+      <section class="view" id="view-health" data-view-panel="health" role="tabpanel" aria-labelledby="tab-health">
         <header class="view-header">
           <div>
-            <div class="eyebrow">TIER 2 ON-DEMAND DISCOVERY</div>
-            <h1 class="view-title">Tier 2 检索台</h1>
-            <p class="view-subtitle">输入中英文任务意图验证 FTS5 / BM25 与中文子串召回，展开完整 <code class="inline-code">load</code> 指令、绝对 <code class="inline-code">SKILL_ROOT</code> 与资源文件。</p>
+            <div class="title-with-help">
+              <h1 class="view-title">健康与诊断</h1>
+              <button
+                class="help-tip-btn"
+                type="button"
+                data-help-tip="AI 工具每次对话读取技能列表都会占用提示词额度。这里帮助你监控各工具空间占用、排查冲突告警，并查看真实使用情况。"
+                aria-label="了解上下文占用与体检说明"
+              >?</button>
+            </div>
+            <p class="view-subtitle">查看各 AI 工具上下文占用、排查配置隐患、追踪按需检索使用情况，并可模拟 AI 按需搜索。</p>
+          </div>
+          <div class="header-actions">
+            <div class="segmented" id="health-scope-tabs" role="group" aria-label="统计范围">
+              <button class="seg-btn is-active" data-scope="all" aria-pressed="true" type="button">全部</button>
+              <button class="seg-btn" data-scope="global" aria-pressed="false" type="button">全局</button>
+              <button class="seg-btn" data-scope="project" aria-pressed="false" type="button">当前项目</button>
+            </div>
+            <button class="btn btn-secondary" id="btn-refresh-health" type="button">刷新诊断</button>
           </div>
         </header>
 
-        <div class="bento-card search-hero-card">
-          <form id="search-form" class="search-playground-form">
-            <div class="search-field search-field--lg">
-              <svg class="search-field-icon" width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-                <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/>
-                <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-              </svg>
-              <input type="search" id="tier2-query-input" class="input-plain" placeholder="输入中英文任务意图，例如：React hooks performance、架构评审、SQLite FTS5…" autocomplete="off">
-            </div>
-            <select id="tier2-scene-filter" class="select-compact" aria-label="限定场景">
-              <option value="">全库检索</option>
-            </select>
-            <select id="tier2-limit-select" class="select-compact" aria-label="返回条数">
-              <option value="10" selected>Top 10</option>
-              <option value="5">Top 5</option>
-              <option value="20">Top 20</option>
-            </select>
-            <button class="btn btn-primary" type="submit">执行检索</button>
-          </form>
+        <!-- Summary Strip -->
+        <div class="health-kpi-grid" id="health-kpi-grid">
+          <article class="bento-card kpi-card">
+            <div class="kpi-label">技能总数</div>
+            <div class="kpi-value tabular" id="kpi-library">0</div>
+            <div class="kpi-foot">集中存放在本机技能库</div>
+          </article>
+
+          <article class="bento-card kpi-card">
+            <div class="kpi-label">常驻开启</div>
+            <div class="kpi-value tabular" id="kpi-always-on">0</div>
+            <div class="kpi-foot">每次对话直接可用</div>
+          </article>
+
+          <article class="bento-card kpi-card">
+            <div class="kpi-label">场景分组</div>
+            <div class="kpi-value tabular" id="kpi-scenes">0</div>
+            <div class="kpi-foot" id="kpi-scenes-sub">按工作流聚合打包</div>
+          </article>
+
+          <article class="bento-card kpi-card">
+            <div class="kpi-label">暂存未常驻</div>
+            <div class="kpi-value tabular" id="kpi-stashed">0</div>
+            <div class="kpi-foot">零常驻占用，按需搜到</div>
+          </article>
         </div>
 
-        <div class="search-split">
-          <div class="bento-card search-results-pane">
-            <div class="pane-head">
-              <span class="pane-title">命中结果</span>
-              <span class="mono-micro" id="search-hits-meta">等待查询</span>
-            </div>
-            <div id="search-hits-list" class="search-hits-list">
-              <div class="empty-inline">输入任务意图即可实时测试 Tier 2 检索；留空查询可浏览前 10 项。</div>
+        <!-- Host Context Budgets -->
+        <section class="panel-section">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">各 AI 工具上下文占用</h2>
+              <p class="section-desc">实时估算各工具系统提示词空间使用比例，避免技能过多导致 AI 注意力分散。</p>
             </div>
           </div>
+          <div class="budget-grid" id="health-budgets">
+            <div class="empty-inline">正在计算上下文占用…</div>
+          </div>
+        </section>
 
-          <div class="bento-card search-inspector-pane" id="search-inspector-pane">
-            <div class="empty-state" id="search-inspector-empty">
-              <h3>点击左侧命中项查看完整指令</h3>
-              <p>触发一次真实 <code class="inline-code">GET /api/load/:id</code> 并展示指令正文、<code class="inline-code">SKILL_ROOT</code> 以及所有可安全按需读取的附带资源。</p>
+        <!-- Diagnostics Alerts -->
+        <section class="panel-section">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">配置体检与告警</h2>
+              <p class="section-desc">检查脚本审阅状态、场景描述重叠、文档体积上限与待同步漂移，支持一键跳转处理。</p>
             </div>
-            <div id="search-inspector-content" class="is-hidden"></div>
+            <div class="pill-group" id="doctor-summary-pills"></div>
           </div>
-        </div>
+          <div class="bento-card card-flush" id="health-doctor-list">
+            <div class="empty-inline">正在执行体检…</div>
+          </div>
+        </section>
+
+        <!-- Honest Split Usage Analytics -->
+        <section class="panel-section">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title">使用统计（如实分口径）</h2>
+              <p class="section-desc">清晰区分精确记录的按需检索次数与 AI 工具直读的静态清单，绝不虚构调用数据。</p>
+            </div>
+          </div>
+          <div class="audit-split-grid">
+            <article class="bento-card">
+              <div class="card-header-row">
+                <div>
+                  <h3 class="card-title">按需检索使用记录</h3>
+                  <p class="card-sub">精确统计 AI 主动搜索并读取暂存技能的真实次数</p>
+                </div>
+                <span class="badge badge-blue tabular" id="audit-t2-window">近 30 天</span>
+              </div>
+              <div id="audit-ondemand-body">
+                <div class="empty-inline">正在加载使用记录…</div>
+              </div>
+            </article>
+
+            <article class="bento-card">
+              <div class="card-header-row">
+                <div>
+                  <h3 class="card-title">已挂载技能静态清单</h3>
+                  <p class="card-sub">仅展示空间占用与同步状态，不伪造调用次数</p>
+                </div>
+                <span class="badge badge-neutral tabular" id="audit-drift-badge">待同步 0</span>
+              </div>
+              <div class="honest-callout" id="audit-static-disclaimer">
+                常驻开启与场景分组中的技能由 AI 工具直接读取，不经过 SkillScene 中转，因此不捏造使用次数，只如实呈现占用体积与同步健康度。
+              </div>
+              <div id="audit-static-body">
+                <div class="empty-inline">正在加载静态清单…</div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- Collapsible AI On-Demand Search Simulator -->
+        <section class="panel-section">
+          <details class="disclosure-panel disclosure-panel--card" id="health-search-details">
+            <summary class="disclosure-summary">
+              <div>
+                <h2 class="section-title" style="display:inline;">模拟 AI 按需检索</h2>
+                <span class="muted-text" style="margin-left:10px;">测试当 AI 遇到具体任务时，能否准确从暂存库搜到对应技能</span>
+              </div>
+              <span class="badge badge-neutral">按需展开</span>
+            </summary>
+            <div class="disclosure-body">
+              <form id="search-form" class="search-playground-form">
+                <div class="search-field">
+                  <svg class="search-field-icon" width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                  </svg>
+                  <label for="ondemand-query-input" class="sr-only">输入中英文任务描述测试检索</label>
+                  <input
+                    type="search"
+                    id="ondemand-query-input"
+                    class="input-plain"
+                    placeholder="输入中英文任务描述，例如：React 性能优化、架构评审、表格样式…"
+                    autocomplete="off"
+                  >
+                </div>
+                <label for="ondemand-scene-filter" class="sr-only">限定场景范围</label>
+                <select id="ondemand-scene-filter" class="select-compact">
+                  <option value="">在全部技能中检索</option>
+                </select>
+                <label for="ondemand-limit-select" class="sr-only">返回条数</label>
+                <select id="ondemand-limit-select" class="select-compact">
+                  <option value="10" selected>前 10 条</option>
+                  <option value="5">前 5 条</option>
+                  <option value="20">前 20 条</option>
+                </select>
+                <button class="btn btn-primary btn-sm" type="submit">测试检索</button>
+              </form>
+
+              <div class="search-split" style="margin-top:14px;">
+                <div class="bento-card search-results-pane">
+                  <div class="pane-head">
+                    <h3 class="pane-title">匹配到的技能</h3>
+                    <span class="mono-meta tabular" id="search-hits-meta">等待测试</span>
+                  </div>
+                  <div id="search-hits-list" class="search-hits-list">
+                    <div class="empty-inline">输入任务意图即可测试检索召回，留空提交可浏览前 10 项。</div>
+                  </div>
+                </div>
+
+                <div class="bento-card search-inspector-pane">
+                  <div class="empty-inline" id="search-inspector-empty">
+                    点击左侧任意匹配结果，即可预览 AI 实际拿到的完整说明与附带文件。
+                  </div>
+                  <div id="search-inspector-content" class="is-hidden"></div>
+                </div>
+              </div>
+            </div>
+          </details>
+        </section>
       </section>
     </main>
   </div>
 
   <!-- ==================== SKILL DETAIL DRAWER ==================== -->
   <div class="drawer-backdrop is-hidden" id="drawer-backdrop" aria-hidden="true"></div>
-  <aside class="drawer is-hidden" id="skill-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-skill-title">
+  <aside
+    class="drawer is-hidden"
+    id="skill-drawer"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="drawer-skill-title"
+    tabindex="-1"
+  >
     <div class="drawer-header">
-      <div>
-        <div class="eyebrow">SKILL SPECIFICATION</div>
-        <h2 class="drawer-title" id="drawer-skill-title">—</h2>
-        <div class="mono-micro" id="drawer-skill-id">—</div>
+      <div style="min-width:0;">
+        <h2 class="drawer-title" id="drawer-skill-title">技能详情</h2>
+        <div class="mono-meta" id="drawer-skill-id"></div>
       </div>
-      <button class="btn-icon" id="btn-close-drawer" type="button" aria-label="关闭详情抽屉">
+      <button class="btn-icon" id="btn-close-drawer" type="button" aria-label="关闭技能详情">
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
           <path d="M5 5L15 15M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
         </svg>
@@ -681,14 +751,18 @@
   </aside>
 
   <!-- ==================== GENERIC MODAL ==================== -->
-  <div class="modal-backdrop is-hidden" id="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-    <div class="modal-dialog" id="modal-dialog">
+  <div class="modal-backdrop is-hidden" id="modal-backdrop">
+    <div
+      class="modal-dialog"
+      id="modal-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="modal-title"
+      tabindex="-1"
+    >
       <div class="modal-header">
-        <div>
-          <div class="eyebrow" id="modal-eyebrow">DIALOG</div>
-          <h2 class="modal-title" id="modal-title">—</h2>
-        </div>
-        <button class="btn-icon" id="btn-close-modal" type="button" aria-label="关闭弹窗">
+        <h2 class="modal-title" id="modal-title">提示</h2>
+        <button class="btn-icon" id="btn-close-modal" type="button" aria-label="关闭窗口">
           <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M5 5L15 15M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
           </svg>
@@ -699,8 +773,11 @@
     </div>
   </div>
 
+  <!-- ==================== FLOATING HELP POPOVER ==================== -->
+  <div class="help-popover is-hidden" id="help-popover" role="tooltip"></div>
+
   <!-- ==================== TOAST CONTAINER ==================== -->
-  <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="true"></div>
+  <div class="toast-stack" id="toast-stack" aria-atomic="false"></div>
 
   <script type="module" src="/app.js"></script>
 </body>

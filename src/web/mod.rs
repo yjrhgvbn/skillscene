@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use crate::cli::{
     ScopeArg, SingleScopeArg,
 };
 use crate::compiler::planner::CompileScope;
-use crate::compiler::{preview_scene, ScenePreview, ScenePreviewRequest};
+use crate::compiler::{compile, preview_scene, CompileOptions, ScenePreview, ScenePreviewRequest};
 use crate::error::{AppError, ErrorCode, ErrorDetail, JsonEnvelope, Result};
 use crate::schema::{
     find_skill_md_file, parse_skill_md_lenient, scan_skill_dir_lenient, validate_skill_id,
@@ -34,8 +35,9 @@ use crate::schema::{
 };
 use crate::search::{find, load, sync_index};
 use crate::store::{
-    generate_csrf_token, hash_directory, list_skills, list_snapshots, set_skill_note,
-    ListSkillsFilter, ProcessLock, SkillRecord, SkillScenePaths, StateDb,
+    adopt_skill, default_tool_roots_for_home, generate_csrf_token, hash_directory, list_skills,
+    list_snapshots, scan_tools, set_skill_note, ListSkillsFilter, ProcessLock, SkillRecord,
+    SkillScenePaths, StateDb,
 };
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
@@ -611,8 +613,9 @@ fn dispatch(
 
     // ---- JSON API Endpoints ----
     match (method, segments) {
-        // 1. Overview (Status + Doctor + Audit + Enriched Host Budgets)
+        // 1. Overview & Live Sync Status
         (Method::Get, ["api", "overview"]) => api_overview(ctx, query),
+        (Method::Get, ["api", "sync-status"]) => api_sync_status(ctx),
 
         // 2. Central Library
         (Method::Get, ["api", "library"]) => api_library_list(ctx),
@@ -631,6 +634,10 @@ fn dispatch(
                 },
             )?;
             Ok(HttpPayload::from_command_output(out))
+        }
+        (Method::Post, ["api", "library", "adopt-batch"]) => {
+            let body: AdoptBatchBody = read_json_body(request)?;
+            api_library_adopt_batch(ctx, body)
         }
         (Method::Post, ["api", "library", "add"]) => {
             let body: AddSkillBody = read_json_body(request)?;
@@ -790,7 +797,9 @@ fn dispatch(
             if matches!(
                 segments,
                 ["api", "overview"]
+                    | ["api", "sync-status"]
                     | ["api", "library"]
+                    | ["api", "library", "adopt-batch"]
                     | ["api", "config"]
                     | ["api", "snapshots"]
                     | ["api", "search"]
@@ -826,6 +835,14 @@ struct AdoptBody {
     target: String,
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptBatchBody {
+    #[serde(default)]
+    targets: Vec<String>,
     #[serde(default)]
     overwrite: bool,
 }
@@ -1161,6 +1178,208 @@ fn api_overview(ctx: &CliContext, query: &BTreeMap<String, String>) -> Result<Ht
         host_budgets,
     };
     Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+
+#[derive(Debug, Serialize)]
+struct SyncStatusResponse {
+    in_sync: bool,
+    pending_changes: usize,
+    drift_count: usize,
+    affected_tools: Vec<String>,
+    affected_scopes: Vec<String>,
+}
+
+fn infer_tool_from_path(path_str: &str) -> Option<&'static str> {
+    if path_str.contains("/.claude/") || path_str.contains("\\.claude\\") {
+        Some("claude-code")
+    } else if path_str.contains("/.codex/") || path_str.contains("\\.codex\\") {
+        Some("codex")
+    } else if path_str.contains("/.gemini/config/") || path_str.contains("\\.gemini\\config\\") {
+        Some("antigravity")
+    } else if path_str.contains("/.cursor/") || path_str.contains("\\.cursor\\") {
+        Some("grok-build")
+    } else if path_str.contains("/.gemini/skills/") || path_str.contains("\\.gemini\\skills\\") {
+        Some("gemini-cli")
+    } else if path_str.contains("/.agents/") || path_str.contains("\\.agents\\") {
+        Some("shared-agents")
+    } else {
+        None
+    }
+}
+
+fn api_sync_status(ctx: &CliContext) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let mut db = StateDb::open(&ctx.paths.state_db())?;
+    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
+    let scope = if has_project {
+        CompileScope::All
+    } else {
+        CompileScope::Global
+    };
+    let project_root = has_project.then(|| ctx.project_root.clone());
+
+    let opts = CompileOptions {
+        scope,
+        project_root,
+        user_home: ctx.user_home.clone(),
+        targets: None,
+        dry_run: true,
+        check: true,
+        force: false,
+        shared: true,
+        allow_downgrade: true,
+        write_lockfile: false,
+        takeover: false,
+    };
+
+    match compile(&ctx.paths, &mut db, &opts) {
+        Ok(report) => {
+            let mut affected_tools: BTreeSet<String> = BTreeSet::new();
+            let mut affected_scopes: BTreeSet<String> = BTreeSet::new();
+            let mut changed_actions = 0usize;
+
+            for act in &report.actions {
+                if act.action != "unchanged" {
+                    changed_actions += 1;
+                    affected_scopes.insert(act.scope.as_str().to_string());
+                    if act.owner_tools.is_empty() {
+                        affected_tools.insert(act.primary_tool.as_str().to_string());
+                    } else {
+                        for t in &act.owner_tools {
+                            affected_tools.insert(t.as_str().to_string());
+                        }
+                    }
+                }
+            }
+
+            let proj_prefix = ctx.project_root.to_string_lossy();
+            for d in &report.drift {
+                if let Some(tool) = infer_tool_from_path(&d.path) {
+                    if tool != "shared-agents" {
+                        affected_tools.insert(tool.to_string());
+                    }
+                }
+                if has_project
+                    && (d.kind == "agents_md_drift"
+                        || d.kind == "git_exclude_drift"
+                        || d.kind == "lockfile_drift"
+                        || (!proj_prefix.is_empty() && d.path.starts_with(proj_prefix.as_ref())))
+                {
+                    affected_scopes.insert("project".to_string());
+                } else {
+                    affected_scopes.insert("global".to_string());
+                }
+            }
+
+            let drift_count = report.drift.len();
+            let pending_changes = drift_count.max(changed_actions);
+            let in_sync = report.in_sync && pending_changes == 0;
+
+            let payload = SyncStatusResponse {
+                in_sync,
+                pending_changes,
+                drift_count,
+                affected_tools: affected_tools.into_iter().collect(),
+                affected_scopes: affected_scopes.into_iter().collect(),
+            };
+            Ok(HttpPayload::ok_with_meta(
+                payload,
+                report.warnings,
+                Vec::new(),
+            ))
+        }
+        Err(err) => {
+            let payload = SyncStatusResponse {
+                in_sync: false,
+                pending_changes: 1,
+                drift_count: 1,
+                affected_tools: Vec::new(),
+                affected_scopes: vec!["global".to_string()],
+            };
+            Ok(HttpPayload::ok_with_meta(
+                payload,
+                vec![err.to_string()],
+                Vec::new(),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct BatchAdoptFailure {
+    target: String,
+    error: String,
+}
+
+fn api_library_adopt_batch(ctx: &CliContext, body: AdoptBatchBody) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let _lock = ProcessLock::acquire_exclusive(&ctx.paths.process_lock_file())?;
+    let mut db = StateDb::open(&ctx.paths.state_db())?;
+
+    let mut adopted = Vec::new();
+    let mut failed = Vec::new();
+    let mut warnings = Vec::new();
+    let mut cached_scan: Option<crate::store::ScanReport> = None;
+
+    for raw_target in body.targets {
+        let target = raw_target.trim().to_string();
+        if target.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(&target);
+        let resolved = if candidate.is_dir() {
+            Ok(candidate)
+        } else {
+            if cached_scan.is_none() {
+                let roots = default_tool_roots_for_home(&ctx.user_home);
+                cached_scan = Some(scan_tools(&ctx.paths, &db, &roots)?);
+            }
+            let scan = cached_scan.as_ref().expect("populated");
+            let matches: Vec<_> = scan
+                .discovered
+                .iter()
+                .filter(|s| s.suggested_id == target || s.name == target)
+                .collect();
+            match matches.len() {
+                0 => Err(format!(
+                    "No local skill directory or discovered skill matching '{}' was found",
+                    target
+                )),
+                1 => Ok(matches[0].canonical_path.clone()),
+                _ => Err(format!(
+                    "Multiple discovered skills match '{}'; pass an explicit path",
+                    target
+                )),
+            }
+        };
+
+        match resolved {
+            Ok(dir) => match adopt_skill(&ctx.paths, &mut db, &dir, None, body.overwrite) {
+                Ok(res) => {
+                    warnings.extend(res.warnings.clone());
+                    adopted.push(res);
+                }
+                Err(err) => {
+                    failed.push(BatchAdoptFailure {
+                        target,
+                        error: err.to_string(),
+                    });
+                }
+            },
+            Err(error) => {
+                failed.push(BatchAdoptFailure { target, error });
+            }
+        }
+    }
+
+    Ok(HttpPayload::ok_with_meta(
+        serde_json::json!({
+            "adopted": adopted,
+            "failed": failed,
+        }),
+        warnings,
+        Vec::new(),
+    ))
 }
 
 #[derive(Debug, Serialize)]
@@ -2851,6 +3070,126 @@ mod tests {
         );
         assert_eq!(missing.status, 404, "expected 404: {}", missing.body);
         assert_eq!(missing.json()["errors"][0]["code"], "E_NOT_FOUND");
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_sync_status_and_adopt_batch_endpoints() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let user_home = ctx.user_home.clone();
+
+        // Seed 2 discoverable local skills in isolated ~/.claude/skills/
+        let sk1 = user_home.join(".claude/skills/alpha-guide");
+        let sk2 = user_home.join(".claude/skills/beta-guide");
+        create_test_skill(
+            &sk1,
+            "alpha-guide",
+            "description: Alpha engineering principles.",
+            "# Alpha Guide\n",
+        );
+        create_test_skill(
+            &sk2,
+            "beta-guide",
+            "description: Beta design checklist.",
+            "# Beta Guide\n",
+        );
+
+        let server = start_server(ctx, 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_headers = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // 1. Initial sync-status: clean & in_sync
+        let st0 = http_request(port, "GET", "/api/sync-status", &[], None);
+        assert_eq!(st0.status, 200, "sync-status failed: {}", st0.body);
+        assert_eq!(
+            st0.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        let st0_json = st0.json();
+        assert_eq!(st0_json["data"]["in_sync"], true);
+        assert_eq!(st0_json["data"]["pending_changes"], 0);
+        assert_eq!(st0_json["data"]["drift_count"], 0);
+
+        // 2. adopt-batch without CSRF -> 403
+        let no_csrf = http_request(
+            port,
+            "POST",
+            "/api/library/adopt-batch",
+            &[],
+            Some(r#"{"targets":["alpha-guide"]}"#),
+        );
+        assert_eq!(no_csrf.status, 403);
+
+        // 3. adopt-batch with 2 valid + 1 missing target -> adopted=2, failed=1
+        let batch_body = serde_json::json!({
+            "targets": [
+                sk1.to_string_lossy(),
+                "beta-guide",
+                "nonexistent-skill-xyz"
+            ]
+        })
+        .to_string();
+        let batch = http_request(
+            port,
+            "POST",
+            "/api/library/adopt-batch",
+            &auth_headers,
+            Some(&batch_body),
+        );
+        assert_eq!(batch.status, 200, "adopt-batch failed: {}", batch.body);
+        let batch_json = batch.json();
+        assert_eq!(batch_json["data"]["adopted"].as_array().unwrap().len(), 2);
+        assert_eq!(batch_json["data"]["failed"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            batch_json["data"]["failed"][0]["target"],
+            "nonexistent-skill-xyz"
+        );
+
+        // 4. Promote beta-guide to global Tier 0 -> sync-status flips to pending_changes > 0
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/direct/promote",
+                &auth_headers,
+                Some(r#"{"skill_id":"beta-guide","scope":"global"}"#),
+            )
+            .status,
+            200
+        );
+
+        let st1 = http_request(port, "GET", "/api/sync-status", &[], None).json();
+        assert_eq!(st1["data"]["in_sync"], false);
+        assert!(st1["data"]["pending_changes"].as_u64().unwrap() > 0);
+        assert!(st1["data"]["drift_count"].as_u64().unwrap() > 0);
+        assert!(!st1["data"]["affected_tools"].as_array().unwrap().is_empty());
+        assert!(st1["data"]["affected_scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "global"));
+
+        // 5. Compile global (with force=true since beta-guide already exists in ~/.claude/skills from seed) -> back to in_sync=true
+        let comp = http_request(
+            port,
+            "POST",
+            "/api/compile",
+            &auth_headers,
+            Some(r#"{"scope":"global","dry_run":false,"force":true,"shared":true}"#),
+        );
+        assert_eq!(comp.status, 200, "compile failed: {}", comp.body);
+
+        let st2 = http_request(port, "GET", "/api/sync-status", &[], None).json();
+        assert_eq!(st2["data"]["in_sync"], true);
+        assert_eq!(st2["data"]["pending_changes"], 0);
+        assert_eq!(st2["data"]["drift_count"], 0);
 
         server.stop();
     }

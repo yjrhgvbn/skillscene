@@ -7,6 +7,8 @@
 const CSRF_TOKEN =
   document.querySelector('meta[name="skillscene-token"]')?.getAttribute('content') || '';
 
+const AUTO_SYNC_STORAGE_KEY = 'skillscene.autoSync';
+
 const TOP5_TOOLS = [
   {
     key: 'claude-code',
@@ -14,7 +16,6 @@ const TOP5_TOOLS = [
     global_rel_dir: '~/.claude/skills',
     project_native_rel_dir: '.claude/skills',
     supports_shared_agents_dir: false,
-    default_selected: true,
   },
   {
     key: 'codex',
@@ -22,7 +23,6 @@ const TOP5_TOOLS = [
     global_rel_dir: '~/.codex/skills',
     project_native_rel_dir: '.agents/skills',
     supports_shared_agents_dir: true,
-    default_selected: true,
   },
   {
     key: 'antigravity',
@@ -30,15 +30,13 @@ const TOP5_TOOLS = [
     global_rel_dir: '~/.gemini/config/skills',
     project_native_rel_dir: '.agents/skills',
     supports_shared_agents_dir: true,
-    default_selected: true,
   },
   {
     key: 'grok-build',
-    display_name: 'Grok Build (Cursor)',
+    display_name: 'Cursor / Grok Build',
     global_rel_dir: '~/.cursor/skills',
     project_native_rel_dir: '.cursor/skills',
     supports_shared_agents_dir: true,
-    default_selected: false,
   },
   {
     key: 'gemini-cli',
@@ -46,53 +44,70 @@ const TOP5_TOOLS = [
     global_rel_dir: '~/.gemini/skills',
     project_native_rel_dir: '.gemini/skills',
     supports_shared_agents_dir: true,
-    default_selected: false,
   },
 ];
 
+const TOOL_DISPLAY_MAP = Object.fromEntries(TOP5_TOOLS.map((t) => [t.key, t.display_name]));
+
 const CAPABILITY_LABELS = {
-  pure_knowledge: '纯知识',
-  has_scripts: '含脚本',
-  allowed_tools: '工具白名单',
-  disallowed_tools: '工具黑名单',
-  context_fork: 'Fork',
-  hooks: 'Hooks',
-  paths_globs: '路径规则',
-  disable_model_invocation: '禁模型直调',
-  dynamic_command_preprocess: '动态命令',
-  openai_agent_policy: 'Agent 策略',
+  pure_knowledge: '纯文档',
+  has_scripts: '含可执行脚本',
+  allowed_tools: '工具权限白名单',
+  disallowed_tools: '工具权限限制',
+  context_fork: '独立子会话运行',
+  hooks: '生命周期钩子',
+  paths_globs: '路径匹配规则',
+  disable_model_invocation: '仅手动触发',
+  dynamic_command_preprocess: '动态命令预处理',
+  openai_agent_policy: '运行策略配置',
 };
 
-const PERMISSION_CAPS = new Set([
-  'allowed_tools',
-  'disallowed_tools',
-  'hooks',
-  'paths_globs',
-  'dynamic_command_preprocess',
-  'openai_agent_policy',
-]);
+const SNAPSHOT_REASON_LABELS = {
+  'pre-compile': '同步前自动备份',
+  'pre-clean': '清理前自动备份',
+  'pre-scene-create': '新建场景前备份',
+  'pre-scene-edit': '修改场景前备份',
+  'pre-scene-delete': '删除场景前备份',
+  'pre-scene-add-skill': '添加场景成员前备份',
+  'pre-scene-remove-skill': '移出场景成员前备份',
+  'pre-direct-promote': '设为常驻前备份',
+  'pre-direct-demote': '移回暂存前备份',
+  'pre-project-set-strategy': '修改项目设置前备份',
+  'pre-lib-remove-prune': '删除技能前备份',
+};
 
 const SCENE_ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const TEXT_ENCODER = new TextEncoder();
+const DATE_FMT_CN = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
 
 // ============================================================================
-// Reactive Application State
+// Application State
 // ============================================================================
 
 const state = {
-  activeView: 'overview',
-  overviewScope: 'all',
+  activeView: 'library',
+  healthScope: 'all',
   overview: null,
+  syncStatus: null,
+  autoSync: readAutoSyncPref(),
   config: null,
   libraryRaw: [],
   library: [],
   libSearch: '',
-  libTierFilter: 'all',
-  libCapFilter: 'all',
+  libStateFilter: 'all', // all | always_on | grouped | stashed
+  libTypeFilter: 'all', // all | scripts_unreviewed | scripts_reviewed | pure_doc
 
-  selectedSceneId: null,
+  selectedSceneKey: null, // "global:<id>" or "project:<id>"
+  sceneDirty: false,
   scenePreview: null,
-  scenePreviewLoading: false,
+  expandedMembers: new Set(),
 
   deployScope: 'all',
   deployTargets: new Set(['claude-code', 'codex', 'antigravity']),
@@ -104,8 +119,6 @@ const state = {
     takeoverConfirmed: false,
   },
   deployLastResult: null,
-  deployLastOp: null, // { kind: 'compile' | 'clean', dry_run: boolean }
-  deployGuardrail: null,
   snapshots: [],
 
   searchQuery: '',
@@ -118,10 +131,38 @@ const state = {
   activeResourcePath: null,
   loadedResource: null,
   searchDebounceTimer: null,
+
+  // Overlays & unsaved state guards
+  overlayStack: [], // stack of 'drawer' | 'modal'
+  previousFocus: { drawer: null, modal: null },
+  drawerSkillId: null,
+  drawerNoteDirty: false,
+  openOverflowMenu: null,
 };
 
+function readAutoSyncPref() {
+  try {
+    return window.localStorage.getItem(AUTO_SYNC_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeAutoSyncPref(val) {
+  state.autoSync = Boolean(val);
+  try {
+    window.localStorage.setItem(AUTO_SYNC_STORAGE_KEY, state.autoSync ? '1' : '0');
+  } catch {
+    // Ignore storage restriction
+  }
+  const topChk = document.getElementById('toggle-auto-sync');
+  const pageChk = document.getElementById('sync-page-auto-toggle');
+  if (topChk) topChk.checked = state.autoSync;
+  if (pageChk) pageChk.checked = state.autoSync;
+}
+
 // ============================================================================
-// Security, Formatting & Utility Helpers
+// Security, Formatting & Humanized Copy Helpers
 // ============================================================================
 
 function escapeHtml(value) {
@@ -148,24 +189,84 @@ function charCount(str) {
 
 function formatBytes(bytes) {
   const n = Number(bytes) || 0;
-  if (n < 1024) return `${n} B`;
-  const kb = n / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  return `${(kb / 1024).toFixed(2)} MB`;
+  if (n < 1000) return `${n} B`;
+  const kb = n / 1000;
+  if (kb < 1000) return `${kb.toFixed(1)} KB`;
+  return `${(kb / 1000).toFixed(2)} MB`;
 }
 
-function formatTime(iso) {
-  if (!iso) return '—';
+function formatDateCn(iso) {
+  if (!iso) return '暂无时间';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
-  const pad = (v) => String(v).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return DATE_FMT_CN.format(d);
 }
 
 function shortSha(sha) {
-  if (!sha) return '—';
-  const clean = String(sha).replace(/^sha256:/, '');
-  return clean.slice(0, 10);
+  if (!sha) return '无';
+  return String(sha).replace(/^sha256:/, '').slice(0, 10);
+}
+
+function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+function humanizeToolName(key) {
+  return TOOL_DISPLAY_MAP[key] || key || '未知工具';
+}
+
+function humanizeReason(reason) {
+  return SNAPSHOT_REASON_LABELS[reason] || reason || '自动快照';
+}
+
+function humanizeError(errObj) {
+  const code = errObj?.code || 'E_INTERNAL';
+  const rawMsg = errObj?.message || '操作未能完成';
+  const rawHint = errObj?.hint || '';
+  switch (code) {
+    case 'E_SHARED_DIR_IMPACT':
+      return {
+        title: '此操作会影响多个共用同一目录的 AI 工具',
+        message: '目标目录由多个 AI 工具共同读取，请确认你希望同时更新它们。',
+        hint: '勾选下方的共用目录确认框后即可继续。',
+        code,
+      };
+    case 'E_TARGET_CONFLICT':
+      return {
+        title: '目标目录中已有非 SkillScene 管理的同名文件',
+        message: '为防止误覆盖你的手动修改，系统已暂停写入。',
+        hint: '如确认覆盖，勾选后系统会先自动备份原有文件再更新。',
+        code,
+      };
+    case 'E_CAPABILITY_VIOLATION':
+      return {
+        title: '该技能包含脚本或特殊权限，无法以纯文本方式合并',
+        message: rawMsg,
+        hint: '建议保持“自动”挂载让它独立运行，或将该技能设为“常驻开启”。',
+        code,
+      };
+    case 'E_BUDGET_EXCEEDED':
+      return {
+        title: '内容超出 AI 工具的体积或字数上限',
+        message: rawMsg,
+        hint: rawHint || '请适当精简场景描述，或将部分技能拆分为多个场景。',
+        code,
+      };
+    case 'E_NOT_FOUND':
+      return {
+        title: '找不到对应的技能或场景',
+        message: rawMsg,
+        hint: rawHint || '请刷新列表确认该条目是否已被移除。',
+        code,
+      };
+    default:
+      return {
+        title: '操作未能完成',
+        message: rawMsg,
+        hint: rawHint,
+        code,
+      };
+  }
 }
 
 async function copyToClipboard(text, label = '已复制到剪贴板') {
@@ -188,10 +289,6 @@ async function copyToClipboard(text, label = '已复制到剪贴板') {
   }
 }
 
-function clamp(val, min, max) {
-  return Math.max(min, Math.min(max, val));
-}
-
 // ============================================================================
 // Unified CSRF-Protected API Client
 // ============================================================================
@@ -208,7 +305,6 @@ class ApiError extends Error {
     this.details = firstErr?.details || null;
     this.errors = Array.isArray(envelope?.errors) ? envelope.errors : [];
     this.warnings = Array.isArray(envelope?.warnings) ? envelope.warnings : [];
-    this.next_actions = Array.isArray(envelope?.next_actions) ? envelope.next_actions : [];
   }
 }
 
@@ -236,12 +332,12 @@ async function api(path, opts = {}) {
     });
   } catch (err) {
     throw new ApiError(
-      `无法连接本地 SkillScene 服务 (${err?.message || 'network error'})`,
+      '无法连接本地 SkillScene 服务，请确认服务进程仍在运行。',
       {
         ok: false,
         data: null,
         warnings: [],
-        errors: [{ code: 'E_IO', message: err?.message || 'network error' }],
+        errors: [{ code: 'E_IO', message: err?.message || '网络连接失败' }],
         next_actions: [],
       },
       0,
@@ -258,12 +354,7 @@ async function api(path, opts = {}) {
         ok: false,
         data: null,
         warnings: [],
-        errors: [
-          {
-            code: 'E_INTERNAL',
-            message: `服务返回了非 JSON 响应 (HTTP ${response.status})`,
-          },
-        ],
+        errors: [{ code: 'E_INTERNAL', message: `服务返回了无法解析的响应 (HTTP ${response.status})` }],
         next_actions: [],
       };
     }
@@ -274,7 +365,7 @@ async function api(path, opts = {}) {
       warnings: [],
       errors: response.ok
         ? []
-        : [{ code: 'E_INTERNAL', message: `请求失败 (HTTP ${response.status})` }],
+        : [{ code: 'E_INTERNAL', message: `请求未成功 (HTTP ${response.status})` }],
       next_actions: [],
     };
   }
@@ -289,110 +380,229 @@ async function api(path, opts = {}) {
       envelope.ok = false;
       return envelope;
     }
-    const first = envelope.errors[0];
-    const msg = first
-      ? `${first.code ? `[${first.code}] ` : ''}${first.message}`
-      : `请求失败 (HTTP ${response.status})`;
-    throw new ApiError(msg, envelope, response.status);
+    const human = humanizeError(envelope.errors[0]);
+    throw new ApiError(human.message, envelope, response.status);
   }
 
   return envelope;
 }
 
 // ============================================================================
-// Toast, Modal & Drawer Helpers
+// Accessible Toast, Help Popover, Focus-Trapped Modal & Drawer
 // ============================================================================
 
-function showToast(title, detail = '', tone = 'ok', durationMs = 4200) {
+function showToast(title, detail = '', tone = 'ok', durationMs = 4400) {
   const stack = document.getElementById('toast-stack');
   if (!stack) return;
 
+  const isError = tone === 'err';
   const toast = document.createElement('div');
   toast.className = `toast toast--${tone}`;
+  toast.setAttribute('role', isError ? 'alert' : 'status');
+  toast.setAttribute('aria-live', isError ? 'assertive' : 'polite');
 
-  const content = document.createElement('div');
+  const body = document.createElement('div');
+  body.className = 'toast-body';
+
+  const dot = document.createElement('span');
+  dot.className = `status-dot toast-dot status-dot--${tone === 'ok' ? 'ok' : tone === 'warn' ? 'warn' : 'err'}`;
+  dot.setAttribute('aria-hidden', 'true');
+  body.appendChild(dot);
+
+  const textWrap = document.createElement('div');
   const titleEl = document.createElement('div');
   titleEl.textContent = title;
-  content.appendChild(titleEl);
+  textWrap.appendChild(titleEl);
 
   if (detail) {
     const subEl = document.createElement('div');
     subEl.className = 'toast-sub';
     subEl.textContent = detail;
-    content.appendChild(subEl);
+    textWrap.appendChild(subEl);
   }
+  body.appendChild(textWrap);
 
   const closeBtn = document.createElement('button');
   closeBtn.className = 'btn-icon';
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', '关闭提示');
   closeBtn.textContent = '×';
-  closeBtn.style.width = '22px';
-  closeBtn.style.height = '22px';
+  closeBtn.style.width = '24px';
+  closeBtn.style.height = '24px';
   closeBtn.style.flexShrink = '0';
   closeBtn.addEventListener('click', () => toast.remove());
 
-  toast.appendChild(content);
+  toast.appendChild(body);
   toast.appendChild(closeBtn);
   stack.appendChild(toast);
 
-  if (durationMs > 0) {
+  // Error toasts persist until manually dismissed
+  if (!isError && durationMs > 0) {
     window.setTimeout(() => {
       if (toast.isConnected) toast.remove();
     }, durationMs);
   }
 }
 
-function surfaceEnvelopeWarnings(env) {
-  if (!env || !Array.isArray(env.warnings) || env.warnings.length === 0) return;
-  const first = env.warnings[0];
-  const more = env.warnings.length > 1 ? `（另有 ${env.warnings.length - 1} 条警告）` : '';
-  showToast('存在提示告警', `${first}${more}`, 'warn', 5500);
-}
-
-function handleApiError(err, fallbackTitle = '操作失败') {
+function handleApiError(err, fallbackTitle = '操作未能完成') {
   if (err instanceof ApiError) {
-    showToast(err.message || fallbackTitle, err.hint || '', 'err', 6500);
+    const h = humanizeError(err.errors[0] || { code: err.code, message: err.message, hint: err.hint });
+    showToast(h.title || fallbackTitle, [h.message, h.hint].filter(Boolean).join(' '), 'err', 0);
   } else {
-    showToast(fallbackTitle, err?.message || String(err), 'err', 6500);
+    showToast(fallbackTitle, err?.message || String(err), 'err', 0);
   }
 }
 
-function openModal({ eyebrow = 'DIALOG', title = '', bodyHtml = '', footerHtml = '', wide = false, onOpen = null }) {
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(
+    container.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((el) => el.offsetParent !== null);
+}
+
+function syncOverlayInert() {
+  const shell = document.getElementById('app-shell');
+  const drawer = document.getElementById('skill-drawer');
+  const top = state.overlayStack[state.overlayStack.length - 1] || null;
+
+  if (shell) shell.inert = top !== null;
+  if (drawer) drawer.inert = top === 'modal';
+}
+
+function pushOverlay(kind, dialogEl) {
+  if (!state.overlayStack.includes(kind)) {
+    state.previousFocus[kind] = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    state.overlayStack.push(kind);
+  }
+  syncOverlayInert();
+  window.requestAnimationFrame(() => {
+    const focusables = getFocusableElements(dialogEl);
+    if (focusables.length > 0) {
+      focusables[0].focus();
+    } else if (dialogEl) {
+      dialogEl.focus();
+    }
+  });
+}
+
+function popOverlay(kind) {
+  const idx = state.overlayStack.lastIndexOf(kind);
+  if (idx !== -1) {
+    state.overlayStack.splice(idx, 1);
+  }
+  syncOverlayInert();
+  const prev = state.previousFocus[kind];
+  state.previousFocus[kind] = null;
+  if (prev && prev.isConnected && !prev.closest('[inert]')) {
+    prev.focus();
+  }
+}
+
+function openModal({ title = '提示', bodyHtml = '', footerHtml = '', wide = false, onOpen = null }) {
+  closeOverflowMenu();
   const backdrop = document.getElementById('modal-backdrop');
   const dialog = document.getElementById('modal-dialog');
-  document.getElementById('modal-eyebrow').textContent = eyebrow;
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = bodyHtml;
   document.getElementById('modal-footer').innerHTML = footerHtml;
   dialog.classList.toggle('modal-dialog--wide', Boolean(wide));
   backdrop.classList.remove('is-hidden');
+  pushOverlay('modal', dialog);
+
+  // Prevent any form inside modal from accidentally reloading the page on Enter
+  dialog.querySelectorAll('form').forEach((form) => {
+    form.addEventListener('submit', (e) => e.preventDefault());
+  });
+
   if (typeof onOpen === 'function') {
     onOpen(dialog);
   }
 }
 
 function closeModal() {
-  document.getElementById('modal-backdrop').classList.add('is-hidden');
+  const backdrop = document.getElementById('modal-backdrop');
+  if (backdrop.classList.contains('is-hidden')) return;
+  backdrop.classList.add('is-hidden');
   document.getElementById('modal-body').innerHTML = '';
   document.getElementById('modal-footer').innerHTML = '';
+  popOverlay('modal');
 }
 
 function openDrawerShell(title, idText, bodyHtml) {
-  document.getElementById('drawer-skill-title').textContent = title || '—';
-  document.getElementById('drawer-skill-id').textContent = idText || '—';
+  closeOverflowMenu();
+  const drawer = document.getElementById('skill-drawer');
+  document.getElementById('drawer-skill-title').textContent = title || '技能详情';
+  document.getElementById('drawer-skill-id').textContent = idText || '';
   document.getElementById('skill-drawer-body').innerHTML = bodyHtml;
   document.getElementById('drawer-backdrop').classList.remove('is-hidden');
-  document.getElementById('skill-drawer').classList.remove('is-hidden');
+  drawer.classList.remove('is-hidden');
+  pushOverlay('drawer', drawer);
 }
 
-function closeDrawer() {
+function requestCloseDrawer() {
+  const drawer = document.getElementById('skill-drawer');
+  if (drawer.classList.contains('is-hidden')) return;
+  if (state.drawerNoteDirty) {
+    openModal({
+      title: '个人备忘尚未保存',
+      bodyHtml: '<div class="notice-box notice-box--warn">你刚刚修改了个人备忘但还未保存，关闭抽屉将丢失这段文字。</div>',
+      footerHtml: `
+        <button class="btn btn-secondary" data-modal-close type="button">继续编辑</button>
+        <button class="btn btn-danger" id="btn-discard-drawer-note" type="button">放弃修改并关闭</button>
+      `,
+      onOpen: () => {
+        document.getElementById('btn-discard-drawer-note')?.addEventListener('click', () => {
+          state.drawerNoteDirty = false;
+          closeModal();
+          forceCloseDrawer();
+        });
+      },
+    });
+    return;
+  }
+  forceCloseDrawer();
+}
+
+function forceCloseDrawer() {
+  state.drawerNoteDirty = false;
+  state.drawerSkillId = null;
   document.getElementById('drawer-backdrop').classList.add('is-hidden');
   document.getElementById('skill-drawer').classList.add('is-hidden');
+  popOverlay('drawer');
+}
+
+function closeOverflowMenu() {
+  if (state.openOverflowMenu) {
+    state.openOverflowMenu.menu.remove();
+    state.openOverflowMenu.trigger.setAttribute('aria-expanded', 'false');
+    state.openOverflowMenu = null;
+  }
+}
+
+function showHelpPopover(triggerEl) {
+  const pop = document.getElementById('help-popover');
+  const text = triggerEl?.getAttribute('data-help-tip');
+  if (!pop || !text) return;
+  pop.textContent = text;
+  pop.classList.remove('is-hidden');
+  const rect = triggerEl.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const left = clamp(rect.left, 12, window.innerWidth - popRect.width - 12);
+  const top = rect.bottom + 8 + popRect.height > window.innerHeight
+    ? Math.max(12, rect.top - popRect.height - 8)
+    : rect.bottom + 8;
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+}
+
+function hideHelpPopover() {
+  document.getElementById('help-popover')?.classList.add('is-hidden');
 }
 
 // ============================================================================
-// Domain Normalization & Shared Badge Renderers
+// Domain Normalization (Plain-Language 3-State Model)
 // ============================================================================
 
 function normalizeCapabilities(rawCaps) {
@@ -402,15 +612,6 @@ function normalizeCapabilities(rawCaps) {
 
 function isPureKnowledgeCaps(caps) {
   return caps.length === 0 || (caps.length === 1 && caps[0] === 'pure_knowledge');
-}
-
-function skillHasScripts(skill) {
-  const caps = skill.capabilities || [];
-  return (
-    caps.includes('has_scripts') ||
-    caps.includes('dynamic_command_preprocess') ||
-    (Array.isArray(skill.script_files) && skill.script_files.length > 0)
-  );
 }
 
 function resolveClientMountMode(isPure, isDirect, mount, config) {
@@ -434,9 +635,7 @@ function computeMountsFromConfig(skillId, isPure, config) {
   const g = config?.global;
   if (g) {
     const isGlobalDirect = Array.isArray(g.direct) && g.direct.some((d) => d.id === skillId);
-    if (isGlobalDirect) {
-      directScopes.push('global');
-    }
+    if (isGlobalDirect) directScopes.push('global');
     if (g.scenes && typeof g.scenes === 'object') {
       for (const [sceneId, sc] of Object.entries(g.scenes)) {
         const mem = Array.isArray(sc.skills) ? sc.skills.find((m) => m.id === skillId) : null;
@@ -454,9 +653,7 @@ function computeMountsFromConfig(skillId, isPure, config) {
     const adds = p.direct?.add || [];
     const excludes = new Set(p.direct?.exclude || []);
     const isProjDirect = adds.some((d) => d.id === skillId) && !excludes.has(skillId);
-    if (isProjDirect) {
-      directScopes.push('project');
-    }
+    if (isProjDirect) directScopes.push('project');
     if (p.scenes && typeof p.scenes === 'object') {
       for (const [sceneId, patch] of Object.entries(p.scenes)) {
         const mem = Array.isArray(patch.add) ? patch.add.find((m) => m.id === skillId) : null;
@@ -481,7 +678,6 @@ function normalizeLibrarySkill(raw, config) {
     (Array.isArray(raw.script_files) && raw.script_files.length > 0);
   const risk = String(raw.risk_level || (isPure ? 'clean' : 'elevated_capabilities')).toLowerCase();
   const trusted = raw.trusted === true || risk === 'scripts_reviewed';
-  const tierRestriction = String(raw.tier_restriction || (isPure ? 'any' : 'tier0_only')).toLowerCase();
 
   let mounts;
   if (raw.mounts && (Array.isArray(raw.mounts.direct_scopes) || Array.isArray(raw.mounts.scenes))) {
@@ -493,18 +689,9 @@ function normalizeLibrarySkill(raw, config) {
     mounts = computeMountsFromConfig(raw.id, isPure, config);
   }
 
-  const tiers = new Set();
-  if (mounts.directScopes.length > 0) tiers.add('tier0');
-  for (const ref of mounts.sceneRefs) {
-    if (ref.resolved_mode === 'stub') {
-      tiers.add('tier0_stub');
-    } else {
-      tiers.add('tier1');
-    }
-  }
-  if (tiers.size === 0) {
-    tiers.add('tier2');
-  }
+  const isAlwaysOn = mounts.directScopes.length > 0;
+  const isGrouped = mounts.sceneRefs.length > 0;
+  const isStashed = !isAlwaysOn && !isGrouped;
 
   return {
     ...raw,
@@ -513,147 +700,261 @@ function normalizeLibrarySkill(raw, config) {
     hasScripts,
     risk_level: risk,
     trusted,
-    tier_restriction: tierRestriction,
     mounts,
-    tiers,
+    isAlwaysOn,
+    isGrouped,
+    isStashed,
   };
 }
 
-function renderCapabilityBadges(skill) {
-  const caps = normalizeCapabilities(skill.capabilities);
-  const isPure = isPureKnowledgeCaps(caps);
-  const risk = String(skill.risk_level || '').toLowerCase();
-  const trusted = skill.trusted === true || risk === 'scripts_reviewed';
-  const badges = [];
-
-  if (isPure) {
-    badges.push('<span class="badge badge-green">纯知识</span>');
-  } else {
-    if (caps.includes('has_scripts') || caps.includes('dynamic_command_preprocess')) {
-      if (trusted) {
-        badges.push('<span class="badge badge-blue">含脚本(已信任)</span>');
-      } else {
-        badges.push('<span class="badge badge-red">含脚本(未审)</span>');
-      }
-    }
-    if (caps.includes('context_fork')) {
-      badges.push('<span class="badge badge-yellow">Fork</span>');
-    }
-    const permList = caps.filter((c) => PERMISSION_CAPS.has(c) && c !== 'dynamic_command_preprocess');
-    if (permList.length > 0) {
-      const tip = permList.map((c) => CAPABILITY_LABELS[c] || c).join(' · ');
-      badges.push(`<span class="badge badge-yellow" title="${escapeAttr(tip)}">权限</span>`);
-    }
-    if (caps.includes('disable_model_invocation')) {
-      badges.push('<span class="badge badge-neutral">禁模型直调</span>');
-    }
-    if (badges.length === 0) {
-      badges.push('<span class="badge badge-yellow">特权能力</span>');
-    }
+function renderHumanStateBadge(skill) {
+  if (skill.isAlwaysOn) {
+    const scopeHint =
+      skill.mounts.directScopes.length === 1 && skill.mounts.directScopes[0] === 'project'
+        ? '常驻开启 · 本项目'
+        : '常驻开启';
+    return `<span class="badge badge-blue">${scopeHint}</span>`;
   }
-
-  return badges.join('');
+  if (skill.isGrouped) {
+    const firstScene = skill.mounts.sceneRefs[0].scene_id;
+    const more = skill.mounts.sceneRefs.length > 1 ? ` +${skill.mounts.sceneRefs.length - 1}` : '';
+    return `<span class="badge badge-green">场景：${escapeHtml(firstScene)}${more}</span>`;
+  }
+  return '<span class="badge badge-neutral" title="不占对话上下文，需要时 AI 仍可按需搜到">暂存（未常驻）</span>';
 }
 
-function renderMountBadges(skill) {
-  const badges = [];
-  const { directScopes, sceneRefs } = skill.mounts || { directScopes: [], sceneRefs: [] };
-
-  for (const sc of directScopes) {
-    const scopeText = sc === 'project' ? '项目' : '全局';
-    badges.push(`<span class="badge badge-blue">Tier 0 原生直挂 · ${escapeHtml(scopeText)}</span>`);
-  }
-
-  for (const ref of sceneRefs) {
-    if (ref.resolved_mode === 'stub') {
-      badges.push(
-        `<span class="badge badge-yellow">Tier 0-Stub · ${escapeHtml(ref.scene_id)}</span>`,
-      );
-    } else if (ref.resolved_mode === 'blocked') {
-      badges.push(
-        `<span class="badge badge-red">能力拦截 · ${escapeHtml(ref.scene_id)}</span>`,
-      );
-    } else if (ref.resolved_mode === 'direct_reference') {
-      badges.push(
-        `<span class="badge badge-blue">场景直引 · ${escapeHtml(ref.scene_id)}</span>`,
-      );
-    } else {
-      badges.push(
-        `<span class="badge badge-green">Tier 1 场景 · ${escapeHtml(ref.scene_id)}</span>`,
-      );
+function renderHumanSecondaryBadge(skill) {
+  if (skill.hasScripts) {
+    if (skill.trusted) {
+      return '<span class="badge badge-blue" title="已审阅脚本并绑定当前文件指纹，内容如被篡改将自动失效">含脚本 · 已信任</span>';
     }
+    return '<span class="badge badge-red" title="此技能包含可执行脚本，建议查看后点击信任">含脚本 · 待审阅</span>';
   }
-
-  if (badges.length === 0) {
-    badges.push('<span class="badge badge-neutral">Tier 2 检索池</span>');
+  if (!skill.isPure) {
+    return '<span class="badge badge-yellow" title="包含工具权限或特殊运行配置，同步时会自动以独立方式运行">独立运行</span>';
   }
-  return badges.join('');
-}
-
-function renderTierBadge(tier) {
-  const t = String(tier || '').toLowerCase();
-  if (t === 'tier0' || t === 'tier_0') {
-    return '<span class="badge badge-blue">Tier 0 原生直挂</span>';
-  }
-  if (t === 'tier0_stub' || t === 'tier0-stub' || t === 'stub') {
-    return '<span class="badge badge-yellow">Tier 0-Stub 静默原生</span>';
-  }
-  if (t === 'tier1' || t === 'tier_1') {
-    return '<span class="badge badge-green">Tier 1 场景包</span>';
-  }
-  return '<span class="badge badge-neutral">Tier 2 检索池</span>';
+  return '';
 }
 
 function renderActionBadge(action) {
   const a = String(action || '').toLowerCase();
   switch (a) {
     case 'create':
-      return '<span class="badge badge-green">新建 CREATE</span>';
+      return '<span class="badge badge-green">新增</span>';
     case 'update':
-      return '<span class="badge badge-blue">更新 UPDATE</span>';
+      return '<span class="badge badge-blue">更新</span>';
     case 'remove':
-      return '<span class="badge badge-red">移除 REMOVE</span>';
+      return '<span class="badge badge-red">移除</span>';
     case 'retained_shared':
       return '<span class="badge badge-yellow">共享保留</span>';
     default:
-      return '<span class="badge badge-neutral">无变更</span>';
+      return '<span class="badge badge-neutral">无变化</span>';
   }
 }
 
 // ============================================================================
-// Navigation & Workspace Chrome
+// Sync Status Banner & Safe Auto-Sync
 // ============================================================================
 
-function switchView(viewName, opts = {}) {
-  const valid = ['overview', 'library', 'scenes', 'deploy', 'search'];
-  if (!valid.includes(viewName)) return;
+async function refreshSyncStatus() {
+  try {
+    const env = await api('/api/sync-status');
+    state.syncStatus = env.data || { in_sync: true, pending_changes: 0, drift_count: 0, affected_tools: [], affected_scopes: [] };
+    renderSyncBanner();
+  } catch {
+    // Keep silent if backend temporarily unreachable
+  }
+}
 
-  state.activeView = viewName;
+function renderSyncBanner() {
+  const banner = document.getElementById('global-sync-banner');
+  const titleEl = document.getElementById('sync-banner-title');
+  const detailEl = document.getElementById('sync-banner-detail');
+  const navDot = document.getElementById('nav-sync-dot');
+  const st = state.syncStatus;
 
-  document.querySelectorAll('.nav-item').forEach((btn) => {
-    const active = btn.dataset.view === viewName;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
-  });
+  const hasPending = Boolean(st && !st.in_sync && (st.pending_changes > 0 || st.drift_count > 0));
+  if (navDot) navDot.classList.toggle('is-hidden', !hasPending);
 
-  document.querySelectorAll('.view').forEach((panel) => {
-    panel.classList.toggle('is-active', panel.dataset.viewPanel === viewName);
-  });
+  if (!banner) return;
+  if (!hasPending) {
+    banner.classList.add('is-hidden');
+    return;
+  }
 
-  if (viewName === 'overview') {
-    loadOverview();
-  } else if (viewName === 'library') {
-    loadLibrary();
-  } else if (viewName === 'scenes') {
-    loadScenes();
-  } else if (viewName === 'deploy') {
-    loadDeployView().then(() => {
-      if (opts.autoDryRun) {
-        runDeployOp('compile', true);
-      }
+  const count = st.pending_changes || st.drift_count || 1;
+  titleEl.textContent = `有 ${count} 项配置改动尚未同步到 AI 工具`;
+  const tools = Array.isArray(st.affected_tools) && st.affected_tools.length > 0
+    ? `涉及：${st.affected_tools.map(humanizeToolName).join('、')}`
+    : '点击“立即同步”或先查看变更清单';
+  detailEl.textContent = tools;
+  banner.classList.remove('is-hidden');
+}
+
+async function runSafeQuickSync(isAuto = false) {
+  const hasProject = Boolean(state.config?.has_project);
+  const scope = hasProject ? 'all' : 'global';
+  const btn = document.getElementById('btn-banner-sync');
+  if (btn && !isAuto) {
+    btn.disabled = true;
+    btn.textContent = '同步中…';
+  }
+
+  try {
+    // Strictly NEVER enable takeover or force in quick/auto sync
+    const env = await api('/api/compile', {
+      method: 'POST',
+      body: {
+        scope,
+        dry_run: false,
+        takeover: false,
+        force: false,
+        shared: false,
+      },
+      allowErrorEnvelope: true,
     });
-  } else if (viewName === 'search') {
-    prepareSearchView();
+
+    if (env.ok) {
+      await refreshSyncStatus();
+      if (state.activeView === 'sync') {
+        state.deployLastResult = { kind: 'compile', dry_run: false, report: env.data || {}, env };
+        renderDeployDiff(state.deployLastResult);
+        await loadSnapshots();
+      }
+      showToast(
+        isAuto ? '已自动同步到 AI 工具' : '已同步到 AI 工具',
+        '所有受管配置已保持最新。',
+        'ok',
+      );
+      return true;
+    }
+
+    // Conflict or shared-directory gate hit: stop immediately & guide user to Sync view
+    const human = humanizeError(env.errors[0]);
+    showToast(
+      isAuto ? '自动同步已暂停，需要你确认' : human.title,
+      `${human.message} 请在“同步到 AI 工具”页面确认后执行。`,
+      'warn',
+      6500,
+    );
+    if (!isAuto) {
+      switchView('sync');
+      renderDeployGuardrail(env, 'compile', false);
+    }
+    return false;
+  } catch (err) {
+    handleApiError(err, '同步未能完成');
+    return false;
+  } finally {
+    if (btn && !isAuto) {
+      btn.disabled = false;
+      btn.textContent = '立即同步';
+    }
+  }
+}
+
+async function afterSafeMutation() {
+  await refreshSyncStatus();
+  if (state.autoSync && state.syncStatus && !state.syncStatus.in_sync) {
+    await runSafeQuickSync(true);
+  }
+}
+
+// ============================================================================
+// Routing (3 + 1 Navigation + URL Hash + Unsaved Guard)
+// ============================================================================
+
+function parseHashRoute() {
+  const raw = (window.location.hash || '').replace(/^#/, '').trim();
+  if (!raw) return { view: 'library', sceneParam: null };
+  const [head, ...rest] = raw.split('/');
+  const sceneParam = rest.length > 0 ? decodeURIComponent(rest.join('/')) : null;
+  if (head === 'scenes') return { view: 'scenes', sceneParam };
+  if (head === 'sync' || head === 'deploy') return { view: 'sync', sceneParam: null };
+  if (head === 'health' || head === 'overview' || head === 'search') return { view: 'health', sceneParam: null };
+  return { view: 'library', sceneParam: null };
+}
+
+function updateUrlHash(viewName, sceneKey = null) {
+  const targetHash =
+    viewName === 'scenes' && sceneKey
+      ? `#scenes/${encodeURIComponent(sceneKey)}`
+      : `#${viewName}`;
+  if (window.location.hash !== targetHash) {
+    try {
+      window.history.replaceState(null, '', targetHash);
+    } catch {
+      window.location.hash = targetHash;
+    }
+  }
+}
+
+function confirmDiscardSceneDirty(onProceed) {
+  if (!state.sceneDirty) {
+    onProceed();
+    return;
+  }
+  openModal({
+    title: '当前场景有未保存的修改',
+    bodyHtml: '<div class="notice-box notice-box--warn">你修改了场景说明或触发设置但还没有点击“保存修改”，离开将丢失这些更改。</div>',
+    footerHtml: `
+      <button class="btn btn-secondary" data-modal-close type="button">留在当前场景</button>
+      <button class="btn btn-danger" id="btn-discard-scene-dirty" type="button">放弃修改</button>
+    `,
+    onOpen: () => {
+      document.getElementById('btn-discard-scene-dirty')?.addEventListener('click', () => {
+        setSceneDirty(false);
+        closeModal();
+        onProceed();
+      });
+    },
+  });
+}
+
+function switchView(viewName, opts = {}) {
+  const valid = ['library', 'scenes', 'sync', 'health'];
+  if (!valid.includes(viewName)) viewName = 'library';
+
+  const execute = () => {
+    closeOverflowMenu();
+    hideHelpPopover();
+    state.activeView = viewName;
+
+    document.querySelectorAll('#primary-nav .nav-item').forEach((btn) => {
+      const active = btn.dataset.view === viewName;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.setAttribute('tabindex', active ? '0' : '-1');
+    });
+
+    document.querySelectorAll('.view').forEach((panel) => {
+      panel.classList.toggle('is-active', panel.dataset.viewPanel === viewName);
+    });
+
+    if (opts.sceneKey) {
+      state.selectedSceneKey = opts.sceneKey;
+    }
+    if (!opts.skipHash) {
+      updateUrlHash(viewName, viewName === 'scenes' ? state.selectedSceneKey : null);
+    }
+
+    if (viewName === 'library') {
+      loadLibrary();
+    } else if (viewName === 'scenes') {
+      loadScenes(opts.sceneKey || null);
+    } else if (viewName === 'sync') {
+      loadSyncView().then(() => {
+        if (opts.autoPreview) runDeployOp('compile', true);
+      });
+    } else if (viewName === 'health') {
+      loadHealthView();
+    }
+  };
+
+  if (state.activeView === 'scenes' && viewName !== 'scenes' && state.sceneDirty) {
+    confirmDiscardSceneDirty(execute);
+  } else {
+    execute();
   }
 }
 
@@ -672,40 +973,66 @@ function updateSidebarChrome() {
     homeEl.title = homePath;
   }
 
-  const projectRoot =
-    cfg?.project_root ||
-    ov?.project_root ||
-    ov?.status?.project?.project_root ||
-    '';
-  const hasProject = Boolean(
-    cfg?.has_project ?? ov?.has_project ?? Boolean(ov?.status?.project),
-  );
+  const projectRoot = cfg?.project_root || ov?.project_root || '';
+  const hasProject = Boolean(cfg?.has_project ?? ov?.has_project ?? false);
 
   const dot = document.getElementById('workspace-dot');
   const label = document.getElementById('workspace-mode-label');
   const pathEl = document.getElementById('sidebar-project-path');
   if (dot && label && pathEl) {
     dot.className = `status-dot ${hasProject ? 'status-dot--ok' : 'status-dot--warn'}`;
-    label.textContent = hasProject ? '项目模式 (.skillscene.yaml)' : '仅全局模式 (Global)';
-    pathEl.textContent = projectRoot || '未检测到项目配置';
-    pathEl.title = projectRoot || '当前工作目录不含 .skillscene.yaml';
+    label.textContent = hasProject ? '当前项目工作区' : '全局工作区';
+    pathEl.textContent = projectRoot || '未初始化项目配置';
+    pathEl.title = projectRoot || '当前工作目录不含项目技能配置文件';
   }
 
-  const libCount = state.library.length || ov?.counts?.library_total || ov?.status?.library_total || 0;
+  // Disable project scope segmented buttons cleanly when no project config exists
+  syncProjectScopeButtons(hasProject);
+
+  const libCount = state.library.length || ov?.counts?.library_total || 0;
   const libBadge = document.getElementById('nav-count-library');
   if (libBadge) libBadge.textContent = String(libCount);
 
-  const scenesCount =
-    (cfg?.global?.scenes ? Object.keys(cfg.global.scenes).length : null) ??
-    ov?.counts?.tier1_scene_count ??
-    ov?.status?.global?.declared_scenes?.length ??
-    0;
+  const sceneItems = collectAllScenes(cfg);
   const sceneBadge = document.getElementById('nav-count-scenes');
-  if (sceneBadge) sceneBadge.textContent = String(scenesCount);
+  if (sceneBadge) sceneBadge.textContent = String(sceneItems.length);
+
+  const docSummary = ov?.doctor?.summary;
+  const healthPill = document.getElementById('nav-health-pill');
+  if (healthPill && docSummary) {
+    const issueCount = (docSummary.errors || 0) + (docSummary.warnings || 0);
+    healthPill.textContent = String(issueCount);
+    healthPill.classList.toggle('is-hidden', issueCount === 0);
+  }
+}
+
+function syncProjectScopeButtons(hasProject) {
+  document.querySelectorAll('#deploy-scope-tabs [data-scope="project"], #health-scope-tabs [data-scope="project"]').forEach((btn) => {
+    btn.disabled = !hasProject;
+    btn.title = hasProject ? '仅统计或同步当前项目配置' : '当前目录未配置项目技能，仅可用全局模式';
+  });
+  if (!hasProject) {
+    if (state.deployScope === 'project') {
+      state.deployScope = 'global';
+      syncSegmentedActive('#deploy-scope-tabs', 'data-scope', 'global');
+    }
+    if (state.healthScope === 'project') {
+      state.healthScope = 'global';
+      syncSegmentedActive('#health-scope-tabs', 'data-scope', 'global');
+    }
+  }
+}
+
+function syncSegmentedActive(selector, attr, activeValue) {
+  document.querySelectorAll(`${selector} .seg-btn`).forEach((btn) => {
+    const isActive = btn.getAttribute(attr) === activeValue;
+    btn.classList.toggle('is-active', isActive);
+    btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+  });
 }
 
 // ============================================================================
-// Core Data Loaders (Config & Library shared across views)
+// Core Data Loaders
 // ============================================================================
 
 async function loadConfig() {
@@ -747,451 +1074,7 @@ async function fetchLibraryData() {
 }
 
 // ============================================================================
-// VIEW 1: OVERVIEW & DIAGNOSTICS
-// ============================================================================
-
-async function loadOverview() {
-  try {
-    const [ovEnv] = await Promise.all([
-      api(`/api/overview?scope=${encodeURIComponent(state.overviewScope)}`),
-      state.config ? Promise.resolve() : loadConfig(),
-    ]);
-    state.overview = ovEnv.data || {};
-    updateSidebarChrome();
-    renderOverview();
-    surfaceEnvelopeWarnings(ovEnv);
-  } catch (err) {
-    handleApiError(err, '加载总览数据失败');
-  }
-}
-
-function extractCounts(ov) {
-  if (ov?.counts) {
-    return {
-      library_total: ov.counts.library_total ?? 0,
-      tier0_count: ov.counts.tier0_count ?? 0,
-      tier0_stub_count: ov.counts.tier0_stub_count ?? 0,
-      tier1_scene_count: ov.counts.tier1_scene_count ?? 0,
-      tier2_pool_count: ov.counts.tier2_pool_count ?? 0,
-    };
-  }
-  const st = ov?.status || {};
-  const scopes = [st.global, st.project].filter(Boolean);
-  let tier0 = 0;
-  let tier0Stub = 0;
-  let tier1 = 0;
-  for (const sc of scopes) {
-    tier0 += sc.declared_direct?.length || 0;
-    tier0Stub += sc.tier0_stub_count || 0;
-    tier1 += sc.declared_scenes?.length || 0;
-  }
-  return {
-    library_total: st.library_total ?? state.library.length ?? 0,
-    tier0_count: tier0,
-    tier0_stub_count: tier0Stub,
-    tier1_scene_count: tier1,
-    tier2_pool_count: st.tier2_pool_count ?? 0,
-  };
-}
-
-function extractHostBudgets(ov) {
-  if (Array.isArray(ov?.host_budgets) && ov.host_budgets.length > 0) {
-    return ov.host_budgets;
-  }
-  const st = ov?.status || {};
-  const map = new Map();
-  for (const sec of [st.global, st.project].filter(Boolean)) {
-    for (const hb of sec.host_budgets || []) {
-      const existing = map.get(hb.tool);
-      if (!existing) {
-        map.set(hb.tool, { ...hb });
-      } else {
-        existing.tier0_count += hb.tier0_count || 0;
-        existing.tier0_stub_count = (existing.tier0_stub_count || 0) + (hb.tier0_stub_count || 0);
-        existing.tier1_scene_count += hb.tier1_scene_count || 0;
-        existing.deployed_count += hb.deployed_count || 0;
-        existing.description_chars += hb.description_chars || 0;
-        existing.description_bytes += hb.description_bytes || 0;
-        existing.codex_over_256b_count += hb.codex_over_256b_count || 0;
-        const used = existing.reference_unit === 'B' ? existing.description_bytes : existing.description_chars;
-        existing.utilization_pct = existing.reference_budget
-          ? Math.round((used / existing.reference_budget) * 1000) / 10
-          : 0;
-      }
-    }
-  }
-  return Array.from(map.values());
-}
-
-function formatBridgeStatus(bs) {
-  if (!bs) return 'CLI Bridge: 未检测';
-  if (typeof bs === 'string') return `CLI Bridge: ${bs}`;
-  if (bs.UpToDate || bs.up_to_date || bs.status === 'up_to_date') {
-    const v = bs.UpToDate?.version || bs.up_to_date?.version || bs.version || '';
-    return `CLI Bridge: 已同步${v ? ` (v${v})` : ''}`;
-  }
-  if (bs.Outdated || bs.outdated || bs.status === 'outdated') {
-    return 'CLI Bridge: 版本落后';
-  }
-  return 'CLI Bridge: 未安装';
-}
-
-function renderOverview() {
-  const ov = state.overview || {};
-  const counts = extractCounts(ov);
-
-  document.getElementById('kpi-library').textContent = String(counts.library_total);
-  document.getElementById('kpi-tier0').textContent = String(counts.tier0_count);
-  document.getElementById('kpi-tier0-stub').textContent = String(counts.tier0_stub_count);
-  document.getElementById('kpi-tier1').textContent = String(counts.tier1_scene_count);
-  document.getElementById('kpi-tier2').textContent = String(counts.tier2_pool_count);
-
-  const bridgeEl = document.getElementById('overview-bridge-pill');
-  if (bridgeEl) {
-    bridgeEl.textContent = formatBridgeStatus(ov.status?.bridge_status || ov.doctor?.bridge_status);
-  }
-
-  renderOverviewBudgets(extractHostBudgets(ov), counts);
-  renderOverviewDoctor(ov.doctor);
-  renderOverviewAudit(ov.audit);
-}
-
-function progressToneClass(pct) {
-  if (pct >= 100) return 'progress-fill--danger';
-  if (pct >= 75) return 'progress-fill--warn';
-  return 'progress-fill--ok';
-}
-
-function renderOverviewBudgets(budgets, counts) {
-  const container = document.getElementById('overview-budgets');
-  if (!budgets || budgets.length === 0) {
-    container.innerHTML =
-      '<div class="bento-card"><div class="empty-inline">暂无宿主预算数据，请先配置目标工具或添加技能。</div></div>';
-    return;
-  }
-
-  container.innerHTML = budgets
-    .map((hb) => {
-      const tool = hb.tool || '';
-      const pct = Number(hb.utilization_pct) || 0;
-      const isCodex = tool === 'codex';
-      const isClaude = tool === 'claude-code';
-      const isAntigravity = tool === 'antigravity';
-
-      let budgetTitle = '目录预算占用';
-      let metricText = '';
-      let displayPct = pct;
-      const subRows = [];
-
-      if (isClaude) {
-        budgetTitle = 'Claude Code 1% 上下文预算';
-        metricText = `${hb.description_chars ?? 0} / ${hb.reference_budget ?? 16000} chars (${pct.toFixed(1)}%)`;
-        subRows.push(`
-          <div class="budget-sub-row">
-            <span>单项 description + when_to_use 硬上限</span>
-            <span class="mono">1,536 chars</span>
-          </div>
-        `);
-      } else if (isCodex) {
-        budgetTitle = 'Codex 8,000B 总预算';
-        metricText = `${hb.description_bytes ?? 0} / ${hb.reference_budget ?? 8000} B (${pct.toFixed(1)}%)`;
-        const over256 = hb.codex_over_256b_count ?? 0;
-        subRows.push(`
-          <div class="budget-sub-row">
-            <span>超出 256B 单项警戒条目</span>
-            <span class="badge ${over256 > 0 ? 'badge-yellow' : 'badge-green'}">${over256} 项</span>
-          </div>
-        `);
-        const stubs = hb.tier0_stub_count ?? counts.tier0_stub_count ?? 0;
-        const stubWarnLimit = hb.max_stub_entries_warn ?? 15;
-        const stubNoiseExceeded = Boolean(hb.stub_noise_exceeded) || (hb.tier0_count ?? 0) + stubs > stubWarnLimit;
-        subRows.push(`
-          <div class="budget-sub-row">
-            <span>Tier 0 + Stub 条目底噪（每条 ~100 tokens）</span>
-            <span class="badge ${stubNoiseExceeded ? 'badge-yellow' : 'badge-neutral'}">${(hb.tier0_count ?? 0) + stubs} / ${stubWarnLimit} 警戒</span>
-          </div>
-        `);
-      } else if (isAntigravity) {
-        const estTokens =
-          hb.antigravity_tokens_est ??
-          Math.ceil(((hb.description_chars ?? 0) + (hb.max_scene_body_bytes ?? 0)) / 4);
-        const tokenLimit = hb.antigravity_tokens_budget ?? 20000;
-        const tokenPct = tokenLimit ? Math.round((estTokens / tokenLimit) * 1000) / 10 : pct;
-        displayPct = tokenPct;
-        const maxBodyBytes = hb.max_scene_body_bytes ?? 0;
-        const maxBodyLimit = hb.max_scene_body_limit_bytes ?? 24000;
-        const bodyPct = maxBodyLimit ? Math.round((maxBodyBytes / maxBodyLimit) * 1000) / 10 : 0;
-        const bodyKb = (maxBodyBytes / 1000).toFixed(1);
-        const limitKb = Math.round(maxBodyLimit / 1000);
-
-        budgetTitle = 'Antigravity 20k tokens 上下文预算';
-        metricText = `~${estTokens.toLocaleString()} / 20,000 tokens (${tokenPct.toFixed(1)}%)`;
-        subRows.push(`
-          <div class="budget-sub-row">
-            <span>最大场景正文体积（${limitKb} KB 硬上限）</span>
-            <span class="mono ${bodyPct > 85 ? 'badge badge-yellow' : ''}">${bodyKb} KB / ${limitKb} KB</span>
-          </div>
-        `);
-      } else {
-        metricText = `${hb.description_chars ?? 0} / ${hb.reference_budget ?? 16000} ${escapeHtml(hb.reference_unit || 'chars')} (${pct.toFixed(1)}%)`;
-      }
-
-      const barWidth = clamp(displayPct, 0, 100);
-
-      subRows.push(`
-        <div class="budget-sub-row">
-          <span>拓扑构成</span>
-          <span class="mono">T0:${hb.tier0_count ?? 0} · Stub:${hb.tier0_stub_count ?? 0} · T1:${hb.tier1_scene_count ?? 0} · 已部署:${hb.deployed_count ?? 0}</span>
-        </div>
-      `);
-
-      const statusBadge =
-        displayPct >= 100
-          ? '<span class="badge badge-red">超限</span>'
-          : displayPct >= 75
-            ? '<span class="badge badge-yellow">接近上限</span>'
-            : '<span class="badge badge-green">健康</span>';
-
-      return `
-        <article class="budget-card">
-          <div class="budget-card-head">
-            <div>
-              <div class="budget-tool-name">${escapeHtml(hb.display_name || tool)}</div>
-              <div class="mono-micro">${escapeHtml(tool)}</div>
-            </div>
-            ${statusBadge}
-          </div>
-          <div>
-            <div class="budget-metric-row">
-              <span class="muted-text">${escapeHtml(budgetTitle)}</span>
-              <span class="mono">${escapeHtml(metricText)}</span>
-            </div>
-            <div class="progress-track" style="margin-top:6px">
-              <div class="progress-fill ${progressToneClass(displayPct)}" style="width:${barWidth}%"></div>
-            </div>
-          </div>
-          <div class="budget-sub-metrics">${subRows.join('')}</div>
-        </article>
-      `;
-    })
-    .join('');
-}
-
-function renderOverviewDoctor(doctor) {
-  const pillsEl = document.getElementById('doctor-summary-pills');
-  const listEl = document.getElementById('overview-doctor-list');
-
-  if (!doctor) {
-    pillsEl.innerHTML = '';
-    listEl.innerHTML = '<div class="empty-inline">暂无体检报告。</div>';
-    return;
-  }
-
-  const summary = doctor.summary || { errors: 0, warnings: 0, info: 0 };
-  pillsEl.innerHTML = `
-    <span class="badge ${summary.errors > 0 ? 'badge-red' : 'badge-neutral'}">错误 ${summary.errors}</span>
-    <span class="badge ${summary.warnings > 0 ? 'badge-yellow' : 'badge-neutral'}">警告 ${summary.warnings}</span>
-    <span class="badge badge-neutral">提示 ${summary.info}</span>
-  `;
-
-  const findings = Array.isArray(doctor.findings) ? doctor.findings : [];
-  if (findings.length === 0) {
-    listEl.innerHTML = `
-      <div class="doctor-healthy-banner">
-        <span>Doctor 体检全部通过：无配置冲突、无预算越界、无磁盘漂移。</span>
-        <span class="badge badge-green">HEALTHY</span>
-      </div>
-    `;
-    return;
-  }
-
-  listEl.innerHTML = findings
-    .map((f) => {
-      const sev = String(f.severity || 'info').toLowerCase();
-      const sevBadge =
-        sev === 'error'
-          ? '<span class="badge badge-red">ERROR</span>'
-          : sev === 'warning'
-            ? '<span class="badge badge-yellow">WARN</span>'
-            : '<span class="badge badge-blue">INFO</span>';
-      const codeHtml = f.code ? `<span class="badge badge-neutral mono">${escapeHtml(f.code)}</span>` : '';
-      const hintHtml = f.hint
-        ? `<div class="doctor-hint">建议：${escapeHtml(f.hint)}</div>`
-        : '';
-
-      return `
-        <div class="doctor-row">
-          <div>${sevBadge}</div>
-          <div class="doctor-main">
-            <div class="doctor-top">
-              <span class="doctor-subject">${escapeHtml(f.subject || '—')}</span>
-              <span class="mono-micro">${escapeHtml(f.category || '')}</span>
-              ${codeHtml}
-            </div>
-            <div class="doctor-msg">${escapeHtml(f.message || '')}</div>
-            ${hintHtml}
-          </div>
-        </div>
-      `;
-    })
-    .join('');
-}
-
-function renderOverviewAudit(audit) {
-  const t2Body = document.getElementById('audit-tier2-body');
-  const t2Window = document.getElementById('audit-t2-window');
-  const stBody = document.getElementById('audit-static-body');
-  const stDisclaimer = document.getElementById('audit-static-disclaimer');
-  const driftBadge = document.getElementById('audit-drift-badge');
-
-  if (!audit) {
-    t2Body.innerHTML = '<div class="empty-inline">暂无 Audit 数据。</div>';
-    stBody.innerHTML = '<div class="empty-inline">暂无静态体检数据。</div>';
-    return;
-  }
-
-  const t2 = audit.tier2_observed || {};
-  if (t2Window) {
-    t2Window.textContent = `近 ${t2.window_days ?? 30} 天`;
-  }
-
-  const loads = Array.isArray(t2.loads) ? t2.loads : [];
-  const candidates = Array.isArray(t2.promotion_candidates) ? t2.promotion_candidates : [];
-
-  let t2Html = `
-    <div class="audit-stat-strip">
-      <div class="audit-mini-stat">
-        <div class="audit-mini-val">${t2.pool_total ?? 0}</div>
-        <div class="audit-mini-label">Tier 2 检索池总数</div>
-      </div>
-      <div class="audit-mini-stat">
-        <div class="audit-mini-val">${t2.active_count ?? 0}</div>
-        <div class="audit-mini-label">有真实 load 记录</div>
-      </div>
-      <div class="audit-mini-stat">
-        <div class="audit-mini-val">${t2.zero_load_count ?? 0}</div>
-        <div class="audit-mini-label">零调用长尾技能</div>
-      </div>
-    </div>
-  `;
-
-  if (candidates.length > 0) {
-    t2Html += `
-      <div class="notice-box notice-box--ok">
-        <strong>高频晋升候选（&gt;= 3 次 load）：</strong>
-        <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:6px;">
-          ${candidates
-            .map(
-              (c) => `
-              <button class="btn btn-secondary btn-xs" data-promote-candidate="${escapeAttr(c.skill_id)}" type="button">
-                ${escapeHtml(c.skill_id)} (${c.load_count}次) → 提至 Tier 0
-              </button>
-            `,
-            )
-            .join('')}
-        </div>
-      </div>
-    `;
-  }
-
-  if (loads.length === 0) {
-    t2Html += '<div class="empty-inline">观察窗口内尚无 Tier 2 CLI <code class="inline-code">load</code> 调用记录。</div>';
-  } else {
-    t2Html += `
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>技能 ID</th>
-            <th>主加载</th>
-            <th>资源读取</th>
-            <th>最近加载</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${loads
-            .slice(0, 12)
-            .map(
-              (row) => `
-              <tr>
-                <td class="mono">${escapeHtml(row.skill_id)}</td>
-                <td class="mono">${row.load_count ?? 0}</td>
-                <td class="mono">${row.resource_load_count ?? 0}</td>
-                <td class="mono-micro">${escapeHtml(formatTime(row.last_loaded_at))}</td>
-              </tr>
-            `,
-            )
-            .join('')}
-        </tbody>
-      </table>
-    `;
-  }
-  t2Body.innerHTML = t2Html;
-
-  t2Body.querySelectorAll('[data-promote-candidate]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const skillId = btn.getAttribute('data-promote-candidate');
-      if (skillId) promoteSkillToTier0(skillId, 'global');
-    });
-  });
-
-  // Right column: Static health only
-  const st = audit.tier0_tier1_static || {};
-  if (driftBadge) {
-    const dc = st.drift_count ?? 0;
-    driftBadge.textContent = `漂移: ${dc}`;
-    driftBadge.className = `badge ${dc > 0 ? 'badge-yellow' : 'badge-green'}`;
-  }
-  if (stDisclaimer && st.disclaimer) {
-    stDisclaimer.textContent = st.disclaimer;
-  }
-
-  const items = Array.isArray(st.items) ? st.items : [];
-  if (items.length === 0) {
-    stBody.innerHTML = '<div class="empty-inline">当前尚未配置 Tier 0 或 Tier 1 静态挂载项。</div>';
-  } else {
-    stBody.innerHTML = `
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>层级</th>
-            <th>产物 ID</th>
-            <th>描述字节</th>
-            <th>已部署工具</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${items
-            .map(
-              (item) => {
-                const trustNote =
-                  item.trusted === true
-                    ? ' <span class="badge badge-blue">已信任</span>'
-                    : item.trusted === false && String(item.tier) === 'tier0_stub'
-                      ? ' <span class="badge badge-yellow">未审脚本</span>'
-                      : '';
-                return `
-              <tr>
-                <td>${renderTierBadge(item.tier)}</td>
-                <td class="mono">${escapeHtml(item.id)} <span class="mono-micro">(${escapeHtml(item.scope)})</span>${trustNote}</td>
-                <td class="mono">${item.description_bytes ?? 0} B</td>
-                <td class="mono-micro">${
-                  Array.isArray(item.deployed_tools) && item.deployed_tools.length > 0
-                    ? escapeHtml(item.deployed_tools.join(', '))
-                    : '未部署'
-                }</td>
-              </tr>
-            `;
-              },
-            )
-            .join('')}
-        </tbody>
-      </table>
-    `;
-  }
-}
-
-// ============================================================================
-// VIEW 2: LIBRARY (SKILLS GRID + DRAWER + MODALS)
+// VIEW 1: MY SKILLS (DEFAULT LANDING PAGE)
 // ============================================================================
 
 async function loadLibrary() {
@@ -1200,33 +1083,43 @@ async function loadLibrary() {
     await fetchLibraryData();
     renderLibrary();
   } catch (err) {
-    handleApiError(err, '加载技能库失败');
+    handleApiError(err, '读取技能库失败');
   }
+}
+
+function hasActiveLibraryFilters() {
+  return (
+    state.libSearch.trim().length > 0 ||
+    state.libStateFilter !== 'all' ||
+    state.libTypeFilter !== 'all'
+  );
+}
+
+function resetLibraryFilters() {
+  state.libSearch = '';
+  state.libStateFilter = 'all';
+  state.libTypeFilter = 'all';
+  const input = document.getElementById('lib-search-input');
+  if (input) input.value = '';
+  const sel = document.getElementById('lib-type-filter');
+  if (sel) sel.value = 'all';
+  syncSegmentedActive('#lib-state-filter', 'data-state', 'all');
+  renderLibrary();
 }
 
 function getFilteredLibrary() {
   const q = state.libSearch.trim().toLowerCase();
-  const tier = state.libTierFilter;
-  const cap = state.libCapFilter;
+  const stFilter = state.libStateFilter;
+  const typeFilter = state.libTypeFilter;
 
   return state.library.filter((skill) => {
-    if (tier !== 'all' && !skill.tiers.has(tier)) {
-      return false;
-    }
+    if (stFilter === 'always_on' && !skill.isAlwaysOn) return false;
+    if (stFilter === 'grouped' && !skill.isGrouped) return false;
+    if (stFilter === 'stashed' && !skill.isStashed) return false;
 
-    if (cap !== 'all') {
-      if (cap === 'pure_knowledge' && !skill.isPure) return false;
-      if (cap === 'scripts_unreviewed' && !(skill.hasScripts && !skill.trusted)) return false;
-      if (cap === 'scripts_reviewed' && !(skill.hasScripts && skill.trusted)) return false;
-      if (cap === 'context_fork' && !skill.capabilities.includes('context_fork')) return false;
-      if (
-        cap === 'elevated_perms' &&
-        !skill.capabilities.some((c) => PERMISSION_CAPS.has(c))
-      ) {
-        return false;
-      }
-      if (cap === 'tier0_only' && skill.tier_restriction !== 'tier0_only') return false;
-    }
+    if (typeFilter === 'scripts_unreviewed' && !(skill.hasScripts && !skill.trusted)) return false;
+    if (typeFilter === 'scripts_reviewed' && !(skill.hasScripts && skill.trusted)) return false;
+    if (typeFilter === 'pure_doc' && !skill.isPure) return false;
 
     if (q) {
       const hay = `${skill.id} ${skill.name} ${skill.description || ''} ${skill.note || ''} ${skill.capabilities.join(' ')}`.toLowerCase();
@@ -1240,18 +1133,44 @@ function getFilteredLibrary() {
 function renderLibrary() {
   const grid = document.getElementById('lib-card-grid');
   const countEl = document.getElementById('lib-result-count');
+  const resetBtn = document.getElementById('btn-lib-reset-filters');
   const filtered = getFilteredLibrary();
 
-  countEl.textContent = `显示 ${filtered.length} / 共 ${state.library.length} 项技能`;
+  countEl.textContent =
+    state.library.length === 0
+      ? '尚未添加技能'
+      : hasActiveLibraryFilters()
+        ? `筛选结果 ${filtered.length} / 共 ${state.library.length} 个技能`
+        : `共 ${state.library.length} 个技能`;
 
+  if (resetBtn) resetBtn.classList.toggle('is-hidden', !hasActiveLibraryFilters());
+
+  // 3-Step Onboarding Card for empty library
   if (state.library.length === 0) {
     grid.innerHTML = `
-      <div class="empty-state" style="grid-column: 1 / -1;">
-        <h3>中央技能库为空</h3>
-        <p>你可以扫描本机已安装的 Claude Code / Codex / Antigravity / Cursor 技能并一键收编，或从本地目录 / Git 仓库直接导入。</p>
-        <div class="inline-actions" style="justify-content:center;">
-          <button class="btn btn-primary" id="empty-btn-scan" type="button">扫描本机技能</button>
-          <button class="btn btn-secondary" id="empty-btn-add" type="button">添加技能</button>
+      <div class="onboarding-card">
+        <h2 class="onboarding-title">欢迎使用 SkillScene，3 步理顺你的 AI 技能</h2>
+        <p class="muted-text" style="margin:0;">把散落在各个 AI 工具里的技能集中收纳，只让当前需要的技能进入对话上下文。</p>
+        <div class="onboarding-steps">
+          <div class="onboarding-step">
+            <div class="onboarding-step-num">步骤 1</div>
+            <h3 class="onboarding-step-title">扫描本机已有技能</h3>
+            <p class="onboarding-step-desc">自动发现 Claude Code、Codex、Antigravity、Cursor 里已安装的技能并一键收纳。</p>
+          </div>
+          <div class="onboarding-step">
+            <div class="onboarding-step-num">步骤 2</div>
+            <h3 class="onboarding-step-title">设为常驻或按场景分组</h3>
+            <p class="onboarding-step-desc">高频工具设为常驻开启，按主题编成场景包，其余留在暂存库零占用。</p>
+          </div>
+          <div class="onboarding-step">
+            <div class="onboarding-step-num">步骤 3</div>
+            <h3 class="onboarding-step-title">安全同步到 AI 工具</h3>
+            <p class="onboarding-step-desc">先预览将要更新的文件再一键同步，每次同步自动留存快照随时可退回。</p>
+          </div>
+        </div>
+        <div class="inline-actions">
+          <button class="btn btn-primary" id="empty-btn-scan" type="button">扫描本机已有技能</button>
+          <button class="btn btn-secondary" id="empty-btn-add" type="button">从本地路径或 Git 添加</button>
         </div>
       </div>
     `;
@@ -1262,35 +1181,23 @@ function renderLibrary() {
 
   if (filtered.length === 0) {
     grid.innerHTML = `
-      <div class="empty-state" style="grid-column: 1 / -1;">
-        <h3>没有匹配的技能</h3>
-        <p>尝试放宽搜索关键词、层级或能力过滤条件。</p>
+      <div class="empty-state">
+        <h2>没有找到符合条件的技能</h2>
+        <p>试试换个关键词，或重置当前的筛选条件。</p>
+        <button class="btn btn-secondary btn-sm" id="empty-btn-reset" type="button">重置筛选</button>
       </div>
     `;
+    document.getElementById('empty-btn-reset')?.addEventListener('click', resetLibraryFilters);
     return;
   }
 
   grid.innerHTML = filtered
-    .map((skill, idx) => {
-      const isDirectGlobal = skill.mounts.directScopes.includes('global');
-      const delayIdx = Math.min(idx, 12);
-      const resCount = Array.isArray(skill.resource_files) ? skill.resource_files.length : 0;
-
-      const trustBtn = skill.hasScripts
-        ? `<button class="btn ${skill.trusted ? 'btn-secondary' : 'btn-trust'} btn-xs" data-lib-action="trust" data-id="${escapeAttr(skill.id)}" type="button">${
-            skill.trusted ? '撤销信任' : '信任脚本'
-          }</button>`
-        : '';
-
-      const tierToggleBtn = isDirectGlobal
-        ? `<button class="btn btn-secondary btn-xs" data-lib-action="demote" data-id="${escapeAttr(skill.id)}" type="button">降至 Tier 2</button>`
-        : `<button class="btn btn-secondary btn-xs" data-lib-action="promote" data-id="${escapeAttr(skill.id)}" type="button">提至 Tier 0</button>`;
-
+    .map((skill) => {
       const noteText = typeof skill.note === 'string' ? skill.note.trim() : '';
       const noteStripHtml = noteText
         ? `
-          <button class="skill-card-note" data-lib-action="edit-note" data-id="${escapeAttr(skill.id)}" type="button" title="点击编辑本地备注">
-            <svg class="skill-card-note-icon" width="13" height="13" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <button class="skill-card-note" data-lib-action="edit-note" data-id="${escapeAttr(skill.id)}" type="button" title="点击编辑个人备忘">
+            <svg class="skill-card-note-icon" width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <path d="M13.5 3.5L16.5 6.5L7 16H4V13L13.5 3.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
             </svg>
             <span class="skill-card-note-text">${escapeHtml(noteText)}</span>
@@ -1298,38 +1205,38 @@ function renderLibrary() {
         `
         : '';
 
+      const secondaryBadge = renderHumanSecondaryBadge(skill);
+      const primaryToggleBtn = skill.isAlwaysOn
+        ? `<button class="btn btn-secondary btn-xs" data-lib-action="stash" data-id="${escapeAttr(skill.id)}" type="button">移回暂存</button>`
+        : `<button class="btn btn-secondary btn-xs" data-lib-action="always-on" data-id="${escapeAttr(skill.id)}" type="button">设为常驻</button>`;
+
       return `
-        <article class="skill-card" style="--index:${delayIdx}">
+        <article class="skill-card">
           <div>
-            <div class="skill-card-head">
-              <div style="min-width:0;">
-                <div class="skill-card-name">${escapeHtml(skill.name || skill.id)}</div>
-                <div class="skill-card-id">${escapeHtml(skill.id)}</div>
-              </div>
-              <span class="mono-micro">${escapeHtml(formatBytes(skill.body_bytes))}</span>
-            </div>
-
-            <p class="skill-card-desc">${escapeHtml(skill.description || '暂无描述')}</p>
+            <div class="skill-card-name">${escapeHtml(skill.name || skill.id)}</div>
+            <div class="skill-card-id">${escapeHtml(skill.id)}</div>
+            <p class="skill-card-desc">${escapeHtml(skill.description || '暂无简介')}</p>
             ${noteStripHtml}
-
             <div class="skill-card-badges">
-              ${renderCapabilityBadges(skill)}
-              ${renderMountBadges(skill)}
+              ${renderHumanStateBadge(skill)}
+              ${secondaryBadge}
             </div>
           </div>
 
-          <div>
-            <div class="skill-card-meta">
-              <span class="mono">${escapeHtml(skill.source_type || 'local')} · ${resCount} 资源</span>
-              <span class="mono">${escapeHtml(shortSha(skill.content_sha256))}</span>
-            </div>
-            <div class="skill-card-actions" style="margin-top:10px;">
-              ${trustBtn}
-              ${tierToggleBtn}
-              <button class="btn btn-secondary btn-xs" data-lib-action="add-scene" data-id="${escapeAttr(skill.id)}" type="button">加入场景</button>
+          <div class="skill-card-footer">
+            <div class="skill-card-primary-actions">
+              ${primaryToggleBtn}
               <button class="btn btn-secondary btn-xs" data-lib-action="edit-note" data-id="${escapeAttr(skill.id)}" type="button">${noteText ? '编辑备注' : '备注'}</button>
-              <button class="btn btn-secondary btn-xs" data-lib-action="inspect" data-id="${escapeAttr(skill.id)}" type="button">详情</button>
-              <button class="btn btn-danger-ghost btn-xs" data-lib-action="delete" data-id="${escapeAttr(skill.id)}" type="button">删除</button>
+            </div>
+            <div class="menu-anchor">
+              <button
+                class="btn btn-secondary btn-xs"
+                data-lib-menu="${escapeAttr(skill.id)}"
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-label="更多操作：${escapeAttr(skill.name || skill.id)}"
+              >更多</button>
             </div>
           </div>
         </article>
@@ -1344,86 +1251,172 @@ function renderLibrary() {
       const skill = state.library.find((s) => s.id === id);
       if (!skill) return;
 
-      if (action === 'trust') {
-        toggleSkillTrust(skill);
-      } else if (action === 'promote') {
-        promoteSkillToTier0(skill.id, 'global');
-      } else if (action === 'demote') {
-        demoteSkillToTier2(skill.id, 'global');
-      } else if (action === 'add-scene') {
-        openAddSkillToSceneModal(skill);
+      if (action === 'always-on') {
+        setSkillAlwaysOn(skill.id, 'global');
+      } else if (action === 'stash') {
+        moveSkillToStash(skill);
       } else if (action === 'edit-note') {
         openSkillDrawer(skill.id, { focusNote: true });
-      } else if (action === 'inspect') {
-        openSkillDrawer(skill.id);
-      } else if (action === 'delete') {
-        openDeleteSkillModal(skill);
       }
     });
   });
+
+  grid.querySelectorAll('[data-lib-menu]').forEach((trigger) => {
+    trigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = trigger.getAttribute('data-lib-menu');
+      const skill = state.library.find((s) => s.id === id);
+      if (!skill) return;
+
+      if (state.openOverflowMenu && state.openOverflowMenu.trigger === trigger) {
+        closeOverflowMenu();
+        return;
+      }
+      openCardOverflowMenu(trigger, skill);
+    });
+  });
+}
+
+function openCardOverflowMenu(trigger, skill) {
+  closeOverflowMenu();
+  const menu = document.createElement('div');
+  menu.className = 'overflow-menu';
+  menu.setAttribute('role', 'menu');
+
+  const items = [
+    { label: '加入场景分组…', action: () => openAddSkillToSceneModal(skill) },
+  ];
+
+  for (const ref of skill.mounts.sceneRefs) {
+    items.push({
+      label: `移出场景：${ref.scene_id}`,
+      action: () => removeSkillFromSceneQuick(ref.scene_id, skill.id, ref.scope || 'global'),
+    });
+  }
+
+  if (skill.hasScripts) {
+    items.push({
+      label: skill.trusted ? '撤销脚本信任' : '审阅并信任脚本',
+      action: () => toggleSkillTrust(skill),
+    });
+  }
+
+  items.push({ label: '查看详情与文档', action: () => openSkillDrawer(skill.id) });
+  items.push({ sep: true });
+  items.push({
+    label: '删除技能…',
+    danger: true,
+    action: () => openDeleteSkillModal(skill),
+  });
+
+  for (const entry of items) {
+    if (entry.sep) {
+      const sep = document.createElement('div');
+      sep.className = 'overflow-menu-sep';
+      sep.setAttribute('role', 'separator');
+      menu.appendChild(sep);
+      continue;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `overflow-menu-item${entry.danger ? ' overflow-menu-item--danger' : ''}`;
+    btn.setAttribute('role', 'menuitem');
+    btn.textContent = entry.label;
+    btn.addEventListener('click', () => {
+      closeOverflowMenu();
+      entry.action();
+    });
+    menu.appendChild(btn);
+  }
+
+  trigger.parentElement.appendChild(menu);
+  trigger.setAttribute('aria-expanded', 'true');
+  state.openOverflowMenu = { menu, trigger };
 }
 
 async function toggleSkillTrust(skill) {
   const nextTrusted = !skill.trusted;
   try {
-    const env = await api(`/api/library/${encodeURIComponent(skill.id)}/trust`, {
+    await api(`/api/library/${encodeURIComponent(skill.id)}/trust`, {
       method: 'POST',
       body: { trusted: nextTrusted },
     });
     showToast(
-      nextTrusted ? `已信任脚本：${skill.id}` : `已撤销脚本信任：${skill.id}`,
-      nextTrusted ? '当前内容哈希已锁定；若上游文件变动将自动失效。' : '已回退为未审脚本状态。',
+      nextTrusted ? `已信任脚本：${skill.name || skill.id}` : `已撤销脚本信任：${skill.name || skill.id}`,
+      nextTrusted ? '当前文件内容已锁定，若脚本后续被改动将自动失效。' : '已恢复为待审阅状态。',
       'ok',
     );
-    surfaceEnvelopeWarnings(env);
     await fetchLibraryData();
     if (state.activeView === 'library') renderLibrary();
+    if (state.activeView === 'health') loadHealthView();
+    await refreshSyncStatus();
   } catch (err) {
     handleApiError(err, '更新脚本信任状态失败');
   }
 }
 
-async function promoteSkillToTier0(skillId, scope = 'global') {
+async function setSkillAlwaysOn(skillId, scope = 'global') {
   try {
-    const env = await api('/api/direct/promote', {
+    await api('/api/direct/promote', {
       method: 'POST',
       body: { skill_id: skillId, scope },
     });
-    showToast(`已将 ${skillId} 提至 Tier 0 原生直挂`, '建议前往“编译部署”执行 Dry-Run 预览并同步宿主。', 'ok');
-    surfaceEnvelopeWarnings(env);
+    showToast(`已设为常驻开启：${skillId}`, '别忘了同步到 AI 工具生效。', 'ok');
     await loadConfig();
     await fetchLibraryData();
     if (state.activeView === 'library') renderLibrary();
-    if (state.activeView === 'overview') loadOverview();
+    if (state.activeView === 'health') loadHealthView();
+    await afterSafeMutation();
   } catch (err) {
-    handleApiError(err, '晋升至 Tier 0 失败');
+    handleApiError(err, '设为常驻失败');
   }
 }
 
-async function demoteSkillToTier2(skillId, scope = 'global') {
+async function moveSkillToStash(skill) {
+  // Properly handle both global and project direct mounts
+  const scopes =
+    skill.mounts.directScopes.length > 0 ? [...skill.mounts.directScopes] : ['global'];
   try {
-    const env = await api('/api/direct/demote', {
-      method: 'POST',
-      body: { skill_id: skillId, scope, to: 'tier2' },
-    });
-    showToast(`已将 ${skillId} 降至 Tier 2 检索池`, '已从常驻直挂移除，仍可按需通过 Tier 2 检索加载。', 'ok');
-    surfaceEnvelopeWarnings(env);
+    for (const sc of scopes) {
+      await api('/api/direct/demote', {
+        method: 'POST',
+        body: { skill_id: skill.id, scope: sc, to: 'tier2' },
+      });
+    }
+    showToast(`已移回暂存：${skill.name || skill.id}`, '不再占常驻上下文，需要时 AI 仍可按需搜到。', 'ok');
     await loadConfig();
     await fetchLibraryData();
     if (state.activeView === 'library') renderLibrary();
-    if (state.activeView === 'overview') loadOverview();
+    if (state.activeView === 'health') loadHealthView();
+    await afterSafeMutation();
   } catch (err) {
-    handleApiError(err, '降至 Tier 2 失败');
+    handleApiError(err, '移回暂存失败');
   }
 }
 
-// ---- Scan & Adopt Modal ----
+async function removeSkillFromSceneQuick(sceneId, skillId, scope = 'global') {
+  try {
+    await api(
+      `/api/scenes/${encodeURIComponent(sceneId)}/skills/${encodeURIComponent(skillId)}?scope=${encodeURIComponent(scope)}`,
+      { method: 'DELETE' },
+    );
+    showToast(`已从场景“${sceneId}”移出 ${skillId}`, '', 'ok');
+    await loadConfig();
+    await fetchLibraryData();
+    if (state.activeView === 'library') renderLibrary();
+    if (state.activeView === 'scenes') renderScenesView();
+    await afterSafeMutation();
+  } catch (err) {
+    handleApiError(err, '移出场景失败');
+  }
+}
+
+// ---- Scan & Batch Adopt Modal ----
 async function openScanModal() {
   openModal({
-    eyebrow: 'DISCOVER & ADOPT',
-    title: '扫描本机 AI 工具技能',
+    title: '扫描本机 AI 工具中的已有技能',
     wide: true,
-    bodyHtml: '<div class="empty-inline">正在扫描 Top 5 宿主目录（~/.claude、~/.codex、~/.gemini、~/.cursor、~/.agents）…</div>',
+    bodyHtml: '<div class="empty-inline">正在扫描本机已安装的 AI 工具目录…</div>',
     footerHtml: '<button class="btn btn-secondary" data-modal-close type="button">关闭</button>',
   });
 
@@ -1432,84 +1425,166 @@ async function openScanModal() {
     const report = env.data || {};
     const discovered = Array.isArray(report.discovered) ? report.discovered : [];
     const scannedRoots = Array.isArray(report.scanned_roots) ? report.scanned_roots : [];
-    const skipped = Array.isArray(report.skipped_managed) ? report.skipped_managed : [];
-
-    let html = `
-      <div class="notice-box">
-        已扫描 <strong>${scannedRoots.length}</strong> 个目录，发现 <strong>${discovered.length}</strong> 项独立技能，自动跳过 <strong>${skipped.length}</strong> 项 SkillScene 托管场景包。
-      </div>
-    `;
 
     if (discovered.length === 0) {
-      html += '<div class="empty-inline">本机工具目录中未发现可收编的新技能。</div>';
-    } else {
-      html += discovered
-        .map((item, idx) => {
-          const statusBadge = item.already_in_store
-            ? item.store_sha256_matches
-              ? '<span class="badge badge-green">已在中央库 (一致)</span>'
-              : '<span class="badge badge-yellow">已在中央库 (已漂移)</span>'
-            : '<span class="badge badge-blue">未收编</span>';
-          const toolsText = Array.isArray(item.found_in_tools) ? item.found_in_tools.join(', ') : '';
-          const adoptLabel = item.already_in_store
-            ? item.store_sha256_matches
-              ? '已收编'
-              : '覆盖更新'
-            : '一键收编';
-          const disabledAttr = item.already_in_store && item.store_sha256_matches ? 'disabled' : '';
-
-          return `
-            <div class="scan-item-row" data-scan-idx="${idx}">
-              <div style="min-width:0; flex:1;">
-                <div class="inline-actions" style="margin-bottom:4px;">
-                  <strong class="mono">${escapeHtml(item.suggested_id || item.name)}</strong>
-                  ${statusBadge}
-                  ${renderCapabilityBadges(item)}
-                </div>
-                <div class="muted-text" style="font-size:12.5px;">${escapeHtml(item.description || '暂无描述')}</div>
-                <div class="mono-micro" style="margin-top:4px;">
-                  发现于：${escapeHtml(toolsText)} · ${escapeHtml(item.canonical_path || '')}
-                </div>
-              </div>
-              <div style="flex-shrink:0;">
-                <button class="btn btn-primary btn-sm" data-adopt-idx="${idx}" ${disabledAttr} type="button">${adoptLabel}</button>
-              </div>
-            </div>
-          `;
-        })
-        .join('');
+      document.getElementById('modal-body').innerHTML = `
+        <div class="notice-box">已扫描 ${scannedRoots.length} 个本地目录，没有发现尚未收纳的新技能。</div>
+      `;
+      return;
     }
 
-    document.getElementById('modal-body').innerHTML = html;
+    const selectable = discovered.filter((d) => !(d.already_in_store && d.store_sha256_matches));
+    const selectedPaths = new Set(selectable.map((d) => d.canonical_path || d.suggested_id));
 
-    document.querySelectorAll('[data-adopt-idx]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const idx = Number(btn.getAttribute('data-adopt-idx'));
-        const item = discovered[idx];
-        if (!item) return;
+    const renderScanBody = () => {
+      const checkedCount = selectedPaths.size;
+      const html = `
+        <div class="scan-batch-bar">
+          <div class="inline-actions">
+            <label class="checkbox-inline" for="scan-select-all">
+              <input type="checkbox" id="scan-select-all" ${checkedCount > 0 && checkedCount === selectable.length ? 'checked' : ''} ${selectable.length === 0 ? 'disabled' : ''}>
+              <span>全选可收编项（已选 ${checkedCount} / ${selectable.length} 项）</span>
+            </label>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btn-adopt-batch" type="button" ${checkedCount === 0 ? 'disabled' : ''}>
+            一键全部收编 (${checkedCount} 项)
+          </button>
+        </div>
+
+        <div id="scan-items-list">
+          ${discovered
+            .map((item, idx) => {
+              const targetKey = item.canonical_path || item.suggested_id;
+              const synced = Boolean(item.already_in_store && item.store_sha256_matches);
+              const statusBadge = item.already_in_store
+                ? synced
+                  ? '<span class="badge badge-green">已在库中</span>'
+                  : '<span class="badge badge-yellow">本地有更新</span>'
+                : '<span class="badge badge-blue">未收纳</span>';
+              const toolsText = Array.isArray(item.found_in_tools)
+                ? item.found_in_tools.map(humanizeToolName).join('、')
+                : '';
+
+              return `
+                <div class="scan-item-row">
+                  <div class="inline-actions" style="align-items:flex-start; flex:1; min-width:0;">
+                    <input
+                      type="checkbox"
+                      data-scan-check="${escapeAttr(targetKey)}"
+                      aria-label="选择收编 ${escapeAttr(item.suggested_id || item.name)}"
+                      ${selectedPaths.has(targetKey) ? 'checked' : ''}
+                      ${synced ? 'disabled' : ''}
+                      style="margin-top:4px; accent-color:var(--ink-primary); width:15px; height:15px;"
+                    >
+                    <div style="min-width:0; flex:1;">
+                      <div class="inline-actions" style="margin-bottom:4px;">
+                        <strong>${escapeHtml(item.name || item.suggested_id)}</strong>
+                        ${statusBadge}
+                      </div>
+                      <div class="muted-text">${escapeHtml(item.description || '暂无简介')}</div>
+                      <div class="mono-meta" style="margin-top:4px;">发现于：${escapeHtml(toolsText || '本机目录')}</div>
+                    </div>
+                  </div>
+                  <div style="flex-shrink:0;">
+                    <button class="btn ${synced ? 'btn-secondary' : 'btn-secondary'} btn-xs" data-adopt-one="${idx}" ${synced ? 'disabled' : ''} type="button">
+                      ${synced ? '已收纳' : item.already_in_store ? '更新' : '收编'}
+                    </button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      `;
+
+      document.getElementById('modal-body').innerHTML = html;
+
+      document.getElementById('scan-select-all')?.addEventListener('change', (e) => {
+        selectedPaths.clear();
+        if (e.target.checked) {
+          for (const d of selectable) selectedPaths.add(d.canonical_path || d.suggested_id);
+        }
+        renderScanBody();
+      });
+
+      document.querySelectorAll('[data-scan-check]').forEach((chk) => {
+        chk.addEventListener('change', () => {
+          const key = chk.getAttribute('data-scan-check');
+          if (chk.checked) selectedPaths.add(key);
+          else selectedPaths.delete(key);
+          renderScanBody();
+        });
+      });
+
+      document.getElementById('btn-adopt-batch')?.addEventListener('click', async () => {
+        const targets = Array.from(selectedPaths);
+        if (targets.length === 0) return;
+        const btn = document.getElementById('btn-adopt-batch');
         btn.disabled = true;
-        btn.textContent = '收编中…';
+        btn.textContent = '正在批量收编…';
         try {
-          const adoptEnv = await api('/api/library/adopt', {
+          const batchEnv = await api('/api/library/adopt-batch', {
             method: 'POST',
-            body: {
-              target: item.canonical_path || item.suggested_id,
-              overwrite: Boolean(item.already_in_store && !item.store_sha256_matches),
-            },
+            body: { targets, overwrite: true },
           });
-          btn.textContent = '已收编';
-          btn.className = 'btn btn-secondary btn-sm';
-          showToast(`已收编技能：${item.suggested_id}`, '', 'ok');
-          surfaceEnvelopeWarnings(adoptEnv);
+          const adopted = batchEnv.data?.adopted || [];
+          const failed = batchEnv.data?.failed || [];
           await fetchLibraryData();
           if (state.activeView === 'library') renderLibrary();
+          await refreshSyncStatus();
+
+          if (failed.length === 0) {
+            closeModal();
+            showToast(`已成功收编 ${adopted.length} 个技能`, '现在可以在“我的技能”中按需开启或分组。', 'ok');
+          } else {
+            showToast(
+              `已收编 ${adopted.length} 个，${failed.length} 个失败`,
+              failed.map((f) => `${f.target}: ${f.error}`).join('；'),
+              'warn',
+              7000,
+            );
+            openScanModal();
+          }
         } catch (err) {
           btn.disabled = false;
-          btn.textContent = '重试收编';
-          handleApiError(err, '收编技能失败');
+          btn.textContent = `一键全部收编 (${targets.length} 项)`;
+          handleApiError(err, '批量收编失败');
         }
       });
-    });
+
+      document.querySelectorAll('[data-adopt-one]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const idx = Number(btn.getAttribute('data-adopt-one'));
+          const item = discovered[idx];
+          if (!item) return;
+          btn.disabled = true;
+          btn.textContent = '收编中…';
+          try {
+            await api('/api/library/adopt', {
+              method: 'POST',
+              body: {
+                target: item.canonical_path || item.suggested_id,
+                overwrite: Boolean(item.already_in_store && !item.store_sha256_matches),
+              },
+            });
+            item.already_in_store = true;
+            item.store_sha256_matches = true;
+            selectedPaths.delete(item.canonical_path || item.suggested_id);
+            showToast(`已收纳技能：${item.name || item.suggested_id}`, '', 'ok');
+            await fetchLibraryData();
+            if (state.activeView === 'library') renderLibrary();
+            await refreshSyncStatus();
+            renderScanBody();
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = '重试';
+            handleApiError(err, '收编技能失败');
+          }
+        });
+      });
+    };
+
+    renderScanBody();
   } catch (err) {
     document.getElementById('modal-body').innerHTML = `
       <div class="notice-box notice-box--err">${escapeHtml(err.message || '扫描失败')}</div>
@@ -1520,44 +1595,42 @@ async function openScanModal() {
 // ---- Add Skill Modal ----
 function openAddSkillModal() {
   openModal({
-    eyebrow: 'ADD TO CENTRAL STORE',
-    title: '添加技能（本地路径或 Git URL）',
+    title: '添加技能（本地目录或 Git 仓库）',
     bodyHtml: `
       <form id="add-skill-form" class="form-stack">
         <div class="form-field">
-          <label for="add-source-input">技能来源 <span class="mono-micro">source</span></label>
+          <label for="add-source-input">技能来源路径或 Git 地址</label>
           <input type="text" id="add-source-input" class="input-field mono" required placeholder="/path/to/my-skill 或 https://github.com/org/repo.git">
-          <span class="field-hint">支持包含 SKILL.md 的本地目录，或公开 Git 仓库地址。</span>
+          <span class="field-hint">支持包含 SKILL.md 的本地文件夹，或 Git 仓库地址。</span>
         </div>
         <div class="form-row-2">
           <div class="form-field">
-            <label for="add-id-input">自定义技能 ID（可选）</label>
-            <input type="text" id="add-id-input" class="input-field mono" placeholder="留空自动从目录名推断">
+            <label for="add-id-input">自定义标识名（可选）</label>
+            <input type="text" id="add-id-input" class="input-field mono" placeholder="留空自动使用目录名">
           </div>
           <div class="form-field">
-            <label for="add-subpath-input">仓库子路径（可选）</label>
-            <input type="text" id="add-subpath-input" class="input-field mono" placeholder="例如 skills/react-tips">
+            <label for="add-subpath-input">仓库内子目录（可选）</label>
+            <input type="text" id="add-subpath-input" class="input-field mono" placeholder="例如 skills/frontend-design">
           </div>
         </div>
       </form>
     `,
     footerHtml: `
       <button class="btn btn-secondary" data-modal-close type="button">取消</button>
-      <button class="btn btn-primary" id="btn-submit-add-skill" type="button">确认导入</button>
+      <button class="btn btn-primary" id="btn-submit-add-skill" type="button">确认添加</button>
     `,
     onOpen: () => {
-      document.getElementById('add-source-input')?.focus();
-      document.getElementById('btn-submit-add-skill')?.addEventListener('click', async () => {
+      const submit = async () => {
         const source = document.getElementById('add-source-input').value.trim();
         const id = document.getElementById('add-id-input').value.trim();
         const subpath = document.getElementById('add-subpath-input').value.trim();
         if (!source) {
-          showToast('请填写本地目录路径或 Git URL', '', 'warn');
+          showToast('请填写本地目录路径或 Git 地址', '', 'warn');
           return;
         }
-        const submitBtn = document.getElementById('btn-submit-add-skill');
-        submitBtn.disabled = true;
-        submitBtn.textContent = '导入中…';
+        const btn = document.getElementById('btn-submit-add-skill');
+        btn.disabled = true;
+        btn.textContent = '添加中…';
         try {
           const payload = { source };
           if (id) payload.id = id;
@@ -1565,152 +1638,200 @@ function openAddSkillModal() {
           const env = await api('/api/library/add', { method: 'POST', body: payload });
           const addedId = env.data?.record?.id || id || source;
           closeModal();
-          showToast(`已添加技能至中央库：${addedId}`, '', 'ok');
-          surfaceEnvelopeWarnings(env);
+          showToast(`已添加到技能库：${addedId}`, '新添加的技能默认留在暂存库，你可以随时开启或分组。', 'ok');
           await fetchLibraryData();
-          renderLibrary();
+          if (state.activeView === 'library') renderLibrary();
+          await refreshSyncStatus();
         } catch (err) {
-          submitBtn.disabled = false;
-          submitBtn.textContent = '确认导入';
-          handleApiError(err, '导入技能失败');
+          btn.disabled = false;
+          btn.textContent = '确认添加';
+          handleApiError(err, '添加技能失败');
         }
-      });
+      };
+
+      document.getElementById('add-skill-form')?.addEventListener('submit', submit);
+      document.getElementById('btn-submit-add-skill')?.addEventListener('click', submit);
     },
   });
 }
 
-// ---- Add Skill To Scene Modal ----
+// ---- Assign Skill to Scene Modal (with Inline New Scene Creation!) ----
 function openAddSkillToSceneModal(skill) {
-  const scenes = state.config?.global?.scenes || {};
-  const sceneIds = Object.keys(scenes);
-  if (sceneIds.length === 0) {
-    showToast('当前尚未创建场景', '请先前往“场景编排”新建一个场景。', 'warn');
-    return;
-  }
-
-  const autoModeText = skill.isPure ? 'Inline → guide.md' : 'Tier 0-Stub → 原生副本';
+  const allScenes = collectAllScenes(state.config);
+  const hasScenes = allScenes.length > 0;
 
   openModal({
-    eyebrow: 'ASSIGN TO SCENE',
-    title: `将 ${skill.id} 加入场景`,
+    title: `将“${skill.name || skill.id}”加入场景分组`,
     bodyHtml: `
-      <div class="form-stack">
-        <div class="notice-box">
-          能力检测：${renderCapabilityBadges(skill)} · 选择 <code class="inline-code">auto</code> 将自动解析为 <strong>${escapeHtml(autoModeText)}</strong>。
+      <form id="assign-scene-form" class="form-stack">
+        ${
+          skill.isPure
+            ? ''
+            : '<div class="notice-box">此技能包含脚本或特殊权限，加入场景后会自动以独立方式运行，完整保留原有功能。</div>'
+        }
+
+        <div class="form-field">
+          <div class="field-label-row">
+            <label for="assign-scene-select">选择目标场景</label>
+            <button class="btn-link" id="btn-toggle-inline-scene" type="button">${hasScenes ? '+ 新建一个场景' : '当前暂无场景，直接在下方新建'}</button>
+          </div>
+          <select id="assign-scene-select" class="input-field ${hasScenes ? '' : 'is-hidden'}">
+            ${allScenes
+              .map(
+                (sc) =>
+                  `<option value="${escapeAttr(sc.key)}">${escapeHtml(sc.id)}（${sc.scope === 'project' ? '当前项目' : '全局'}）</option>`,
+              )
+              .join('')}
+          </select>
         </div>
-        <div class="form-row-2">
+
+        <div id="inline-new-scene-box" class="delete-options-box ${hasScenes ? 'is-hidden' : ''}">
           <div class="form-field">
-            <label for="assign-scene-select">目标场景</label>
-            <select id="assign-scene-select" class="input-field">
-              ${sceneIds.map((sid) => `<option value="${escapeAttr(sid)}">scene-${escapeHtml(sid)}</option>`).join('')}
-            </select>
+            <label for="inline-scene-id">新场景标识名（小写字母与连字符）</label>
+            <input type="text" id="inline-scene-id" class="input-field mono" maxlength="58" placeholder="例如：ui-polish、product-design">
           </div>
           <div class="form-field">
-            <label for="assign-mount-select">挂载模式 <span class="mono-micro">mount</span></label>
-            <select id="assign-mount-select" class="input-field">
-              <option value="auto">auto（推荐：按能力自动决策）</option>
-              <option value="inline">inline（内联至 guide.md）</option>
-              <option value="stub">stub（强制 Tier 0-Stub 静默原生）</option>
-            </select>
+            <label for="inline-scene-desc">何时启用这个新场景？</label>
+            <textarea id="inline-scene-desc" class="textarea-input" rows="2" placeholder="用一两句话说明什么任务适合启用这组技能…"></textarea>
           </div>
         </div>
+
         <div class="form-field">
-          <label for="assign-usewhen-input">触发场景说明 <span class="mono-micro">use_when</span>（可选）</label>
-          <input type="text" id="assign-usewhen-input" class="input-field" placeholder="例如：编写或重构 React Hooks 与状态管理时">
+          <label for="assign-usewhen-input">何时优先用这个技能（可选）</label>
+          <input type="text" id="assign-usewhen-input" class="input-field" placeholder="例如：排查页面布局错位或微调交互动画时">
         </div>
+
         <div class="form-field">
-          <label for="assign-note-input">补充备注 <span class="mono-micro">note</span>（可选）</label>
-          <input type="text" id="assign-note-input" class="input-field" placeholder="例如：优先参考 references/hooks.md">
+          <label for="assign-note-input">给 AI 的场景补充提示（可选）</label>
+          <input type="text" id="assign-note-input" class="input-field" placeholder="例如：只改视觉细节，不要重写底层接口">
         </div>
-      </div>
+      </form>
     `,
     footerHtml: `
       <button class="btn btn-secondary" data-modal-close type="button">取消</button>
       <button class="btn btn-primary" id="btn-confirm-assign-scene" type="button">确认加入</button>
     `,
     onOpen: () => {
-      document.getElementById('btn-confirm-assign-scene')?.addEventListener('click', async () => {
-        const sceneId = document.getElementById('assign-scene-select').value;
-        const mount = document.getElementById('assign-mount-select').value;
+      let creatingNew = !hasScenes;
+      const toggleBtn = document.getElementById('btn-toggle-inline-scene');
+      const selectEl = document.getElementById('assign-scene-select');
+      const inlineBox = document.getElementById('inline-new-scene-box');
+
+      toggleBtn?.addEventListener('click', () => {
+        if (!hasScenes) return;
+        creatingNew = !creatingNew;
+        inlineBox.classList.toggle('is-hidden', !creatingNew);
+        selectEl.classList.toggle('is-hidden', creatingNew);
+        toggleBtn.textContent = creatingNew ? '返回选择已有场景' : '+ 新建一个场景';
+      });
+
+      const submit = async () => {
         const useWhen = document.getElementById('assign-usewhen-input').value.trim();
         const note = document.getElementById('assign-note-input').value.trim();
-
         const btn = document.getElementById('btn-confirm-assign-scene');
         btn.disabled = true;
+
         try {
-          const payload = { skill_id: skill.id, mount };
+          let targetScope = 'global';
+          let targetSceneId = '';
+
+          if (creatingNew) {
+            const newId = document.getElementById('inline-scene-id').value.trim();
+            const newDesc = document.getElementById('inline-scene-desc').value.trim();
+            if (!SCENE_ID_RE.test(newId) || newId.length > 58) {
+              showToast('场景标识名格式不正确', '请仅使用小写字母、数字和单连字符，例如 ui-polish。', 'warn');
+              btn.disabled = false;
+              return;
+            }
+            if (!newDesc) {
+              showToast('请填写“何时启用这个新场景？”', '', 'warn');
+              btn.disabled = false;
+              return;
+            }
+            await api('/api/scenes', {
+              method: 'POST',
+              body: { id: newId, description: newDesc, mode: 'explicit', scope: 'global' },
+            });
+            targetSceneId = newId;
+            targetScope = 'global';
+          } else {
+            const parsed = parseSceneKey(selectEl.value);
+            targetScope = parsed.scope;
+            targetSceneId = parsed.id;
+          }
+
+          const payload = { skill_id: skill.id, mount: 'auto', scope: targetScope };
           if (useWhen) payload.use_when = useWhen;
           if (note) payload.note = note;
-          const env = await api(`/api/scenes/${encodeURIComponent(sceneId)}/skills`, {
+
+          await api(`/api/scenes/${encodeURIComponent(targetSceneId)}/skills`, {
             method: 'POST',
             body: payload,
           });
           closeModal();
-          showToast(`已将 ${skill.id} 加入 scene-${sceneId}`, '', 'ok');
-          surfaceEnvelopeWarnings(env);
+          showToast(`已加入场景“${targetSceneId}”`, '', 'ok');
           await loadConfig();
           await fetchLibraryData();
           if (state.activeView === 'library') renderLibrary();
           if (state.activeView === 'scenes') renderScenesView();
+          await afterSafeMutation();
         } catch (err) {
           btn.disabled = false;
           handleApiError(err, '加入场景失败');
         }
-      });
+      };
+
+      document.getElementById('assign-scene-form')?.addEventListener('submit', submit);
+      document.getElementById('btn-confirm-assign-scene')?.addEventListener('click', submit);
     },
   });
 }
 
-// ---- Delete Skill Modal (Two-step confirmation + prune_refs + optional sync) ----
+// ---- Delete Skill Modal (Plain Language + Reference Cleanup + Safe Optional Sync) ----
 function formatPrunedSummary(prunedFrom) {
   if (!prunedFrom || typeof prunedFrom !== 'object') return '';
   const parts = [];
-  if (prunedFrom.global_direct) parts.push('全局 Tier 0');
+  if (prunedFrom.global_direct) parts.push('全局常驻');
   if (Array.isArray(prunedFrom.global_scenes) && prunedFrom.global_scenes.length > 0) {
-    parts.push(`全局场景(${prunedFrom.global_scenes.join(', ')})`);
+    parts.push(`全局场景(${prunedFrom.global_scenes.join('、')})`);
   }
-  if (prunedFrom.project_direct) parts.push('项目 Tier 0');
+  if (prunedFrom.project_direct) parts.push('项目常驻');
   if (Array.isArray(prunedFrom.project_scenes) && prunedFrom.project_scenes.length > 0) {
-    parts.push(`项目场景(${prunedFrom.project_scenes.join(', ')})`);
+    parts.push(`项目场景(${prunedFrom.project_scenes.join('、')})`);
   }
-  return parts.length > 0 ? `已同步清理引用：${parts.join('、')}` : '';
+  return parts.length > 0 ? `已一并移出：${parts.join('、')}` : '';
 }
 
 function openDeleteSkillModal(skill) {
   const refs = [];
-  if (skill.mounts.directScopes.length > 0) {
-    refs.push(`Tier 0 直挂 (${skill.mounts.directScopes.join(', ')})`);
-  }
-  for (const r of skill.mounts.sceneRefs) {
-    refs.push(`场景 scene-${r.scene_id}`);
-  }
+  if (skill.mounts.directScopes.length > 0) refs.push('常驻开启');
+  for (const r of skill.mounts.sceneRefs) refs.push(`场景“${r.scene_id}”`);
 
   openModal({
-    eyebrow: 'CONFIRM REMOVAL',
-    title: `删除中央库技能：${skill.id}`,
+    title: `删除技能：${skill.name || skill.id}`,
     bodyHtml: `
       <div class="form-stack">
         <div class="notice-box notice-box--err">
-          此操作将从 <code class="inline-code">~/.skillscene/store/${escapeHtml(skill.id)}</code> 永久移除该技能目录与索引记录。
+          将从本机技能库永久删除 <strong>${escapeHtml(skill.name || skill.id)}</strong> 及其索引记录。
         </div>
         ${
           refs.length > 0
-            ? `<div class="notice-box notice-box--warn">该技能当前仍被以下配置引用：<strong>${escapeHtml(refs.join('、'))}</strong>。</div>`
+            ? `<div class="notice-box notice-box--warn">该技能目前正处于：<strong>${escapeHtml(refs.join('、'))}</strong>。</div>`
             : ''
         }
         <div class="delete-options-box">
-          <label class="checkbox-inline">
+          <label class="checkbox-inline" for="delete-prune-refs-check">
             <input type="checkbox" id="delete-prune-refs-check" checked>
-            <span>同时从 Tier 0 直挂与所有场景引用中移除（<code class="inline-code">prune_refs</code>）</span>
+            <span>同时从“常驻开启”与所有场景分组中移除</span>
           </label>
-          <label class="checkbox-inline">
+          <label class="checkbox-inline" for="delete-auto-compile-check">
             <input type="checkbox" id="delete-auto-compile-check">
-            <span>删除后立即执行编译同步受管应用（仅同步受管产物，不自动开启 takeover）</span>
+            <span>删除后立即同步到已启用的 AI 工具（仅更新受管文件）</span>
           </label>
         </div>
-        <label class="checkbox-inline">
+        <label class="checkbox-inline" for="confirm-delete-skill-check">
           <input type="checkbox" id="confirm-delete-skill-check">
-          <span>我确认永久删除技能 <code class="inline-code">${escapeHtml(skill.id)}</code></span>
+          <span>我确认永久删除 <strong>${escapeHtml(skill.id)}</strong></span>
         </label>
         <div id="delete-skill-status"></div>
       </div>
@@ -1738,8 +1859,10 @@ function openDeleteSkillModal(skill) {
         statusBox.innerHTML = '';
 
         try {
-          const deletePath = `/api/library/${encodeURIComponent(skill.id)}?prune_refs=${pruneRefs ? 'true' : 'false'}`;
-          const env = await api(deletePath, { method: 'DELETE' });
+          const env = await api(
+            `/api/library/${encodeURIComponent(skill.id)}?prune_refs=${pruneRefs ? 'true' : 'false'}`,
+            { method: 'DELETE' },
+          );
           const prunedMsg = formatPrunedSummary(env.data?.pruned_from);
 
           await loadConfig();
@@ -1747,11 +1870,11 @@ function openDeleteSkillModal(skill) {
           if (state.activeView === 'library') renderLibrary();
 
           if (autoCompile) {
-            btn.textContent = '正在同步受管应用…';
+            btn.textContent = '正在同步到 AI 工具…';
             const compileEnv = await api('/api/compile', {
               method: 'POST',
               body: {
-                scope: 'all',
+                scope: state.config?.has_project ? 'all' : 'global',
                 dry_run: false,
                 force: false,
                 shared: false,
@@ -1760,53 +1883,34 @@ function openDeleteSkillModal(skill) {
               allowErrorEnvelope: true,
             });
 
+            await refreshSyncStatus();
             if (compileEnv.ok) {
               closeModal();
-              const snapHint = compileEnv.data?.snapshot_id
-                ? `快照：${compileEnv.data.snapshot_id}`
-                : '';
-              const detail = [prunedMsg, '已同步编译受管应用产物', snapHint]
-                .filter(Boolean)
-                .join(' · ');
-              showToast(`已删除 ${skill.id} 并同步受管应用`, detail, 'ok', 5500);
-              surfaceEnvelopeWarnings(env);
-              surfaceEnvelopeWarnings(compileEnv);
-              if (state.overview) loadOverview();
+              showToast(`已删除 ${skill.name || skill.id} 并完成同步`, prunedMsg, 'ok', 5000);
               return;
             }
 
-            // Skill is already deleted; guide user to Deploy page for explicit confirmation (e.g. --shared / --force)
-            const firstErr = compileEnv.errors[0] || {
-              code: 'E_INTERNAL',
-              message: '同步编译被门禁拦截',
-            };
+            const human = humanizeError(compileEnv.errors[0]);
             statusBox.innerHTML = `
               <div class="notice-box notice-box--warn">
-                <div><strong>技能 ${escapeHtml(skill.id)} 已从中央库删除</strong>${prunedMsg ? `（${escapeHtml(prunedMsg)}）` : ''}，但自动编译同步遇到门禁：</div>
-                <div class="mono-micro" style="margin-top:6px;">[${escapeHtml(firstErr.code || 'ERROR')}] ${escapeHtml(firstErr.message || '')}</div>
-                ${firstErr.hint ? `<div class="mono-micro" style="margin-top:4px;">建议：${escapeHtml(firstErr.hint)}</div>` : ''}
-                <div style="margin-top:10px;">
-                  <button class="btn btn-primary btn-sm" id="btn-delete-goto-deploy" type="button">前往编译部署页处理</button>
+                <div><strong>技能已从本地库删除</strong>${prunedMsg ? `（${escapeHtml(prunedMsg)}）` : ''}，但自动同步需要你确认：${escapeHtml(human.title)}</div>
+                <div style="margin-top:8px;">
+                  <button class="btn btn-primary btn-sm" id="btn-delete-goto-sync" type="button">前往同步页确认</button>
                 </div>
               </div>
             `;
             btn.textContent = '已删除';
             btn.disabled = true;
-            document.getElementById('btn-delete-goto-deploy')?.addEventListener('click', () => {
+            document.getElementById('btn-delete-goto-sync')?.addEventListener('click', () => {
               closeModal();
-              switchView('deploy', { autoDryRun: true });
+              switchView('sync', { autoPreview: true });
             });
             return;
           }
 
           closeModal();
-          showToast(
-            `已从中央库删除 ${skill.id}`,
-            prunedMsg || (refs.length > 0 ? '提醒：该技能仍有残留引用，编译前请先清理。' : ''),
-            'ok',
-            5000,
-          );
-          surfaceEnvelopeWarnings(env);
+          showToast(`已删除技能：${skill.name || skill.id}`, prunedMsg, 'ok', 5000);
+          await afterSafeMutation();
         } catch (err) {
           btn.disabled = false;
           btn.textContent = '永久删除';
@@ -1817,7 +1921,7 @@ function openDeleteSkillModal(skill) {
   });
 }
 
-// ---- Skill Detail Drawer ----
+// ---- Skill Detail Drawer (Personal Note Pinned Above SKILL.md, Technical Info Collapsed) ----
 function syncLocalSkillNoteState(skillId, note, updatedAt) {
   const cleanNote = note || null;
   const cleanUpdated = updatedAt || null;
@@ -1828,13 +1932,13 @@ function syncLocalSkillNoteState(skillId, note, updatedAt) {
       item.note_updated_at = cleanUpdated;
     }
   }
-  if (state.activeView === 'library') {
-    renderLibrary();
-  }
+  if (state.activeView === 'library') renderLibrary();
 }
 
 async function openSkillDrawer(skillId, opts = {}) {
-  openDrawerShell('加载中…', skillId, '<div class="empty-inline">正在读取 SKILL.md 与静态能力分析…</div>');
+  state.drawerSkillId = skillId;
+  state.drawerNoteDirty = false;
+  openDrawerShell('正在加载…', skillId, '<div class="empty-inline">正在读取技能详情与说明文档…</div>');
 
   try {
     const env = await api(`/api/library/${encodeURIComponent(skillId)}`);
@@ -1857,36 +1961,22 @@ async function openSkillDrawer(skillId, opts = {}) {
     const rawSkillMd = detail.raw_skill_md || detail.body || rec.body_preview || '';
     const scriptFiles = detail.script_files || analysis.script_files || [];
     const resourceFiles = detail.resource_files || rec.resource_files || analysis.resource_files || [];
-    const updatedText = noteUpdatedAt
-      ? `上次更新：${formatTime(noteUpdatedAt)}`
-      : '未添加备注';
+    const updatedText = noteUpdatedAt ? `上次更新：${formatDateCn(noteUpdatedAt)}` : '尚未添加备忘';
+    const capNames = normalized.capabilities.map((c) => CAPABILITY_LABELS[c] || c).join('、');
 
     const bodyHtml = `
       <div class="inline-actions">
-        ${renderCapabilityBadges(normalized)}
-        ${renderMountBadges(normalized)}
-      </div>
-
-      <div class="kv-grid">
-        <div class="kv-cell">
-          <div class="kv-key">来源类型 / URI</div>
-          <div class="kv-val mono">${escapeHtml(rec.source_type || 'local')} · ${escapeHtml(rec.source_uri || '—')}</div>
-        </div>
-        <div class="kv-cell">
-          <div class="kv-key">内容指纹 (SHA-256)</div>
-          <div class="kv-val mono">${escapeHtml(shortSha(rec.content_sha256))}</div>
-        </div>
-        <div class="kv-cell">
-          <div class="kv-key">描述长度 / 正文体积</div>
-          <div class="kv-val mono">${charCount(rec.description)} chars (${utf8Bytes(rec.description)} B) · ${escapeHtml(formatBytes(rec.body_bytes))}</div>
-        </div>
-        <div class="kv-cell">
-          <div class="kv-key">层级约束 / 更新时间</div>
-          <div class="kv-val mono">${escapeHtml(normalized.tier_restriction)} · ${escapeHtml(formatTime(rec.updated_at))}</div>
-        </div>
+        ${renderHumanStateBadge(normalized)}
+        ${renderHumanSecondaryBadge(normalized)}
       </div>
 
       <div class="inline-actions">
+        ${
+          normalized.isAlwaysOn
+            ? '<button class="btn btn-secondary btn-sm" id="drawer-btn-stash" type="button">移回暂存</button>'
+            : '<button class="btn btn-secondary btn-sm" id="drawer-btn-always-on" type="button">设为常驻开启</button>'
+        }
+        <button class="btn btn-secondary btn-sm" id="drawer-btn-add-scene" type="button">加入场景分组</button>
         ${
           normalized.hasScripts
             ? `<button class="btn ${normalized.trusted ? 'btn-secondary' : 'btn-trust'} btn-sm" id="drawer-btn-trust" type="button">${
@@ -1894,14 +1984,40 @@ async function openSkillDrawer(skillId, opts = {}) {
               }</button>`
             : ''
         }
-        <button class="btn btn-secondary btn-sm" id="drawer-btn-copy-md" type="button">复制 SKILL.md</button>
       </div>
 
+      <!-- 1. Personal Note (Pinned First!) -->
+      <section class="drawer-note-card" aria-label="个人备忘">
+        <div class="drawer-note-head">
+          <label class="drawer-note-title" for="drawer-note-input">
+            <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M13.5 3.5L16.5 6.5L7 16H4V13L13.5 3.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            </svg>
+            <span>个人备忘（本地备注）</span>
+          </label>
+          <span class="muted-text">仅存本机，不修改原文档</span>
+        </div>
+        <textarea
+          id="drawer-note-input"
+          class="textarea-input drawer-note-textarea"
+          rows="3"
+          placeholder="记录适用场景、注意事项或个人用法（按 Cmd/Ctrl + Enter 保存）…"
+        ></textarea>
+        <div class="drawer-note-footer">
+          <span class="muted-text tabular" id="drawer-note-updated">${escapeHtml(updatedText)}</span>
+          <div class="inline-actions">
+            <button class="btn btn-secondary btn-xs" id="drawer-btn-clear-note" type="button" ${currentNote ? '' : 'disabled'}>清空</button>
+            <button class="btn btn-primary btn-xs" id="drawer-btn-save-note" type="button">保存备忘</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. SKILL.md & Resource Files -->
       ${
         scriptFiles.length > 0
           ? `
           <div>
-            <div class="control-label" style="margin-bottom:6px;">检测到的脚本文件 (${scriptFiles.length})</div>
+            <div class="control-label" style="margin-bottom:6px;">包含的可执行脚本（${scriptFiles.length} 个）</div>
             <div class="resource-chip-list">
               ${scriptFiles.map((f) => `<span class="badge badge-yellow mono">${escapeHtml(f)}</span>`).join('')}
             </div>
@@ -1914,13 +2030,11 @@ async function openSkillDrawer(skillId, opts = {}) {
         resourceFiles.length > 0
           ? `
           <div>
-            <div class="control-label" style="margin-bottom:6px;">附带资源文件（点击安全查看）</div>
+            <div class="control-label" style="margin-bottom:6px;">附带参考文件（点击安全查看）</div>
             <div class="resource-chip-list" id="drawer-resource-chips">
-              <button class="resource-chip is-active" data-drawer-res="" type="button">SKILL.md</button>
+              <button class="resource-chip is-active" data-drawer-res="" type="button">主文档 (SKILL.md)</button>
               ${resourceFiles
-                .map(
-                  (f) => `<button class="resource-chip" data-drawer-res="${escapeAttr(f)}" type="button">${escapeHtml(f)}</button>`,
-                )
+                .map((f) => `<button class="resource-chip" data-drawer-res="${escapeAttr(f)}" type="button">${escapeHtml(f)}</button>`)
                 .join('')}
             </div>
           </div>
@@ -1928,34 +2042,52 @@ async function openSkillDrawer(skillId, opts = {}) {
           : ''
       }
 
-      <section class="drawer-note-card" aria-label="本地备注">
-        <div class="drawer-note-head">
-          <label class="drawer-note-title" for="drawer-note-input">
-            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <path d="M13.5 3.5L16.5 6.5L7 16H4V13L13.5 3.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-            </svg>
-            <span>本地备注</span>
-          </label>
-          <span class="mono-micro">仅存本机，不修改原 SKILL.md · <kbd>⌘/Ctrl+Enter</kbd></span>
-        </div>
-        <textarea id="drawer-note-input" class="textarea-input drawer-note-textarea" rows="3" placeholder="记录适用场景、注意事项、自定义用法或版本备忘（仅保存在本机 SQLite，不影响哈希与信任态）…"></textarea>
-        <div class="drawer-note-footer">
-          <span class="mono-micro" id="drawer-note-updated">${escapeHtml(updatedText)}</span>
-          <div class="inline-actions">
-            <button class="btn btn-secondary btn-xs" id="drawer-btn-clear-note" type="button" ${currentNote ? '' : 'disabled'}>清空</button>
-            <button class="btn btn-primary btn-xs" id="drawer-btn-save-note" type="button">保存备注</button>
-          </div>
-        </div>
-      </section>
-
       <div class="faux-window">
         <div class="faux-window-bar">
-          <span class="faux-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span class="mono-micro" id="drawer-viewer-filename">SKILL.md</span>
-          <span class="mono-micro" id="drawer-viewer-size">${escapeHtml(formatBytes(utf8Bytes(rawSkillMd)))}</span>
+          <span class="mono-meta" id="drawer-viewer-filename">SKILL.md</span>
+          <div class="inline-actions">
+            <span class="mono-meta tabular" id="drawer-viewer-size">${escapeHtml(formatBytes(utf8Bytes(rawSkillMd)))}</span>
+            <button class="btn btn-secondary btn-xs" id="drawer-btn-copy-md" type="button">复制内容</button>
+          </div>
         </div>
         <pre class="code-viewer" id="drawer-viewer-content"></pre>
       </div>
+
+      <!-- 3. Technical Details (Collapsed by Default) -->
+      <details class="disclosure-panel">
+        <summary class="disclosure-summary">
+          <span>技术信息</span>
+          <span class="muted-text">来源、体积与文件指纹</span>
+        </summary>
+        <div class="disclosure-body">
+          <div class="kv-grid">
+            <div class="kv-cell">
+              <div class="kv-key">来源方式</div>
+              <div class="kv-val mono">${escapeHtml(rec.source_type || 'local')}</div>
+            </div>
+            <div class="kv-cell">
+              <div class="kv-key">内容指纹</div>
+              <div class="kv-val mono">${escapeHtml(shortSha(rec.content_sha256))}</div>
+            </div>
+            <div class="kv-cell">
+              <div class="kv-key">文档体积</div>
+              <div class="kv-val mono tabular">${escapeHtml(formatBytes(rec.body_bytes))}</div>
+            </div>
+            <div class="kv-cell">
+              <div class="kv-key">更新时间</div>
+              <div class="kv-val tabular">${escapeHtml(formatDateCn(rec.updated_at))}</div>
+            </div>
+            <div class="kv-cell" style="grid-column: 1 / -1;">
+              <div class="kv-key">检测到的特性</div>
+              <div class="kv-val">${escapeHtml(capNames || '纯文档')}</div>
+            </div>
+            <div class="kv-cell" style="grid-column: 1 / -1;">
+              <div class="kv-key">本地存储路径</div>
+              <div class="kv-val mono">${escapeHtml(detail.skill_root || rec.source_uri || '无')}</div>
+            </div>
+          </div>
+        </div>
+      </details>
     `;
 
     openDrawerShell(rec.name || rec.id, rec.id, bodyHtml);
@@ -1966,8 +2098,13 @@ async function openSkillDrawer(skillId, opts = {}) {
     const noteUpdatedEl = document.getElementById('drawer-note-updated');
     const clearNoteBtn = document.getElementById('drawer-btn-clear-note');
     const saveNoteBtn = document.getElementById('drawer-btn-save-note');
+    let savedBaseline = currentNote || '';
+
     if (noteInput) {
-      noteInput.value = currentNote || '';
+      noteInput.value = savedBaseline;
+      noteInput.addEventListener('input', () => {
+        state.drawerNoteDirty = noteInput.value !== savedBaseline;
+      });
     }
 
     const persistNote = async (rawNoteText) => {
@@ -1984,38 +2121,34 @@ async function openSkillDrawer(skillId, opts = {}) {
         const data = noteEnv.data || {};
         const savedNote = data.note || '';
         const savedUpdatedAt = data.updated_at || null;
+        savedBaseline = savedNote;
+        state.drawerNoteDirty = false;
         if (noteInput) noteInput.value = savedNote;
         if (noteUpdatedEl) {
           noteUpdatedEl.textContent = savedUpdatedAt
-            ? `上次更新：${formatTime(savedUpdatedAt)}`
-            : '未添加备注';
+            ? `上次更新：${formatDateCn(savedUpdatedAt)}`
+            : '尚未添加备忘';
         }
         if (clearNoteBtn) clearNoteBtn.disabled = !savedNote;
         syncLocalSkillNoteState(skillId, savedNote || null, savedUpdatedAt);
         showToast(
-          data.cleared ? `已清空本地备注：${skillId}` : `已保存本地备注：${skillId}`,
-          '仅存本机 SQLite，原 SKILL.md 与信任态保持不变。',
+          data.cleared ? '已清空个人备忘' : '已保存个人备忘',
+          '仅存在本机，原技能文档保持不变。',
           'ok',
         );
       } catch (err) {
         if (clearNoteBtn) clearNoteBtn.disabled = !(noteInput && noteInput.value.trim());
-        handleApiError(err, '保存本地备注失败');
+        handleApiError(err, '保存个人备忘失败');
       } finally {
         if (saveNoteBtn) {
           saveNoteBtn.disabled = false;
-          saveNoteBtn.textContent = '保存备注';
+          saveNoteBtn.textContent = '保存备忘';
         }
       }
     };
 
-    saveNoteBtn?.addEventListener('click', () => {
-      persistNote(noteInput ? noteInput.value : '');
-    });
-
-    clearNoteBtn?.addEventListener('click', () => {
-      persistNote('');
-    });
-
+    saveNoteBtn?.addEventListener('click', () => persistNote(noteInput ? noteInput.value : ''));
+    clearNoteBtn?.addEventListener('click', () => persistNote(''));
     noteInput?.addEventListener('keydown', (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
@@ -2023,18 +2156,20 @@ async function openSkillDrawer(skillId, opts = {}) {
       }
     });
 
-    if (opts.focusNote && noteInput) {
-      window.setTimeout(() => {
-        noteInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        noteInput.focus();
-        noteInput.setSelectionRange(noteInput.value.length, noteInput.value.length);
-      }, 60);
-    }
-
     document.getElementById('drawer-btn-copy-md')?.addEventListener('click', () => {
-      copyToClipboard(viewerEl.textContent || '', '已复制当前文档内容');
+      copyToClipboard(viewerEl.textContent || '', '已复制文档内容');
     });
-
+    document.getElementById('drawer-btn-always-on')?.addEventListener('click', async () => {
+      await setSkillAlwaysOn(skillId, 'global');
+      openSkillDrawer(skillId);
+    });
+    document.getElementById('drawer-btn-stash')?.addEventListener('click', async () => {
+      await moveSkillToStash(normalized);
+      openSkillDrawer(skillId);
+    });
+    document.getElementById('drawer-btn-add-scene')?.addEventListener('click', () => {
+      openAddSkillToSceneModal(normalized);
+    });
     document.getElementById('drawer-btn-trust')?.addEventListener('click', async () => {
       await toggleSkillTrust(normalized);
       openSkillDrawer(skillId);
@@ -2051,131 +2186,228 @@ async function openSkillDrawer(skillId, opts = {}) {
           viewerEl.textContent = rawSkillMd;
           return;
         }
-        viewerEl.textContent = '正在安全读取资源文件…';
+        viewerEl.textContent = '正在读取附带文件…';
         try {
           const resEnv = await api(
             `/api/load/${encodeURIComponent(skillId)}?resource=${encodeURIComponent(resPath)}`,
           );
           const payload = resEnv.data || {};
           document.getElementById('drawer-viewer-filename').textContent = payload.resource_path || resPath;
-          document.getElementById('drawer-viewer-size').textContent = formatBytes(payload.size_bytes ?? utf8Bytes(payload.content || ''));
+          document.getElementById('drawer-viewer-size').textContent = formatBytes(
+            payload.size_bytes ?? utf8Bytes(payload.content || ''),
+          );
           viewerEl.textContent = payload.content ?? '';
         } catch (err) {
-          viewerEl.textContent = `无法读取资源：${err.message}`;
+          viewerEl.textContent = `无法读取文件：${err.message}`;
         }
       });
     });
+
+    if (opts.focusNote && noteInput) {
+      window.setTimeout(() => {
+        noteInput.focus();
+        noteInput.setSelectionRange(noteInput.value.length, noteInput.value.length);
+      }, 60);
+    }
   } catch (err) {
     openDrawerShell('读取失败', skillId, `<div class="notice-box notice-box--err">${escapeHtml(err.message)}</div>`);
   }
 }
 
 // ============================================================================
-// VIEW 3: SCENES ORCHESTRATION & LIVE PREVIEW
+// VIEW 2: SCENES (GLOBAL + PROJECT SUPPORT, CLEAN EDITOR)
 // ============================================================================
 
-async function loadScenes() {
+function makeSceneKey(scope, id) {
+  return `${scope}:${id}`;
+}
+
+function parseSceneKey(key) {
+  if (!key) return { scope: 'global', id: '' };
+  const idx = key.indexOf(':');
+  if (idx === -1) return { scope: 'global', id: key };
+  return { scope: key.slice(0, idx), id: key.slice(idx + 1) };
+}
+
+function collectAllScenes(config) {
+  const list = [];
+  const gScenes = config?.global?.scenes || {};
+  for (const [id, sc] of Object.entries(gScenes)) {
+    list.push({
+      key: makeSceneKey('global', id),
+      scope: 'global',
+      id,
+      trigger: sc.trigger || { mode: 'explicit', description: '' },
+      skills: Array.isArray(sc.skills) ? sc.skills : [],
+    });
+  }
+
+  const proj = config?.project;
+  if (proj) {
+    const projIds = new Set();
+    for (const ext of proj.extends || []) {
+      if (typeof ext === 'string' && ext.startsWith('global:')) {
+        projIds.add(ext.slice('global:'.length));
+      }
+    }
+    for (const id of Object.keys(proj.scenes || {})) {
+      projIds.add(id);
+    }
+
+    for (const id of Array.from(projIds).sort()) {
+      const base = gScenes[id];
+      const patch = proj.scenes?.[id] || {};
+      const trigger = patch.trigger || base?.trigger || { mode: 'explicit', description: '' };
+      const removes = new Set(patch.remove || []);
+      const map = new Map();
+      if (base && (proj.extends || []).includes(`global:${id}`)) {
+        for (const m of base.skills || []) {
+          if (!removes.has(m.id)) map.set(m.id, { ...m });
+        }
+      }
+      for (const m of patch.add || []) {
+        map.set(m.id, { ...m });
+      }
+      list.push({
+        key: makeSceneKey('project', id),
+        scope: 'project',
+        id,
+        trigger,
+        skills: Array.from(map.values()),
+      });
+    }
+  }
+
+  return list;
+}
+
+function findSelectedScene() {
+  const all = collectAllScenes(state.config);
+  return all.find((s) => s.key === state.selectedSceneKey) || null;
+}
+
+function setSceneDirty(dirty) {
+  state.sceneDirty = Boolean(dirty);
+  document.getElementById('scene-dirty-pill')?.classList.toggle('is-hidden', !state.sceneDirty);
+}
+
+async function loadScenes(requestedKey = null) {
   try {
     await Promise.all([loadConfig(), fetchLibraryData()]);
-    const scenes = state.config?.global?.scenes || {};
-    const ids = Object.keys(scenes);
-    if (!state.selectedSceneId || !scenes[state.selectedSceneId]) {
-      state.selectedSceneId = ids[0] || null;
+    const all = collectAllScenes(state.config);
+
+    if (requestedKey) {
+      const normalizedKey = requestedKey.includes(':') ? requestedKey : makeSceneKey('global', requestedKey);
+      if (all.some((s) => s.key === normalizedKey)) {
+        state.selectedSceneKey = normalizedKey;
+      }
     }
+    if (!state.selectedSceneKey || !all.some((s) => s.key === state.selectedSceneKey)) {
+      state.selectedSceneKey = all[0]?.key || null;
+    }
+
+    setSceneDirty(false);
     renderScenesView();
-    if (state.selectedSceneId) {
-      await loadScenePreview(state.selectedSceneId);
+    if (state.selectedSceneKey) {
+      updateUrlHash('scenes', state.selectedSceneKey);
+      await loadScenePreview(state.selectedSceneKey);
     }
   } catch (err) {
-    handleApiError(err, '加载场景配置失败');
+    handleApiError(err, '读取场景配置失败');
   }
 }
 
-function updateDescByteMeter(text, els) {
+function updateSceneLengthStatus(text) {
   const bytes = utf8Bytes(text);
   const chars = charCount(text);
-  const pct = clamp((bytes / 1024) * 100, 0, 100);
+  const dot = document.getElementById('scene-desc-dot');
+  const summary = document.getElementById('scene-desc-summary');
+  const wrap = document.getElementById('scene-desc-status');
 
   let tone = 'ok';
-  let statusNote = '220B Codex 核心区内';
+  let label = '长度适中';
   if (chars > 1024) {
     tone = 'err';
-    statusNote = '超出 1,024 chars 硬上限';
+    label = '超出字数上限，请精简后再保存';
   } else if (bytes > 256) {
     tone = 'warn';
-    statusNote = '超出 256B Codex 警戒（核心词请前置）';
+    label = '略长：建议把核心词放在前两句';
   } else if (bytes > 220) {
     tone = 'warn';
-    statusNote = '接近 256B Codex 分组提醒线';
+    label = '偏长：建议核心词放在前两句';
   }
 
-  if (els.counter) {
-    els.counter.textContent = `${bytes} B · ${chars} chars — ${statusNote}`;
-  }
-  if (els.dot) {
-    els.dot.className = `status-dot status-dot--${tone}`;
-  }
-  if (els.fill) {
-    els.fill.style.width = `${pct}%`;
-    els.fill.style.backgroundColor =
-      tone === 'err'
-        ? 'var(--pastel-red-ink)'
-        : tone === 'warn'
-          ? 'var(--pastel-yellow-ink)'
-          : 'var(--pastel-green-ink)';
-  }
+  if (dot) dot.className = `status-dot status-dot--${tone}`;
+  if (summary) summary.textContent = label;
+  if (wrap) wrap.title = `当前 ${chars} 字（${bytes} 字节），推荐核心词在 220 字节内，上限 1,024 字`;
 }
 
 function renderScenesView() {
-  const scenes = state.config?.global?.scenes || {};
-  const ids = Object.keys(scenes);
-  document.getElementById('scenes-total-count').textContent = `${ids.length} 个`;
+  const all = collectAllScenes(state.config);
+  document.getElementById('scenes-total-count').textContent = `${all.length} 个`;
 
   const listEl = document.getElementById('scene-list');
-  if (ids.length === 0) {
-    listEl.innerHTML = '<div class="empty-inline">尚无场景，点击右上角“新建场景”。</div>';
+  if (all.length === 0) {
+    listEl.innerHTML = '<div class="empty-inline">还没有场景，点击右上角“新建场景”。</div>';
   } else {
-    listEl.innerHTML = ids
-      .map((sid) => {
-        const sc = scenes[sid];
-        const desc = sc.trigger?.description || '';
-        const bytes = utf8Bytes(desc);
-        const chars = charCount(desc);
-        const dotTone = chars > 1024 ? 'err' : bytes > 220 ? 'warn' : 'ok';
-        const mode = sc.trigger?.mode || 'explicit';
-        const memberCount = Array.isArray(sc.skills) ? sc.skills.length : 0;
-        const selectedClass = sid === state.selectedSceneId ? 'is-selected' : '';
+    const globalList = all.filter((s) => s.scope === 'global');
+    const projectList = all.filter((s) => s.scope === 'project');
 
-        return `
-          <button class="scene-list-item ${selectedClass}" data-select-scene="${escapeAttr(sid)}" type="button">
-            <div class="scene-list-top">
-              <span class="scene-list-name">scene-${escapeHtml(sid)}</span>
-              <span class="status-dot status-dot--${dotTone}" title="${bytes} B / ${chars} chars"></span>
-            </div>
-            <div class="scene-list-meta">
-              <span class="mono">${escapeHtml(mode)}</span>
-              <span>${memberCount} 成员 · ${bytes}B</span>
-            </div>
-          </button>
-        `;
-      })
-      .join('');
+    const renderGroupItems = (items) =>
+      items
+        .map((sc) => {
+          const desc = sc.trigger?.description || '';
+          const bytes = utf8Bytes(desc);
+          const chars = charCount(desc);
+          const dotTone = chars > 1024 ? 'err' : bytes > 220 ? 'warn' : 'ok';
+          const selected = sc.key === state.selectedSceneKey ? 'is-selected' : '';
+          return `
+            <button class="scene-list-item ${selected}" data-select-scene="${escapeAttr(sc.key)}" type="button">
+              <div class="scene-list-top">
+                <span class="scene-list-name">${escapeHtml(sc.id)}</span>
+                <span class="status-dot status-dot--${dotTone}" aria-hidden="true"></span>
+              </div>
+              <div class="scene-list-meta">
+                <span class="tabular">${sc.skills.length} 个技能</span>
+                <span>${sc.scope === 'project' ? '当前项目' : '全局'}</span>
+              </div>
+            </button>
+          `;
+        })
+        .join('');
+
+    let html = '';
+    if (projectList.length > 0) {
+      html += '<div class="scene-group-label">全局场景</div>';
+      html += renderGroupItems(globalList);
+      html += '<div class="scene-group-label">当前项目场景</div>';
+      html += renderGroupItems(projectList);
+    } else {
+      html += renderGroupItems(globalList);
+    }
+    listEl.innerHTML = html;
 
     listEl.querySelectorAll('[data-select-scene]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const sid = btn.getAttribute('data-select-scene');
-        if (!sid || sid === state.selectedSceneId) return;
-        state.selectedSceneId = sid;
-        renderScenesView();
-        loadScenePreview(sid);
+        const nextKey = btn.getAttribute('data-select-scene');
+        if (!nextKey || nextKey === state.selectedSceneKey) return;
+        confirmDiscardSceneDirty(() => {
+          state.selectedSceneKey = nextKey;
+          state.expandedMembers.clear();
+          setSceneDirty(false);
+          updateUrlHash('scenes', nextKey);
+          renderScenesView();
+          loadScenePreview(nextKey);
+        });
       });
     });
   }
 
   const emptyEl = document.getElementById('scene-empty-selection');
   const workspaceEl = document.getElementById('scene-workspace');
+  const selected = findSelectedScene();
 
-  if (!state.selectedSceneId || !scenes[state.selectedSceneId]) {
+  if (!selected) {
     emptyEl.classList.remove('is-hidden');
     workspaceEl.classList.add('is-hidden');
     return;
@@ -2184,107 +2416,103 @@ function renderScenesView() {
   emptyEl.classList.add('is-hidden');
   workspaceEl.classList.remove('is-hidden');
 
-  const sid = state.selectedSceneId;
-  const scene = scenes[sid];
-
-  document.getElementById('scene-edit-artifact').textContent = `scene-${sid}`;
-  document.getElementById('scene-preview-filename').textContent = `scene-${sid}/SKILL.md`;
-  document.getElementById('scene-preview-bar-title').textContent = `scene-${sid}/SKILL.md`;
+  document.getElementById('scene-edit-title').textContent = selected.id;
+  document.getElementById('scene-edit-scope-badge').textContent =
+    selected.scope === 'project' ? '当前项目' : '全局';
+  document.getElementById('scene-preview-bar-title').textContent = `场景入口文档 (${selected.id})`;
 
   const descInput = document.getElementById('scene-desc-input');
-  descInput.value = scene.trigger?.description || '';
-  document.getElementById('scene-mode-select').value = scene.trigger?.mode || 'explicit';
-  document.getElementById('scene-notfor-input').value = scene.trigger?.not_for || '';
+  descInput.value = selected.trigger?.description || '';
+  document.getElementById('scene-mode-select').value = selected.trigger?.mode || 'explicit';
+  document.getElementById('scene-notfor-input').value = selected.trigger?.not_for || '';
+  updateSceneLengthStatus(descInput.value);
 
-  updateDescByteMeter(descInput.value, {
-    counter: document.getElementById('scene-desc-counter'),
-    dot: document.getElementById('scene-desc-dot'),
-    fill: document.getElementById('scene-desc-gauge-fill'),
-  });
-
-  renderSceneMembers(sid, scene);
+  renderSceneMembers(selected);
 }
 
-function renderSceneMembers(sceneId, scene) {
+function renderSceneMembers(scene) {
   const container = document.getElementById('scene-member-list');
-  const members = Array.isArray(scene.skills) ? scene.skills : [];
+  const members = scene.skills || [];
   if (members.length === 0) {
     container.innerHTML =
-      '<div class="empty-inline">该场景暂无成员，点击右上角“从库添加成员”开始编排。</div>';
+      '<div class="empty-inline">这个场景还没有包含任何技能，点击右上角“从技能库添加”。</div>';
     return;
   }
 
-  const previewMembersMap = new Map();
-  if (state.scenePreview?.scene_id === sceneId && Array.isArray(state.scenePreview.members)) {
+  const previewMap = new Map();
+  if (state.scenePreview?.scene_id === scene.id && Array.isArray(state.scenePreview.members)) {
     for (const pm of state.scenePreview.members) {
-      previewMembersMap.set(pm.skill_id, pm);
+      previewMap.set(pm.skill_id, pm);
     }
   }
 
   container.innerHTML = members
     .map((m) => {
       const libSkill = state.library.find((s) => s.id === m.id);
-      const pm = previewMembersMap.get(m.id);
-      const configuredMount = (m.mount || pm?.requested_mount || pm?.configured_mount || 'auto').toLowerCase();
+      const pm = previewMap.get(m.id);
+      const mount = (m.mount || pm?.requested_mount || 'auto').toLowerCase();
       const isPure = libSkill ? libSkill.isPure : true;
+      const isDirect = libSkill ? libSkill.mounts.directScopes.includes(scene.scope) : false;
+      const resolved = String(
+        pm?.resolved_mount || resolveClientMountMode(isPure, isDirect, mount, state.config),
+      ).toLowerCase();
 
-      const resolvedMode =
-        String(
-          pm?.resolved_mount ||
-            pm?.resolved_mode ||
-            (libSkill?.mounts?.directScopes?.includes('global')
-              ? 'direct_reference'
-              : configuredMount === 'stub' || (configuredMount === 'auto' && !isPure)
-                ? 'stub'
-                : 'inline'),
-        ).toLowerCase();
+      let hintBadge = '';
+      if (!libSkill) {
+        hintBadge = '<span class="badge badge-red">技能库中不存在</span>';
+      } else if (resolved === 'direct_reference') {
+        hintBadge = '<span class="badge badge-blue" title="该技能同时已设为常驻开启，场景内会直接复用">已常驻</span>';
+      } else if (resolved === 'stub') {
+        hintBadge =
+          '<span class="badge badge-yellow" title="此技能含脚本或特殊权限，同步时会自动以独立方式运行，完整保留功能">含脚本 · 独立运行</span>';
+      } else if (resolved === 'blocked') {
+        hintBadge = '<span class="badge badge-red">需设为独立运行或常驻</span>';
+      }
 
-      const resolvedBadge =
-        resolvedMode === 'direct_reference'
-          ? '<span class="badge badge-blue">Tier 0 原生直挂 → 直接引用</span>'
-          : resolvedMode === 'stub'
-            ? '<span class="badge badge-yellow">Tier 0-Stub → 原生副本</span>'
-            : resolvedMode === 'blocked'
-              ? '<span class="badge badge-red">能力拦截 → 需 Stub 或 Tier 0</span>'
-              : '<span class="badge badge-green">Inline → guide.md</span>';
-
-      const capHtml = libSkill
-        ? renderCapabilityBadges(libSkill)
-        : '<span class="badge badge-red">中央库缺失</span>';
+      const expanded = state.expandedMembers.has(m.id);
+      const safeId = escapeAttr(m.id);
 
       return `
-        <div class="member-row" data-member-id="${escapeAttr(m.id)}">
+        <div class="member-row" data-member-id="${safeId}">
           <div class="member-row-top">
             <div class="member-identity">
-              <span class="member-id">${escapeHtml(m.id)}</span>
-              ${resolvedBadge}
-              ${capHtml}
+              <span class="member-name">${escapeHtml(libSkill?.name || m.id)}</span>
+              <span class="mono-meta">${escapeHtml(m.id)}</span>
+              ${hintBadge}
             </div>
             <div class="inline-actions">
-              <button class="btn btn-secondary btn-xs" data-member-inspect="${escapeAttr(m.id)}" type="button">查看原文</button>
-              <button class="btn btn-danger-ghost btn-xs" data-member-remove="${escapeAttr(m.id)}" type="button">移除</button>
+              <button class="btn btn-secondary btn-xs" data-member-tweak="${safeId}" aria-expanded="${expanded ? 'true' : 'false'}" type="button">${expanded ? '收起微调' : '微调触发'}</button>
+              <button class="btn btn-secondary btn-xs" data-member-inspect="${safeId}" type="button">查看</button>
+              <button class="btn btn-danger-ghost btn-xs" data-member-remove="${safeId}" type="button">移除</button>
             </div>
           </div>
 
-          <div class="member-controls-row">
-            <div class="member-mini-field">
-              <label>挂载模式 (mount)</label>
-              <select class="input-field" data-member-mount="${escapeAttr(m.id)}">
-                <option value="auto" ${configuredMount === 'auto' ? 'selected' : ''}>auto (自动)</option>
-                <option value="inline" ${configuredMount === 'inline' ? 'selected' : ''}>inline (内联)</option>
-                <option value="stub" ${configuredMount === 'stub' ? 'selected' : ''}>stub (静默原生)</option>
-              </select>
+          <div class="member-tweak-panel ${expanded ? '' : 'is-hidden'}" data-tweak-box="${safeId}">
+            <div class="form-row-2">
+              <div class="form-field">
+                <label for="m-usewhen-${safeId}">何时优先用这个技能</label>
+                <input type="text" id="m-usewhen-${safeId}" class="input-field" data-member-usewhen value="${escapeAttr(m.use_when || '')}" placeholder="例如：优化组件渲染性能时优先查阅">
+              </div>
+              <div class="form-field">
+                <label for="m-note-${safeId}">给 AI 的场景补充提示</label>
+                <input type="text" id="m-note-${safeId}" class="input-field" data-member-note value="${escapeAttr(m.note || '')}" placeholder="例如：本项目已升级 React 19">
+              </div>
             </div>
-            <div class="member-mini-field">
-              <label>触发条件 (use_when)</label>
-              <input type="text" class="input-field" data-member-usewhen="${escapeAttr(m.id)}" value="${escapeAttr(m.use_when || '')}" placeholder="何时优先查阅本成员…">
-            </div>
-            <div class="member-mini-field">
-              <label>编排备注 (note)</label>
-              <input type="text" class="input-field" data-member-note="${escapeAttr(m.id)}" value="${escapeAttr(m.note || '')}" placeholder="附加说明或注意事项">
-            </div>
-            <div>
-              <button class="btn btn-secondary btn-sm" data-member-save="${escapeAttr(m.id)}" type="button">更新</button>
+            <details class="disclosure-panel">
+              <summary class="disclosure-summary"><span>高级挂载方式</span><span class="muted-text">默认自动即可</span></summary>
+              <div class="disclosure-body">
+                <div class="form-field">
+                  <label for="m-mount-${safeId}">同步时的挂载方式</label>
+                  <select id="m-mount-${safeId}" class="input-field" data-member-mount>
+                    <option value="auto" ${mount === 'auto' ? 'selected' : ''}>自动选择（推荐：纯文档合并，脚本技能独立运行）</option>
+                    <option value="inline" ${mount === 'inline' ? 'selected' : ''}>合并到场景文档（仅限纯文档技能）</option>
+                    <option value="stub" ${mount === 'stub' ? 'selected' : ''}>强制独立副本运行</option>
+                  </select>
+                </div>
+              </div>
+            </details>
+            <div class="inline-actions" style="justify-content:flex-end;">
+              <button class="btn btn-primary btn-xs" data-member-save="${safeId}" type="button">保存成员设置</button>
             </div>
           </div>
         </div>
@@ -2292,24 +2520,21 @@ function renderSceneMembers(sceneId, scene) {
     })
     .join('');
 
-  container.querySelectorAll('[data-member-inspect]').forEach((btn) => {
+  container.querySelectorAll('[data-member-tweak]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      openSkillDrawer(btn.getAttribute('data-member-inspect'));
+      const id = btn.getAttribute('data-member-tweak');
+      if (state.expandedMembers.has(id)) state.expandedMembers.delete(id);
+      else state.expandedMembers.add(id);
+      renderSceneMembers(scene);
     });
   });
 
-  container.querySelectorAll('[data-member-mount]').forEach((sel) => {
-    sel.addEventListener('change', () => {
-      const skillId = sel.getAttribute('data-member-mount');
-      saveSceneMemberRow(sceneId, skillId);
-    });
+  container.querySelectorAll('[data-member-inspect]').forEach((btn) => {
+    btn.addEventListener('click', () => openSkillDrawer(btn.getAttribute('data-member-inspect')));
   });
 
   container.querySelectorAll('[data-member-save]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const skillId = btn.getAttribute('data-member-save');
-      saveSceneMemberRow(sceneId, skillId);
-    });
+    btn.addEventListener('click', () => saveSceneMemberRow(scene, btn.getAttribute('data-member-save')));
   });
 
   container.querySelectorAll('[data-member-remove]').forEach((btn) => {
@@ -2317,16 +2542,16 @@ function renderSceneMembers(sceneId, scene) {
       const skillId = btn.getAttribute('data-member-remove');
       btn.disabled = true;
       try {
-        const env = await api(
-          `/api/scenes/${encodeURIComponent(sceneId)}/skills/${encodeURIComponent(skillId)}`,
+        await api(
+          `/api/scenes/${encodeURIComponent(scene.id)}/skills/${encodeURIComponent(skillId)}?scope=${encodeURIComponent(scene.scope)}`,
           { method: 'DELETE' },
         );
-        showToast(`已从 scene-${sceneId} 移除 ${skillId}`, '', 'ok');
-        surfaceEnvelopeWarnings(env);
+        showToast(`已从“${scene.id}”移出 ${skillId}`, '', 'ok');
         await loadConfig();
         await fetchLibraryData();
         renderScenesView();
-        await loadScenePreview(sceneId);
+        await loadScenePreview(scene.key);
+        await afterSafeMutation();
       } catch (err) {
         btn.disabled = false;
         handleApiError(err, '移除成员失败');
@@ -2335,67 +2560,69 @@ function renderSceneMembers(sceneId, scene) {
   });
 }
 
-async function saveSceneMemberRow(sceneId, skillId) {
+async function saveSceneMemberRow(scene, skillId) {
   const row = document.querySelector(`.member-row[data-member-id="${CSS.escape(skillId)}"]`);
   if (!row) return;
-  const mount = row.querySelector(`[data-member-mount]`)?.value || 'auto';
-  const useWhen = row.querySelector(`[data-member-usewhen]`)?.value?.trim() || '';
-  const note = row.querySelector(`[data-member-note]`)?.value?.trim() || '';
+  const mount = row.querySelector('[data-member-mount]')?.value || 'auto';
+  const useWhen = row.querySelector('[data-member-usewhen]')?.value?.trim() || '';
+  const note = row.querySelector('[data-member-note]')?.value?.trim() || '';
 
   try {
-    const payload = {
-      skill_id: skillId,
-      mount,
-      use_when: useWhen || null,
-      note: note || null,
-    };
-    const env = await api(`/api/scenes/${encodeURIComponent(sceneId)}/skills`, {
+    await api(`/api/scenes/${encodeURIComponent(scene.id)}/skills`, {
       method: 'POST',
-      body: payload,
+      body: {
+        skill_id: skillId,
+        scope: scene.scope,
+        mount,
+        use_when: useWhen || null,
+        note: note || null,
+      },
     });
-    showToast(`已更新成员 ${skillId} 挂载配置`, '', 'ok');
-    surfaceEnvelopeWarnings(env);
+    showToast(`已更新成员“${skillId}”的触发设置`, '', 'ok');
     await loadConfig();
     await fetchLibraryData();
-    await loadScenePreview(sceneId);
+    await loadScenePreview(scene.key);
     renderScenesView();
+    await afterSafeMutation();
   } catch (err) {
-    handleApiError(err, '更新成员配置失败');
+    handleApiError(err, '更新成员设置失败');
   }
 }
 
 async function saveCurrentSceneMeta() {
-  const sid = state.selectedSceneId;
-  if (!sid) return;
+  const selected = findSelectedScene();
+  if (!selected) return;
   const description = document.getElementById('scene-desc-input').value.trim();
   const mode = document.getElementById('scene-mode-select').value;
   const notFor = document.getElementById('scene-notfor-input').value.trim();
 
   if (!description) {
-    showToast('trigger.description 不能为空', '', 'warn');
+    showToast('请填写“何时启用这组技能？”', '', 'warn');
     return;
   }
   if (charCount(description) > 1024) {
-    showToast('trigger.description 超出 1,024 字符硬上限', '请精简描述文本后再保存。', 'err');
+    showToast('场景描述超出 1,024 字上限', '请适当精简后再保存。', 'err');
     return;
   }
 
   const btn = document.getElementById('btn-save-scene');
   btn.disabled = true;
   try {
-    const env = await api(`/api/scenes/${encodeURIComponent(sid)}`, {
+    await api(`/api/scenes/${encodeURIComponent(selected.id)}`, {
       method: 'PUT',
       body: {
+        scope: selected.scope,
         description,
         mode,
         not_for: notFor,
       },
     });
-    showToast(`已保存 scene-${sid}`, '', 'ok');
-    surfaceEnvelopeWarnings(env);
+    setSceneDirty(false);
+    showToast(`已保存场景“${selected.id}”`, '', 'ok');
     await loadConfig();
     renderScenesView();
-    await loadScenePreview(sid);
+    await loadScenePreview(selected.key);
+    await afterSafeMutation();
   } catch (err) {
     handleApiError(err, '保存场景失败');
   } finally {
@@ -2403,33 +2630,36 @@ async function saveCurrentSceneMeta() {
   }
 }
 
-async function loadScenePreview(sceneId) {
-  if (!sceneId) return;
+async function loadScenePreview(sceneKey) {
+  const { scope, id } = parseSceneKey(sceneKey);
+  if (!id) return;
+
   const codeEl = document.getElementById('scene-preview-code');
   const sizeLabel = document.getElementById('scene-preview-size-label');
+  const sizePill = document.getElementById('scene-preview-size-pill');
   const sizeBar = document.getElementById('scene-preview-size-bar');
+  const progressbar = document.getElementById('scene-preview-progressbar');
   const warnBox = document.getElementById('scene-preview-warnings');
   const stubsBox = document.getElementById('scene-preview-stubs');
-  const bytesMeta = document.getElementById('scene-preview-bytes-meta');
 
-  codeEl.textContent = '正在实时编译预览 scene-' + sceneId + '/SKILL.md …';
+  codeEl.textContent = '正在生成文档预览…';
   warnBox.innerHTML = '';
   stubsBox.innerHTML = '';
 
   try {
-    const env = await api(`/api/scenes/${encodeURIComponent(sceneId)}/preview?scope=global`, {
-      allowErrorEnvelope: true,
-    });
+    const env = await api(
+      `/api/scenes/${encodeURIComponent(id)}/preview?scope=${encodeURIComponent(scope)}`,
+      { allowErrorEnvelope: true },
+    );
 
     if (!env.ok) {
-      const first = env.errors[0];
+      const human = humanizeError(env.errors[0]);
       warnBox.innerHTML = `
         <div class="notice-box notice-box--err">
-          <strong>${escapeHtml(first?.code || 'PREVIEW_ERROR')}</strong>：${escapeHtml(first?.message || '预览失败')}
-          ${first?.hint ? `<div style="margin-top:4px;">建议：${escapeHtml(first.hint)}</div>` : ''}
+          <strong>${escapeHtml(human.title)}</strong>：${escapeHtml(human.message)}
         </div>
       `;
-      codeEl.textContent = '无法生成预览，请根据上方提示调整成员挂载模式或描述长度。';
+      codeEl.textContent = '暂时无法生成预览，请根据上方提示调整成员设置。';
       return;
     }
 
@@ -2444,9 +2674,10 @@ async function loadScenePreview(sceneId) {
     const pct = clamp((bodyBytes / maxBytes) * 100, 0, 100);
 
     sizeLabel.textContent = `${kb} KB / ${maxKb} KB (${pct.toFixed(1)}%)`;
+    if (sizePill) sizePill.textContent = `${kb} KB / ${maxKb} KB`;
     sizeBar.style.width = `${pct}%`;
     sizeBar.className = `progress-fill ${progressToneClass(pct)}`;
-    bytesMeta.textContent = `${bodyBytes} B`;
+    if (progressbar) progressbar.setAttribute('aria-valuenow', String(Math.round(pct)));
     codeEl.textContent = mdText;
 
     const allWarns = [...(env.warnings || []), ...(preview.warnings || [])];
@@ -2460,12 +2691,12 @@ async function loadScenePreview(sceneId) {
     if (stubs.length > 0) {
       stubsBox.innerHTML = `
         <div class="notice-box">
-          <strong>伴随生成的 Tier 0-Stub 静默原生副本（${stubs.length}）：</strong>
+          <strong>伴随独立运行的技能（${stubs.length} 个）：</strong>
           <div class="pill-group" style="margin-top:6px;">
             ${stubs
               .map(
                 (st) =>
-                  `<span class="badge badge-yellow mono">${escapeHtml(typeof st === 'string' ? st : st.artifact_name || st.skill_id)}</span>`,
+                  `<span class="badge badge-yellow">${escapeHtml(typeof st === 'string' ? st : st.artifact_name || st.skill_id)}</span>`,
               )
               .join('')}
           </div>
@@ -2473,50 +2704,38 @@ async function loadScenePreview(sceneId) {
       `;
     }
 
-    // Re-sync member resolved badges from compiler preview
-    const scene = state.config?.global?.scenes?.[sceneId];
-    if (scene && state.selectedSceneId === sceneId) {
-      renderSceneMembers(sceneId, scene);
+    const selected = findSelectedScene();
+    if (selected && selected.key === sceneKey) {
+      renderSceneMembers(selected);
     }
   } catch (err) {
-    codeEl.textContent = `预览请求异常：${err.message}`;
+    codeEl.textContent = `预览加载失败：${err.message}`;
   }
 }
 
 function openCreateSceneModal() {
+  const hasProject = Boolean(state.config?.has_project);
   openModal({
-    eyebrow: 'NEW TIER 1 SCENE',
-    title: '新建场景包',
+    title: '新建场景分组',
     bodyHtml: `
       <form id="create-scene-form" class="form-stack">
-        <div class="form-field">
-          <label for="new-scene-id">场景 ID <span class="mono-micro">scene-&lt;id&gt;</span></label>
-          <input type="text" id="new-scene-id" class="input-field mono" required maxlength="58" placeholder="例如：frontend-craft、rust-systems">
-          <span class="field-hint">仅限小写字母、数字与单连字符（最长 58 字符，编译产物名为 scene-&lt;id&gt;）。</span>
-        </div>
-        <div class="form-field">
-          <div class="field-label-row">
-            <label for="new-scene-desc">触发描述 <span class="mono-micro">trigger.description</span></label>
-            <div class="byte-meter-status">
-              <span class="status-dot status-dot--ok" id="new-scene-desc-dot"></span>
-              <span class="mono" id="new-scene-desc-counter">0 B · 0 chars</span>
-            </div>
-          </div>
-          <textarea id="new-scene-desc" class="textarea-input" rows="3" required placeholder="描述该场景覆盖的领域与任务意图，核心关键词请放在前 220 字节以内…"></textarea>
-        </div>
         <div class="form-row-2">
           <div class="form-field">
-            <label for="new-scene-mode">触发模式 <span class="mono-micro">mode</span></label>
-            <select id="new-scene-mode" class="input-field">
-              <option value="explicit">explicit（显式路由）</option>
-              <option value="implicit">implicit（隐式触发）</option>
-              <option value="agents_md">agents_md（锚点协同）</option>
-            </select>
+            <label for="new-scene-id">场景标识名</label>
+            <input type="text" id="new-scene-id" class="input-field mono" required maxlength="58" placeholder="例如：ui-polish、product-design">
+            <span class="field-hint">仅用小写字母、数字和单连字符。</span>
           </div>
           <div class="form-field">
-            <label for="new-scene-notfor">排除边界 <span class="mono-micro">not_for</span>（可选）</label>
-            <input type="text" id="new-scene-notfor" class="input-field" placeholder="不适用于哪些任务">
+            <label for="new-scene-scope">适用范围</label>
+            <select id="new-scene-scope" class="input-field">
+              <option value="global">全局（所有项目可用）</option>
+              <option value="project" ${hasProject ? '' : 'disabled'}>当前项目${hasProject ? '' : '（未初始化项目配置）'}</option>
+            </select>
           </div>
+        </div>
+        <div class="form-field">
+          <label for="new-scene-desc">何时启用这组技能？</label>
+          <textarea id="new-scene-desc" class="textarea-input" rows="3" required placeholder="用一两句话描述什么任务适合启用这个场景，核心词请尽量靠前…"></textarea>
         </div>
       </form>
     `,
@@ -2525,60 +2744,50 @@ function openCreateSceneModal() {
       <button class="btn btn-primary" id="btn-submit-create-scene" type="button">创建场景</button>
     `,
     onOpen: () => {
-      const idInput = document.getElementById('new-scene-id');
-      const descInput = document.getElementById('new-scene-desc');
-      idInput?.focus();
-      descInput?.addEventListener('input', () => {
-        updateDescByteMeter(descInput.value, {
-          counter: document.getElementById('new-scene-desc-counter'),
-          dot: document.getElementById('new-scene-desc-dot'),
-        });
-      });
-
-      document.getElementById('btn-submit-create-scene')?.addEventListener('click', async () => {
-        const id = idInput.value.trim();
-        const description = descInput.value.trim();
-        const mode = document.getElementById('new-scene-mode').value;
-        const notFor = document.getElementById('new-scene-notfor').value.trim();
+      const submit = async () => {
+        const id = document.getElementById('new-scene-id').value.trim();
+        const scope = document.getElementById('new-scene-scope').value;
+        const description = document.getElementById('new-scene-desc').value.trim();
 
         if (!SCENE_ID_RE.test(id) || id.length > 58) {
-          showToast('场景 ID 格式不合法', '仅允许小写字母、数字和连字符，例如 frontend-craft。', 'warn');
+          showToast('场景标识名格式不正确', '请仅使用小写字母、数字和连字符。', 'warn');
           return;
         }
         if (!description) {
-          showToast('请填写触发描述', '', 'warn');
+          showToast('请填写“何时启用这组技能？”', '', 'warn');
           return;
         }
 
         const btn = document.getElementById('btn-submit-create-scene');
         btn.disabled = true;
         try {
-          const payload = { id, description, mode };
-          if (notFor) payload.not_for = notFor;
-          const env = await api('/api/scenes', { method: 'POST', body: payload });
+          await api('/api/scenes', {
+            method: 'POST',
+            body: { id, description, mode: 'explicit', scope },
+          });
           closeModal();
-          showToast(`已创建场景 scene-${id}`, '', 'ok');
-          surfaceEnvelopeWarnings(env);
-          state.selectedSceneId = id;
-          await loadConfig();
-          renderScenesView();
-          await loadScenePreview(id);
+          showToast(`已新建场景“${id}”`, '现在可以往里面添加技能了。', 'ok');
+          state.selectedSceneKey = makeSceneKey(scope, id);
+          await loadScenes(state.selectedSceneKey);
+          await afterSafeMutation();
         } catch (err) {
           btn.disabled = false;
-          handleApiError(err, '创建场景失败');
+          handleApiError(err, '新建场景失败');
         }
-      });
+      };
+
+      document.getElementById('create-scene-form')?.addEventListener('submit', submit);
+      document.getElementById('btn-submit-create-scene')?.addEventListener('click', submit);
     },
   });
 }
 
-function openDeleteSceneModal(sceneId) {
+function openDeleteSceneModal(scene) {
   openModal({
-    eyebrow: 'DELETE SCENE',
-    title: `删除场景 scene-${sceneId}`,
+    title: `删除场景“${scene.id}”`,
     bodyHtml: `
       <div class="notice-box notice-box--warn">
-        删除场景配置不会删除中央库中的技能本体；已创建的轻量快照支持随时撤销回滚。
+        删除场景分组不会删掉本地技能库里的技能本体；系统也会自动保留一份历史快照，随时可以恢复。
       </div>
     `,
     footerHtml: `
@@ -2590,12 +2799,16 @@ function openDeleteSceneModal(sceneId) {
         const btn = document.getElementById('btn-confirm-delete-scene');
         btn.disabled = true;
         try {
-          const env = await api(`/api/scenes/${encodeURIComponent(sceneId)}`, { method: 'DELETE' });
+          await api(
+            `/api/scenes/${encodeURIComponent(scene.id)}?scope=${encodeURIComponent(scene.scope)}`,
+            { method: 'DELETE' },
+          );
           closeModal();
-          showToast(`已删除场景 scene-${sceneId}`, '', 'ok');
-          surfaceEnvelopeWarnings(env);
-          state.selectedSceneId = null;
+          setSceneDirty(false);
+          state.selectedSceneKey = null;
+          showToast(`已删除场景“${scene.id}”`, '', 'ok');
           await loadScenes();
+          await afterSafeMutation();
         } catch (err) {
           btn.disabled = false;
           handleApiError(err, '删除场景失败');
@@ -2605,41 +2818,25 @@ function openDeleteSceneModal(sceneId) {
   });
 }
 
-function openAddMemberToSceneModal(sceneId) {
-  const scene = state.config?.global?.scenes?.[sceneId];
-  if (!scene) return;
+function openAddMemberToSceneModal(scene) {
   const existingIds = new Set((scene.skills || []).map((m) => m.id));
   const available = state.library.filter((s) => !existingIds.has(s.id));
 
   if (available.length === 0) {
-    showToast('没有可添加的技能', '中央库中的技能已全部在该场景中，或中央库为空。', 'warn');
+    showToast('没有可添加的技能', '技能库中的技能已全部在该场景中，或技能库为空。', 'warn');
     return;
   }
 
   openModal({
-    eyebrow: `SCENE-${sceneId.toUpperCase()}`,
-    title: '从中央库添加场景成员',
+    title: `向“${scene.id}”添加技能`,
     wide: true,
     bodyHtml: `
       <div class="form-stack">
         <div class="search-field">
-          <input type="search" id="picker-search-input" class="input-plain" placeholder="过滤中央库技能…">
+          <label for="picker-search-input" class="sr-only">搜索要添加的技能</label>
+          <input type="search" id="picker-search-input" class="input-plain" placeholder="搜索技能名称或简介…">
         </div>
-        <div class="form-row-2">
-          <div class="form-field">
-            <label for="picker-mount-select">默认挂载模式 <span class="mono-micro">mount</span></label>
-            <select id="picker-mount-select" class="input-field">
-              <option value="auto">auto（纯知识内联 / 含脚本或特权自动 Tier 0-Stub）</option>
-              <option value="inline">inline（内联至 guide.md）</option>
-              <option value="stub">stub（强制 Tier 0-Stub 静默原生副本）</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label for="picker-usewhen-input">触发条件 <span class="mono-micro">use_when</span>（可选）</label>
-            <input type="text" id="picker-usewhen-input" class="input-field" placeholder="可选：何时使用该技能">
-          </div>
-        </div>
-        <div id="picker-skill-list" style="max-height:340px; overflow-y:auto;"></div>
+        <div id="picker-skill-list" style="max-height:360px; overflow-y:auto;"></div>
       </div>
     `,
     footerHtml: '<button class="btn btn-secondary" data-modal-close type="button">完成</button>',
@@ -2647,164 +2844,74 @@ function openAddMemberToSceneModal(sceneId) {
       const searchInput = document.getElementById('picker-search-input');
       const listEl = document.getElementById('picker-skill-list');
 
-      const renderPickerList = () => {
+      const renderList = () => {
         const q = searchInput.value.trim().toLowerCase();
         const items = available.filter(
           (s) =>
             !existingIds.has(s.id) &&
-            (!q || `${s.id} ${s.name} ${s.description}`.toLowerCase().includes(q)),
+            (!q || `${s.id} ${s.name} ${s.description || ''} ${s.note || ''}`.toLowerCase().includes(q)),
         );
         if (items.length === 0) {
-          listEl.innerHTML = '<div class="empty-inline">无匹配技能</div>';
+          listEl.innerHTML = '<div class="empty-inline">没有匹配的技能</div>';
           return;
         }
         listEl.innerHTML = items
-          .map((s) => {
-            const autoHint = s.isPure
-              ? '<span class="badge badge-green">auto → Inline</span>'
-              : '<span class="badge badge-yellow">auto → Tier 0-Stub</span>';
-            return `
-              <div class="scan-item-row">
-                <div style="min-width:0; flex:1;">
-                  <div class="inline-actions" style="margin-bottom:4px;">
-                    <strong class="mono">${escapeHtml(s.id)}</strong>
-                    ${renderCapabilityBadges(s)}
-                    ${autoHint}
-                  </div>
-                  <div class="muted-text" style="font-size:12px;">${escapeHtml(s.description || '暂无描述')}</div>
+          .map(
+            (s) => `
+            <div class="scan-item-row">
+              <div style="min-width:0; flex:1;">
+                <div class="inline-actions" style="margin-bottom:4px;">
+                  <strong>${escapeHtml(s.name || s.id)}</strong>
+                  ${renderHumanSecondaryBadge(s)}
                 </div>
-                <button class="btn btn-primary btn-sm" data-pick-add="${escapeAttr(s.id)}" type="button">添加</button>
+                <div class="muted-text">${escapeHtml(s.description || '暂无简介')}</div>
               </div>
-            `;
-          })
+              <button class="btn btn-primary btn-xs" data-pick-add="${escapeAttr(s.id)}" type="button">添加</button>
+            </div>
+          `,
+          )
           .join('');
 
         listEl.querySelectorAll('[data-pick-add]').forEach((btn) => {
           btn.addEventListener('click', async () => {
             const skillId = btn.getAttribute('data-pick-add');
-            const mount = document.getElementById('picker-mount-select').value;
-            const useWhen = document.getElementById('picker-usewhen-input').value.trim();
             btn.disabled = true;
             btn.textContent = '添加中…';
             try {
-              const payload = { skill_id: skillId, mount };
-              if (useWhen) payload.use_when = useWhen;
-              const env = await api(`/api/scenes/${encodeURIComponent(sceneId)}/skills`, {
+              await api(`/api/scenes/${encodeURIComponent(scene.id)}/skills`, {
                 method: 'POST',
-                body: payload,
+                body: { skill_id: skillId, scope: scene.scope, mount: 'auto' },
               });
               existingIds.add(skillId);
-              showToast(`已添加 ${skillId} 至 scene-${sceneId}`, '', 'ok');
-              surfaceEnvelopeWarnings(env);
-              renderPickerList();
+              showToast(`已将 ${skillId} 加入“${scene.id}”`, '', 'ok');
+              renderList();
               await loadConfig();
               await fetchLibraryData();
               renderScenesView();
-              await loadScenePreview(sceneId);
+              await loadScenePreview(scene.key);
+              await afterSafeMutation();
             } catch (err) {
               btn.disabled = false;
               btn.textContent = '重试';
-              handleApiError(err, '添加成员失败');
+              handleApiError(err, '添加技能失败');
             }
           });
         });
       };
 
-      searchInput.addEventListener('input', renderPickerList);
-      renderPickerList();
+      searchInput.addEventListener('input', renderList);
+      renderList();
     },
   });
 }
 
 // ============================================================================
-// VIEW 4: DEPLOY, CLEAN & SNAPSHOT UNDO
+// VIEW 3: SYNC TO AI TOOLS & SNAPSHOT RESTORE
 // ============================================================================
 
-async function loadDeployView() {
-  await Promise.all([loadConfig(), loadSnapshots()]);
+async function loadSyncView() {
+  await Promise.all([loadConfig(), loadSnapshots(), refreshSyncStatus()]);
   renderDeployControls();
-}
-
-function renderDeployControls() {
-  const tools =
-    Array.isArray(state.config?.available_tools) && state.config.available_tools.length > 0
-      ? state.config.available_tools
-      : TOP5_TOOLS;
-
-  const listEl = document.getElementById('deploy-targets-list');
-  listEl.innerHTML = tools
-    .map((t) => {
-      const checked = state.deployTargets.has(t.key);
-      const pathHint =
-        state.deployScope === 'global'
-          ? t.global_rel_dir || ''
-          : `${t.project_native_rel_dir || ''}${t.supports_shared_agents_dir ? ' (共享 .agents)' : ''}`;
-      return `
-        <label class="target-chip ${checked ? 'is-checked' : ''}">
-          <input type="checkbox" data-deploy-target="${escapeAttr(t.key)}" ${checked ? 'checked' : ''}>
-          <div>
-            <div class="target-chip-title">${escapeHtml(t.display_name || t.key)}</div>
-            <div class="target-chip-path">${escapeHtml(pathHint)}</div>
-          </div>
-        </label>
-      `;
-    })
-    .join('');
-
-  listEl.querySelectorAll('[data-deploy-target]').forEach((input) => {
-    input.addEventListener('change', () => {
-      const key = input.getAttribute('data-deploy-target');
-      if (input.checked) state.deployTargets.add(key);
-      else state.deployTargets.delete(key);
-      input.closest('.target-chip')?.classList.toggle('is-checked', input.checked);
-      resetTakeoverConfirmation();
-    });
-  });
-
-  syncTakeoverUi();
-
-  // Project strategy panel
-  const hasProject = Boolean(state.config?.has_project);
-  const proj = state.config?.project;
-  const noteEl = document.getElementById('strategy-status-note');
-  const gitSel = document.getElementById('strategy-git-select');
-  const agentsSel = document.getElementById('strategy-agents-select');
-  const saveBtn = document.getElementById('btn-save-strategy');
-
-  if (hasProject && proj) {
-    noteEl.textContent = `项目：${proj.project || state.config.project_root || ''}`;
-    gitSel.value = proj.git_strategy || 'local-exclude';
-    agentsSel.value = proj.agents_md || 'off';
-    gitSel.disabled = false;
-    agentsSel.disabled = false;
-    saveBtn.disabled = false;
-  } else {
-    noteEl.textContent = '当前目录未检测到 .skillscene.yaml（仅全局模式）';
-    gitSel.disabled = true;
-    agentsSel.disabled = true;
-    saveBtn.disabled = true;
-  }
-}
-
-async function saveProjectStrategy() {
-  const gitStrategy = document.getElementById('strategy-git-select').value;
-  const agentsMd = document.getElementById('strategy-agents-select').value;
-  const btn = document.getElementById('btn-save-strategy');
-  btn.disabled = true;
-  try {
-    const env = await api('/api/project/strategy', {
-      method: 'POST',
-      body: { git_strategy: gitStrategy, agents_md: agentsMd },
-    });
-    showToast('已更新项目策略', `git_strategy=${gitStrategy}, agents_md=${agentsMd}`, 'ok');
-    surfaceEnvelopeWarnings(env);
-    await loadConfig();
-    renderDeployControls();
-  } catch (err) {
-    handleApiError(err, '保存项目策略失败');
-  } finally {
-    btn.disabled = false;
-  }
 }
 
 function currentTakeoverKey() {
@@ -2838,7 +2945,7 @@ function syncTakeoverUi() {
     if (hasPendingTakeover) {
       confirmBar.classList.remove('is-hidden');
       confirmChk.checked = Boolean(state.deploy.takeoverConfirmed);
-      confirmLabel.textContent = `我已核对下方 Takeover 待清理清单（共 ${state.deploy.takeoverPreviewCount} 项旧软链/未托管目录，真实目录将先备份至 kept-copies），确认执行接管部署`;
+      confirmLabel.textContent = `我已核对下方待清理清单（共 ${state.deploy.takeoverPreviewCount} 项旧快捷方式或未托管目录，原有文件夹会先自动备份），确认执行接管同步`;
     } else {
       confirmBar.classList.add('is-hidden');
       confirmChk.checked = false;
@@ -2846,47 +2953,169 @@ function syncTakeoverUi() {
   }
 
   if (applyBtn) {
-    applyBtn.textContent = state.deploy.takeover
-      ? '2. 确认执行完全接管编译'
-      : '2. 确认执行编译部署';
+    applyBtn.textContent = state.deploy.takeover ? '执行全量接管并同步' : '同步到所选 AI 工具';
   }
+}
+
+function renderDeployControls() {
+  const tools =
+    Array.isArray(state.config?.available_tools) && state.config.available_tools.length > 0
+      ? state.config.available_tools
+      : TOP5_TOOLS;
+
+  const listEl = document.getElementById('deploy-targets-list');
+  listEl.innerHTML = tools
+    .map((t) => {
+      const checked = state.deployTargets.has(t.key);
+      const displayName = humanizeToolName(t.key);
+      const pathHint =
+        state.deployScope === 'global'
+          ? t.global_rel_dir || ''
+          : `${t.project_native_rel_dir || ''}${t.supports_shared_agents_dir ? ' · 共用目录' : ''}`;
+      return `
+        <label class="target-chip ${checked ? 'is-checked' : ''}">
+          <input type="checkbox" data-deploy-target="${escapeAttr(t.key)}" ${checked ? 'checked' : ''}>
+          <div>
+            <div class="target-chip-title">${escapeHtml(displayName)}</div>
+            <div class="target-chip-path">${escapeHtml(pathHint)}</div>
+          </div>
+        </label>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('[data-deploy-target]').forEach((input) => {
+    input.addEventListener('change', () => {
+      const key = input.getAttribute('data-deploy-target');
+      if (input.checked) state.deployTargets.add(key);
+      else state.deployTargets.delete(key);
+      input.closest('.target-chip')?.classList.toggle('is-checked', input.checked);
+      resetTakeoverConfirmation();
+    });
+  });
+
+  const hasProject = Boolean(state.config?.has_project);
+  const proj = state.config?.project;
+  const noteEl = document.getElementById('strategy-status-note');
+  const gitSel = document.getElementById('strategy-git-select');
+  const agentsSel = document.getElementById('strategy-agents-select');
+  const saveBtn = document.getElementById('btn-save-strategy');
+
+  if (hasProject && proj) {
+    noteEl.textContent = `当前项目：${proj.project || state.config.project_root || ''}`;
+    gitSel.value = proj.git_strategy || 'local-exclude';
+    agentsSel.value = proj.agents_md || 'off';
+    gitSel.disabled = false;
+    agentsSel.disabled = false;
+    saveBtn.disabled = false;
+  } else {
+    noteEl.textContent = '当前目录尚未配置项目技能（仅使用全局同步）';
+    gitSel.disabled = true;
+    agentsSel.disabled = true;
+    saveBtn.disabled = true;
+  }
+
+  syncTakeoverUi();
+}
+
+async function saveProjectStrategy() {
+  const gitStrategy = document.getElementById('strategy-git-select').value;
+  const agentsMd = document.getElementById('strategy-agents-select').value;
+  const btn = document.getElementById('btn-save-strategy');
+  btn.disabled = true;
+  try {
+    await api('/api/project/strategy', {
+      method: 'POST',
+      body: { git_strategy: gitStrategy, agents_md: agentsMd },
+    });
+    showToast('已保存项目协作设置', '', 'ok');
+    await loadConfig();
+    renderDeployControls();
+    await refreshSyncStatus();
+  } catch (err) {
+    handleApiError(err, '保存项目设置失败');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openCleanConfirmModal() {
+  const targets = Array.from(state.deployTargets);
+  if (targets.length === 0) {
+    showToast('请先选择至少一个 AI 工具', '', 'warn');
+    return;
+  }
+  const scopeText =
+    state.deployScope === 'global'
+      ? '仅全局目录'
+      : state.deployScope === 'project'
+        ? '仅当前项目目录'
+        : '全局与当前项目目录';
+  const toolsText = targets.map(humanizeToolName).join('、');
+
+  openModal({
+    title: '确认清理已同步的宿主目录？',
+    bodyHtml: `
+      <div class="form-stack">
+        <div class="notice-box notice-box--warn">
+          将从 <strong>${escapeHtml(toolsText)}</strong>（${escapeHtml(scopeText)}）移除由 SkillScene 写入的受管文件。本机技能库与你原本的个人文件都不会受影响，且会自动创建一份恢复快照。
+        </div>
+        <label class="checkbox-inline" for="confirm-clean-exec-chk">
+          <input type="checkbox" id="confirm-clean-exec-chk">
+          <span>我已确认清理上述 AI 工具中的受管技能目录</span>
+        </label>
+      </div>
+    `,
+    footerHtml: `
+      <button class="btn btn-secondary" data-modal-close type="button">取消</button>
+      <button class="btn btn-danger" id="btn-modal-exec-clean" disabled type="button">确认清理</button>
+    `,
+    onOpen: () => {
+      const chk = document.getElementById('confirm-clean-exec-chk');
+      const btn = document.getElementById('btn-modal-exec-clean');
+      chk.addEventListener('change', () => {
+        btn.disabled = !chk.checked;
+      });
+      btn.addEventListener('click', () => {
+        closeModal();
+        runDeployOp('clean', false);
+      });
+    },
+  });
 }
 
 async function runDeployOp(kind, dryRun, opts = {}) {
   const targets = Array.from(state.deployTargets);
   if (targets.length === 0) {
-    showToast('请至少勾选一个目标 AI 工具', '', 'warn');
+    showToast('请至少选择一个 AI 工具', '', 'warn');
     return;
   }
 
-  const shared = document.getElementById('flag-shared').checked;
-  const force = document.getElementById('flag-force').checked;
-  const allowDowngrade = document.getElementById('flag-downgrade').checked;
+  const shared = Boolean(document.getElementById('flag-shared')?.checked);
+  const force = Boolean(document.getElementById('flag-force')?.checked);
+  const allowDowngrade = Boolean(document.getElementById('flag-downgrade')?.checked);
   const takeover = Boolean(state.deploy.takeover);
 
-  // Takeover safety gate before non-dry-run compile: require preview + explicit user confirmation
+  // Takeover requires preview + explicit acknowledgement before applying
   if (kind === 'compile' && !dryRun && takeover && !opts.bypassTakeoverGate) {
     const key = currentTakeoverKey();
     if (state.deploy.takeoverPreviewKey !== key) {
       openModal({
-        eyebrow: 'TAKEOVER PREVIEW REQUIRED',
-        title: '完全接管模式需先执行 Dry-Run 预览',
+        title: '全量接管前请先预览清理清单',
         bodyHtml: `
           <div class="notice-box notice-box--warn">
-            开启 <code class="inline-code">--takeover</code> 将清理所选应用目录与全局 <code class="inline-code">~/.agents/skills/</code> 中不属于 SkillScene 的旧软链和未托管目录（自动备份真实目录至 <code class="inline-code">kept-copies/</code> 并跳过 <code class="inline-code">.system</code>）。请先预览具体清理清单后再确认执行。
+            你已开启“接管并清理旧技能目录”，此操作会清理所选工具目录中不属于 SkillScene 的旧快捷方式与文件夹（原有文件夹会先自动备份，系统目录自动跳过）。请先预览待清理清单再确认执行。
           </div>
         `,
         footerHtml: `
           <button class="btn btn-secondary" data-modal-close type="button">取消</button>
-          <button class="btn btn-primary" id="btn-modal-run-takeover-preview" type="button">立即执行 Takeover Dry-Run 预览</button>
+          <button class="btn btn-primary" id="btn-modal-run-takeover-preview" type="button">先预览待清理清单</button>
         `,
         onOpen: () => {
-          document
-            .getElementById('btn-modal-run-takeover-preview')
-            ?.addEventListener('click', () => {
-              closeModal();
-              runDeployOp('compile', true);
-            });
+          document.getElementById('btn-modal-run-takeover-preview')?.addEventListener('click', () => {
+            closeModal();
+            runDeployOp('compile', true);
+          });
         },
       });
       return;
@@ -2894,8 +3123,8 @@ async function runDeployOp(kind, dryRun, opts = {}) {
 
     if (state.deploy.takeoverPreviewCount > 0 && !state.deploy.takeoverConfirmed) {
       showToast(
-        '请先勾选 Takeover 清理确认框',
-        `本次接管将清理 ${state.deploy.takeoverPreviewCount} 项非 SkillScene 条目，核对清单并勾选确认后再执行。`,
+        '请先勾选接管清理确认框',
+        `本次接管将清理 ${state.deploy.takeoverPreviewCount} 项旧条目，核对清单并勾选确认后再执行。`,
         'warn',
         5500,
       );
@@ -2904,13 +3133,12 @@ async function runDeployOp(kind, dryRun, opts = {}) {
     }
   }
 
-  state.deployLastOp = { kind, dry_run: dryRun };
   const guardrailBox = document.getElementById('deploy-guardrail-box');
   guardrailBox.classList.add('is-hidden');
   guardrailBox.innerHTML = '';
 
   const diffBody = document.getElementById('deploy-diff-body');
-  diffBody.innerHTML = `<div class="empty-inline">正在执行 ${kind === 'compile' ? '编译' : '清理'}${dryRun ? ' Dry-Run 预览' : '写入'}…</div>`;
+  diffBody.innerHTML = `<div class="empty-inline">正在${dryRun ? '生成变更预览' : kind === 'compile' ? '同步到 AI 工具' : '清理宿主目录'}…</div>`;
 
   const endpoint = kind === 'compile' ? '/api/compile' : '/api/clean';
   const payload = {
@@ -2934,8 +3162,7 @@ async function runDeployOp(kind, dryRun, opts = {}) {
 
     if (!env.ok) {
       renderDeployGuardrail(env, kind, dryRun);
-      diffBody.innerHTML =
-        '<div class="empty-inline">本次操作已被安全门禁拦截，请查看上方确认面板。</div>';
+      diffBody.innerHTML = '<div class="empty-inline">操作已暂停，请查看上方的确认提示。</div>';
       return;
     }
 
@@ -2943,9 +3170,7 @@ async function runDeployOp(kind, dryRun, opts = {}) {
     state.deployLastResult = { kind, dry_run: dryRun, report, env };
 
     if (kind === 'compile' && takeover) {
-      const takeoverCount = Array.isArray(report.takeover_removed)
-        ? report.takeover_removed.length
-        : 0;
+      const takeoverCount = Array.isArray(report.takeover_removed) ? report.takeover_removed.length : 0;
       if (dryRun) {
         state.deploy.takeoverPreviewKey = currentTakeoverKey();
         state.deploy.takeoverPreviewCount = takeoverCount;
@@ -2959,22 +3184,16 @@ async function runDeployOp(kind, dryRun, opts = {}) {
     }
 
     renderDeployDiff(state.deployLastResult);
-    surfaceEnvelopeWarnings(env);
 
     if (!dryRun) {
       showToast(
-        kind === 'compile'
-          ? takeover
-            ? '完全接管编译部署已完成'
-            : '编译部署已完成'
-          : '宿主目录清理已完成',
-        report.snapshot_id ? `已自动记录快照：${report.snapshot_id}` : '',
+        kind === 'compile' ? '已同步到所选 AI 工具' : '宿主目录清理完成',
+        '系统已自动保留快照，随时可一键恢复。',
         'ok',
       );
-      await loadSnapshots();
-      if (state.overview) loadOverview();
+      await Promise.all([loadSnapshots(), refreshSyncStatus()]);
     } else {
-      showToast('Dry-Run 预览已更新', '确认下方清单无误后点击“确认执行”。', 'ok');
+      showToast('预览清单已更新', '核对下方变更无误后即可点击同步。', 'ok');
     }
   } catch (err) {
     handleApiError(err, '执行失败');
@@ -2984,8 +3203,8 @@ async function runDeployOp(kind, dryRun, opts = {}) {
 
 function renderDeployGuardrail(env, kind, dryRun) {
   const box = document.getElementById('deploy-guardrail-box');
-  const first = env.errors[0] || { code: 'E_INTERNAL', message: '操作被拦截' };
-  const code = first.code || 'E_INTERNAL';
+  const first = env.errors[0] || { code: 'E_INTERNAL', message: '需要确认' };
+  const human = humanizeError(first);
   const details = first.details || {};
 
   let extraHtml = '';
@@ -2994,33 +3213,25 @@ function renderDeployGuardrail(env, kind, dryRun) {
   let flagToSync = null;
   let dangerClass = '';
 
-  if (code === 'E_SHARED_DIR_IMPACT') {
-    const sharedDir = details.shared_dir || '.agents/skills';
+  if (human.code === 'E_SHARED_DIR_IMPACT') {
     const affected = Array.isArray(details.affected_tools) ? details.affected_tools : [];
-    extraHtml = `
-      <div class="mono-micro" style="margin-top:6px;">
-        受影响共享目录：<strong>${escapeHtml(sharedDir)}</strong>
-      </div>
-      <div class="pill-group" style="margin-top:8px;">
-        ${affected.map((t) => `<span class="badge badge-yellow mono">${escapeHtml(t)}</span>`).join('')}
-      </div>
-    `;
+    extraHtml = affected.length
+      ? `<div class="pill-group" style="margin-top:8px;">${affected
+          .map((t) => `<span class="badge badge-yellow">${escapeHtml(humanizeToolName(t))}</span>`)
+          .join('')}</div>`
+      : '';
     checkboxId = 'guardrail-confirm-shared';
-    checkboxLabel = '我已确认此操作会同时影响上述共享目录工具，启用 --shared 后重试';
+    checkboxLabel = '我已知晓上述 AI 工具共用同一技能目录，确认一并更新';
     flagToSync = 'flag-shared';
-  } else if (code === 'E_TARGET_CONFLICT') {
+  } else if (human.code === 'E_TARGET_CONFLICT') {
     dangerClass = 'guardrail-card--danger';
     checkboxId = 'guardrail-confirm-force';
-    checkboxLabel = '确认覆盖冲突目标（原目录将自动备份至 ~/.skillscene/kept-copies/），启用 --force 后重试';
+    checkboxLabel = '确认覆盖已存在的同名文件（系统会先自动备份原文件再替换）';
     flagToSync = 'flag-force';
-  } else if (code === 'E_CAPABILITY_VIOLATION') {
+  } else if (human.code === 'E_CAPABILITY_VIOLATION') {
     dangerClass = 'guardrail-card--danger';
-    const caps = Array.isArray(details.blocking_capabilities) ? details.blocking_capabilities : [];
-    extraHtml = caps.length
-      ? `<div class="pill-group" style="margin-top:8px;">${caps.map((c) => `<span class="badge badge-red mono">${escapeHtml(c)}</span>`).join('')}</div>`
-      : '';
     checkboxId = 'guardrail-confirm-downgrade';
-    checkboxLabel = '显式允许剥离原生能力并降级内联（不推荐，更建议在场景中改为 Tier 0-Stub），启用 --allow-downgrade 重试';
+    checkboxLabel = '确认按纯文本降级合并（不推荐，更建议在场景中保持自动独立运行）';
     flagToSync = 'flag-downgrade';
   } else {
     dangerClass = 'guardrail-card--danger';
@@ -3029,27 +3240,27 @@ function renderDeployGuardrail(env, kind, dryRun) {
   box.innerHTML = `
     <div class="guardrail-card ${dangerClass}">
       <div class="guardrail-title">
-        <span class="badge ${dangerClass ? 'badge-red' : 'badge-yellow'} mono">${escapeHtml(code)}</span>
-        <span>安全门禁拦截 — 需要人工显式确认</span>
+        <span>${escapeHtml(human.title)}</span>
       </div>
-      <div class="guardrail-msg">${escapeHtml(first.message || '')}</div>
-      ${first.hint ? `<div class="mono-micro">建议：${escapeHtml(first.hint)}</div>` : ''}
+      <div class="guardrail-msg">${escapeHtml(human.message)}</div>
+      ${human.hint ? `<div class="muted-text">${escapeHtml(human.hint)}</div>` : ''}
       ${extraHtml}
       ${
         checkboxId
           ? `
           <div class="guardrail-confirm">
-            <label class="checkbox-inline">
+            <label class="checkbox-inline" for="${checkboxId}">
               <input type="checkbox" id="${checkboxId}">
               <span>${escapeHtml(checkboxLabel)}</span>
             </label>
             <button class="btn btn-primary btn-sm" id="btn-guardrail-retry" disabled type="button">
-              确认并重新执行${dryRun ? ' Dry-Run' : ''}
+              确认并继续${dryRun ? '预览' : ''}
             </button>
           </div>
         `
           : ''
       }
+      <div class="guardrail-code-foot">参考码：${escapeHtml(human.code)}</div>
     </div>
   `;
   box.classList.remove('is-hidden');
@@ -3061,7 +3272,8 @@ function renderDeployGuardrail(env, kind, dryRun) {
       retryBtn.disabled = !chk.checked;
     });
     retryBtn.addEventListener('click', () => {
-      document.getElementById(flagToSync).checked = true;
+      const targetFlag = document.getElementById(flagToSync);
+      if (targetFlag) targetFlag.checked = true;
       runDeployOp(kind, dryRun, { bypassTakeoverGate: true });
     });
   }
@@ -3080,46 +3292,34 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
   const keptCopies = Array.isArray(report.kept_copies) ? report.kept_copies : [];
   const agentsChanges = Array.isArray(report.agents_md_changes) ? report.agents_md_changes : [];
 
-  subtitle.textContent = `${kind === 'compile' ? '编译部署' : '目录清理'} · ${
-    dry_run ? 'Dry-Run 预览（尚未写入磁盘）' : '已写入宿主目录'
-  } · 作用域 ${report.scope || state.deployScope}`;
+  subtitle.textContent = `${kind === 'compile' ? '同步变更' : '清理变更'} · ${
+    dry_run ? '当前仅为预览，尚未改动任何磁盘文件' : '已完成写入'
+  }`;
 
   const badges = [];
   badges.push(
     dry_run
-      ? '<span class="badge badge-yellow">DRY-RUN 预览</span>'
-      : '<span class="badge badge-green">已应用 APPLIED</span>',
+      ? '<span class="badge badge-yellow">预览模式</span>'
+      : '<span class="badge badge-green">已应用</span>',
   );
   if (takeoverRemoved.length > 0) {
-    badges.push(`<span class="badge badge-yellow">TAKEOVER 清理 ${takeoverRemoved.length} 项</span>`);
-  }
-  if (report.snapshot_id) {
-    badges.push(`<span class="badge badge-neutral mono">${escapeHtml(report.snapshot_id)}</span>`);
-  }
-  if (report.lockfile_updated) {
-    badges.push('<span class="badge badge-blue">skillscene.lock 已更新</span>');
+    badges.push(`<span class="badge badge-yellow">接管清理 ${takeoverRemoved.length} 项</span>`);
   }
   badgesEl.innerHTML = badges.join('');
 
   let html = '';
-
   if (warnings.length > 0) {
     html += warnings
       .map((w) => `<div class="notice-box notice-box--warn">${escapeHtml(w)}</div>`)
       .join('');
   }
 
-  // Group actions by tier
-  const tier0Actions = actions.filter((a) => String(a.tier).toLowerCase() === 'tier0');
-  const stubActions = actions.filter((a) => {
+  const alwaysOnActions = actions.filter((a) => String(a.tier).toLowerCase() === 'tier0');
+  const standaloneActions = actions.filter((a) => {
     const t = String(a.tier).toLowerCase();
     return t === 'tier0_stub' || t === 'tier0-stub' || t === 'stub';
   });
-  const tier1Actions = actions.filter((a) => String(a.tier).toLowerCase() === 'tier1');
-  const otherActions = actions.filter((a) => {
-    const t = String(a.tier).toLowerCase();
-    return !['tier0', 'tier0_stub', 'tier0-stub', 'stub', 'tier1'].includes(t);
-  });
+  const sceneActions = actions.filter((a) => String(a.tier).toLowerCase() === 'tier1');
 
   const renderGroup = (title, badgeHtml, rows) => {
     if (rows.length === 0) return '';
@@ -3130,23 +3330,23 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
             <strong>${escapeHtml(title)}</strong>
             ${badgeHtml}
           </div>
-          <span class="mono-micro">${rows.length} 项</span>
+          <span class="mono-meta tabular">${rows.length} 项</span>
         </div>
         <div>
           ${rows
             .map((r) => {
-              const tools = Array.isArray(r.owner_tools) && r.owner_tools.length > 0
-                ? r.owner_tools.join(', ')
-                : r.primary_tool || '';
+              const tools =
+                Array.isArray(r.owner_tools) && r.owner_tools.length > 0
+                  ? r.owner_tools.map(humanizeToolName).join('、')
+                  : humanizeToolName(r.primary_tool);
               return `
                 <div class="diff-row">
                   <div>${renderActionBadge(r.action)}</div>
                   <div>
-                    <div class="mono" style="font-weight:600; color:var(--ink-primary);">${escapeHtml(r.artifact_name)}</div>
-                    <div class="mono-micro">${escapeHtml(tools)} · ${escapeHtml(r.sync_mode || '')}</div>
+                    <div style="font-weight:600; color:var(--ink-primary);">${escapeHtml(r.artifact_name)}</div>
+                    <div class="muted-text">${escapeHtml(tools)}</div>
                   </div>
                   <div class="diff-path" title="${escapeAttr(r.target_path)}">${escapeHtml(r.target_path)}</div>
-                  <div class="mono-micro" style="text-align:right;">${escapeHtml(shortSha(r.content_sha256))}</div>
                 </div>
               `;
             })
@@ -3156,21 +3356,20 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
     `;
   };
 
-  html += renderGroup('Tier 0 原生直挂', '<span class="badge badge-blue">Tier 0</span>', tier0Actions);
-  html += renderGroup('Tier 0-Stub 静默原生', '<span class="badge badge-yellow">Tier 0-Stub</span>', stubActions);
-  html += renderGroup('Tier 1 场景包', '<span class="badge badge-green">Tier 1</span>', tier1Actions);
-  html += renderGroup('其他产物', '<span class="badge badge-neutral">Other</span>', otherActions);
-  html += renderGroup('待移除 / 清理产物', '<span class="badge badge-red">Remove</span>', removed);
+  html += renderGroup('常驻开启的技能', '<span class="badge badge-blue">常驻</span>', alwaysOnActions);
+  html += renderGroup('独立运行的脚本技能', '<span class="badge badge-yellow">独立运行</span>', standaloneActions);
+  html += renderGroup('场景分组包', '<span class="badge badge-green">场景</span>', sceneActions);
+  html += renderGroup('待清理的旧受管文件', '<span class="badge badge-red">移除</span>', removed);
 
   if (takeoverRemoved.length > 0) {
     html += `
       <div class="diff-group">
         <div class="diff-group-head">
           <div class="inline-actions">
-            <strong>${dry_run ? 'Takeover 接管计划清理条目（非 SkillScene 资产）' : 'Takeover 接管已清理条目'}</strong>
-            <span class="badge badge-yellow">TAKEOVER</span>
+            <strong>${dry_run ? '接管模式计划清理的旧条目' : '接管模式已清理的旧条目'}</strong>
+            <span class="badge badge-yellow">接管迁移</span>
           </div>
-          <span class="mono-micro">${takeoverRemoved.length} 项</span>
+          <span class="mono-meta tabular">${takeoverRemoved.length} 项</span>
         </div>
         <div>
           ${takeoverRemoved
@@ -3178,29 +3377,27 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
               const kindStr = String(item.kind || 'file').toLowerCase();
               const kindBadge =
                 kindStr === 'symlink'
-                  ? '<span class="badge badge-yellow mono">SYMLINK</span>'
+                  ? '<span class="badge badge-yellow">快捷方式</span>'
                   : kindStr === 'directory'
-                    ? '<span class="badge badge-red mono">DIRECTORY</span>'
-                    : '<span class="badge badge-neutral mono">FILE</span>';
-              const roleBadge =
-                item.source_dir_role === 'additional_scan_dir'
-                  ? '<span class="badge badge-blue">附加扫描目录</span>'
-                  : '<span class="badge badge-neutral">主目录</span>';
+                    ? '<span class="badge badge-red">文件夹</span>'
+                    : '<span class="badge badge-neutral">文件</span>';
+              const roleText =
+                item.source_dir_role === 'additional_scan_dir' ? '公共共享目录' : '应用主目录';
               const targetLine = item.symlink_target
-                ? `<div class="takeover-meta-line">原链接目标：${escapeHtml(item.symlink_target)}</div>`
+                ? `<div class="takeover-meta-line">原指向：${escapeHtml(item.symlink_target)}</div>`
                 : '';
               const backupLine = item.backup_path
                 ? `<div class="takeover-meta-line">已备份至：${escapeHtml(item.backup_path)}</div>`
                 : dry_run && kindStr !== 'symlink'
-                  ? '<div class="takeover-meta-line">执行前将自动完整备份至 ~/.skillscene/kept-copies/takeover-...</div>'
+                  ? '<div class="takeover-meta-line">执行前将自动完整备份原文件夹</div>'
                   : '';
 
               return `
                 <div class="takeover-diff-row">
                   <div>${kindBadge}</div>
                   <div>
-                    <div class="mono" style="font-weight:600; color:var(--ink-primary);">${escapeHtml(item.entry_name)}</div>
-                    <div style="margin-top:4px;">${roleBadge}</div>
+                    <div style="font-weight:600; color:var(--ink-primary);">${escapeHtml(item.entry_name)}</div>
+                    <div class="muted-text">${roleText}</div>
                   </div>
                   <div class="takeover-detail-stack">
                     <div class="diff-path" title="${escapeAttr(item.path)}">${escapeHtml(item.path)}</div>
@@ -3216,27 +3413,18 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
     `;
   }
 
-  html += renderGroup('共享目录引用计数保留', '<span class="badge badge-yellow">Retained</span>', retained);
+  html += renderGroup('因其他工具仍在使用而保留', '<span class="badge badge-yellow">保留</span>', retained);
 
   if (agentsChanges.length > 0) {
     html += `
       <div class="notice-box">
-        <strong>AGENTS.md 托管块：</strong>
+        <strong>项目指引文件更新：</strong>
         ${agentsChanges
           .map(
             (c) =>
-              `${escapeHtml(c.rel_path || c.file_path || c.path || 'AGENTS.md')} (${escapeHtml(c.status || c.action || 'updated')})`,
+              `${escapeHtml(c.rel_path || c.file_path || c.path || 'AGENTS.md')} (${escapeHtml(c.status || c.action || '已更新')})`,
           )
           .join('；')}
-      </div>
-    `;
-  }
-
-  if (report.git_exclude) {
-    html += `
-      <div class="notice-box">
-        <strong>.git/info/exclude 同步：</strong>
-        ${escapeHtml(report.git_exclude.exclude_file || '')}（${report.git_exclude.entries?.length ?? 0} 条规则）
       </div>
     `;
   }
@@ -3244,14 +3432,14 @@ function renderDeployDiff({ kind, dry_run, report, env }) {
   if (keptCopies.length > 0) {
     html += `
       <div class="notice-box notice-box--ok">
-        <strong>已安全备份原冲突目录 (${keptCopies.length})：</strong>
+        <strong>已自动备份原有文件（${keptCopies.length} 份）：</strong>
         ${keptCopies.map((k) => escapeHtml(k.backup_path)).join('；')}
       </div>
     `;
   }
 
   if (!html) {
-    html = '<div class="empty-inline">目标宿主目录已完全同步，无文件需要变更。</div>';
+    html = '<div class="empty-inline">所有已选 AI 工具均已是最新状态，无需变更。</div>';
   }
 
   bodyEl.innerHTML = html;
@@ -3269,7 +3457,7 @@ async function loadSnapshots() {
     state.snapshots = items;
 
     if (items.length === 0) {
-      listEl.innerHTML = '<div class="empty-inline">暂无历史快照。首次修改配置或编译时将自动生成。</div>';
+      listEl.innerHTML = '<div class="empty-inline">暂无历史快照。修改配置或执行同步时会自动生成。</div>';
       return;
     }
 
@@ -3279,28 +3467,24 @@ async function loadSnapshots() {
         <div class="snapshot-row">
           <div>
             <div class="inline-actions">
-              <span class="snapshot-id">${escapeHtml(snap.id)}</span>
-              ${idx === 0 ? '<span class="badge badge-blue">最新</span>' : ''}
-              <span class="badge badge-neutral">${escapeHtml(snap.scope || 'all')}</span>
-              <span class="badge badge-neutral mono">${escapeHtml(snap.reason || 'snapshot')}</span>
+              <span class="snapshot-title">${escapeHtml(humanizeReason(snap.reason))}</span>
+              ${idx === 0 ? '<span class="badge badge-blue">最近一次</span>' : ''}
+              <span class="badge badge-neutral">${snap.scope === 'project' ? '当前项目' : snap.scope === 'global' ? '全局' : '全部'}</span>
             </div>
-            <div class="snapshot-meta">
-              <span>${escapeHtml(formatTime(snap.created_at))}</span>
-              <span>· 部署记录 ${snap.deployment_count ?? 0} 条</span>
-              <span>· 冲突备份 ${snap.kept_copy_count ?? 0} 份</span>
-              ${snap.project_root ? `<span class="mono">· ${escapeHtml(snap.project_root)}</span>` : ''}
+            <div class="snapshot-meta tabular">
+              <span>${escapeHtml(formatDateCn(snap.created_at))}</span>
+              <span>· 同步记录 ${snap.deployment_count ?? 0} 条</span>
+              ${snap.kept_copy_count > 0 ? `<span>· 含原文件备份 ${snap.kept_copy_count} 份</span>` : ''}
             </div>
           </div>
-          <button class="btn btn-secondary btn-sm" data-undo-snap="${escapeAttr(snap.id)}" type="button">回滚此快照</button>
+          <button class="btn btn-secondary btn-sm" data-undo-snap="${escapeAttr(snap.id)}" type="button">恢复到此版本</button>
         </div>
       `,
       )
       .join('');
 
     listEl.querySelectorAll('[data-undo-snap]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        openUndoConfirmModal(btn.getAttribute('data-undo-snap'));
-      });
+      btn.addEventListener('click', () => openUndoConfirmModal(btn.getAttribute('data-undo-snap')));
     });
   } catch (err) {
     listEl.innerHTML = `<div class="notice-box notice-box--err">${escapeHtml(err.message)}</div>`;
@@ -3308,31 +3492,36 @@ async function loadSnapshots() {
 }
 
 function openUndoConfirmModal(snapshotId = null) {
-  const targetLabel = snapshotId || (state.snapshots[0]?.id ? `最新快照 (${state.snapshots[0].id})` : '最新可用快照');
+  const snap = snapshotId
+    ? state.snapshots.find((s) => s.id === snapshotId)
+    : state.snapshots[0];
+  const label = snap
+    ? `${humanizeReason(snap.reason)}（${formatDateCn(snap.created_at)}）`
+    : '最近一次可用快照';
+
   openModal({
-    eyebrow: 'SNAPSHOT RESTORE',
-    title: '确认回滚配置快照',
+    title: '确认恢复到历史快照？',
     bodyHtml: `
       <div class="form-stack">
         <div class="notice-box notice-box--warn">
-          即将恢复快照 <strong class="mono">${escapeHtml(targetLabel)}</strong> 中的声明式配置文件（<code class="inline-code">scenes.yaml</code> / <code class="inline-code">.skillscene.yaml</code>）与部署元数据，并自动重新编译同步宿主目录。
+          将恢复 <strong>${escapeHtml(label)}</strong> 中的全部技能与场景配置，并自动重新同步到已启用的 AI 工具。
         </div>
         <div id="undo-guardrail-box"></div>
-        <div class="form-stack" style="gap:8px;">
-          <label class="checkbox-inline">
+        <div class="delete-options-box">
+          <label class="checkbox-inline" for="undo-flag-shared">
             <input type="checkbox" id="undo-flag-shared">
-            <span>允许回滚变更跨工具共享目录（如 <code class="inline-code">.agents/skills</code>，<code class="inline-code">--shared</code>）</span>
+            <span>允许更新多个工具共用的技能目录</span>
           </label>
-          <label class="checkbox-inline">
+          <label class="checkbox-inline" for="undo-flag-force">
             <input type="checkbox" id="undo-flag-force">
-            <span>允许覆盖冲突目标并备份至 <code class="inline-code">kept-copies/</code>（<code class="inline-code">--force</code>）</span>
+            <span>允许覆盖同名冲突文件（先自动备份原文件）</span>
           </label>
         </div>
       </div>
     `,
     footerHtml: `
       <button class="btn btn-secondary" data-modal-close type="button">取消</button>
-      <button class="btn btn-primary" id="btn-confirm-undo" type="button">确认回滚</button>
+      <button class="btn btn-primary" id="btn-confirm-undo" type="button">确认恢复</button>
     `,
     onOpen: () => {
       const btn = document.getElementById('btn-confirm-undo');
@@ -3342,7 +3531,7 @@ function openUndoConfirmModal(snapshotId = null) {
 
       btn?.addEventListener('click', async () => {
         btn.disabled = true;
-        btn.textContent = '回滚中…';
+        btn.textContent = '正在恢复…';
         guardrailEl.innerHTML = '';
 
         try {
@@ -3359,81 +3548,45 @@ function openUndoConfirmModal(snapshotId = null) {
           });
 
           if (!env.ok) {
-            const first = env.errors[0] || { code: 'E_INTERNAL', message: '快照回滚失败' };
-            const code = first.code || 'E_INTERNAL';
-            const details = first.details || {};
+            const first = env.errors[0] || { code: 'E_INTERNAL', message: '恢复失败' };
+            const human = humanizeError(first);
+            const affected = Array.isArray(first.details?.affected_tools)
+              ? first.details.affected_tools
+              : [];
 
-            if (code === 'E_SHARED_DIR_IMPACT') {
-              const affected = Array.isArray(details.affected_tools) ? details.affected_tools : [];
-              guardrailEl.innerHTML = `
-                <div class="guardrail-card">
-                  <div class="guardrail-title">
-                    <span class="badge badge-yellow mono">${escapeHtml(code)}</span>
-                    <span>回滚重编译涉及共享目录：${escapeHtml(details.shared_dir || '.agents/skills')}</span>
-                  </div>
-                  <div class="guardrail-msg">${escapeHtml(first.message || '')}</div>
-                  ${
-                    affected.length
-                      ? `<div class="pill-group" style="margin-top:6px;">${affected.map((t) => `<span class="badge badge-yellow mono">${escapeHtml(t)}</span>`).join('')}</div>`
-                      : ''
-                  }
-                  <div class="mono-micro" style="margin-top:8px;">请勾选下方 <strong>--shared</strong> 后点击“确认回滚”原地重试。</div>
-                </div>
-              `;
-              sharedChk?.focus();
-            } else if (code === 'E_TARGET_CONFLICT') {
-              guardrailEl.innerHTML = `
-                <div class="guardrail-card guardrail-card--danger">
-                  <div class="guardrail-title">
-                    <span class="badge badge-red mono">${escapeHtml(code)}</span>
-                    <span>回滚重编译检测到目标目录冲突</span>
-                  </div>
-                  <div class="guardrail-msg">${escapeHtml(first.message || '')}</div>
-                  ${first.hint ? `<div class="mono-micro">${escapeHtml(first.hint)}</div>` : ''}
-                  <div class="mono-micro" style="margin-top:8px;">请勾选下方 <strong>--force</strong>（自动备份原目录到 kept-copies）后重试。</div>
-                </div>
-              `;
-              forceChk?.focus();
-            } else {
-              guardrailEl.innerHTML = `
-                <div class="notice-box notice-box--err">
-                  <strong>${escapeHtml(code)}</strong>：${escapeHtml(first.message || '回滚失败')}
-                  ${first.hint ? `<div style="margin-top:4px;">建议：${escapeHtml(first.hint)}</div>` : ''}
-                </div>
-              `;
-            }
-
+            guardrailEl.innerHTML = `
+              <div class="guardrail-card ${human.code === 'E_SHARED_DIR_IMPACT' ? '' : 'guardrail-card--danger'}">
+                <div class="guardrail-title"><span>${escapeHtml(human.title)}</span></div>
+                <div class="guardrail-msg">${escapeHtml(human.message)}</div>
+                ${
+                  affected.length
+                    ? `<div class="pill-group" style="margin-top:6px;">${affected
+                        .map((t) => `<span class="badge badge-yellow">${escapeHtml(humanizeToolName(t))}</span>`)
+                        .join('')}</div>`
+                    : ''
+                }
+                <div class="muted-text" style="margin-top:6px;">${escapeHtml(human.hint)}</div>
+                <div class="guardrail-code-foot">参考码：${escapeHtml(human.code)}</div>
+              </div>
+            `;
+            if (human.code === 'E_SHARED_DIR_IMPACT') sharedChk?.focus();
+            if (human.code === 'E_TARGET_CONFLICT') forceChk?.focus();
             btn.disabled = false;
-            btn.textContent = '确认回滚';
+            btn.textContent = '确认恢复';
             return;
           }
 
-          const res = env.data || {};
           closeModal();
-          const detailMsg = res.compile_report
-            ? '已恢复配置并完成宿主目录重新同步。'
-            : res.needs_recompile
-              ? '请点击 Dry-Run 预览并重新编译以同步宿主磁盘。'
-              : '';
-          showToast(
-            `已回滚至快照 ${res.snapshot_id || targetLabel}`,
-            detailMsg,
-            'ok',
-            6000,
-          );
-          surfaceEnvelopeWarnings(env);
-          await Promise.all([loadConfig(), loadSnapshots(), fetchLibraryData()]);
-          if (state.activeView === 'deploy') {
-            renderDeployControls();
-          } else if (state.activeView === 'scenes') {
-            renderScenesView();
-          } else if (state.activeView === 'overview') {
-            loadOverview();
-          }
+          showToast('已恢复到所选快照', '配置与 AI 工具目录均已同步还原。', 'ok', 5500);
+          await Promise.all([loadConfig(), loadSnapshots(), fetchLibraryData(), refreshSyncStatus()]);
+          if (state.activeView === 'sync') renderDeployControls();
+          else if (state.activeView === 'library') renderLibrary();
+          else if (state.activeView === 'scenes') renderScenesView();
+          else if (state.activeView === 'health') loadHealthView();
         } catch (err) {
           btn.disabled = false;
-          btn.textContent = '确认回滚';
-          handleApiError(err, '快照回滚失败');
+          btn.textContent = '确认恢复';
+          handleApiError(err, '恢复快照失败');
         }
       });
     },
@@ -3441,38 +3594,453 @@ function openUndoConfirmModal(snapshotId = null) {
 }
 
 // ============================================================================
-// VIEW 5: TIER 2 SEARCH PLAYGROUND
+// VIEW 4: HEALTH, DIAGNOSTICS & ON-DEMAND SEARCH SIMULATOR
 // ============================================================================
 
-async function prepareSearchView() {
-  if (!state.config) {
-    await loadConfig();
-  }
-  const sceneSelect = document.getElementById('tier2-scene-filter');
-  const currentVal = sceneSelect.value;
-  const scenes = state.config?.global?.scenes || {};
-  sceneSelect.innerHTML =
-    '<option value="">全库检索（Tier 2 检索池 + 全库）</option>' +
-    Object.keys(scenes)
-      .map((sid) => `<option value="${escapeAttr(sid)}">仅限场景：scene-${escapeHtml(sid)}</option>`)
-      .join('');
-  sceneSelect.value = scenes[currentVal] ? currentVal : '';
-
-  if (!state.searchHasRun) {
-    runTier2Search();
+async function loadHealthView() {
+  try {
+    const [ovEnv] = await Promise.all([
+      api(`/api/overview?scope=${encodeURIComponent(state.healthScope)}`),
+      state.config ? Promise.resolve() : loadConfig(),
+      fetchLibraryData(),
+    ]);
+    state.overview = ovEnv.data || {};
+    updateSidebarChrome();
+    renderHealthView();
+    populateSearchSceneSelect();
+  } catch (err) {
+    handleApiError(err, '加载诊断数据失败');
   }
 }
 
-async function runTier2Search() {
-  const q = document.getElementById('tier2-query-input').value.trim();
-  const scene = document.getElementById('tier2-scene-filter').value;
-  const limit = Number(document.getElementById('tier2-limit-select').value) || 10;
+function progressToneClass(pct) {
+  if (pct >= 100) return 'progress-fill--danger';
+  if (pct >= 75) return 'progress-fill--warn';
+  return 'progress-fill--ok';
+}
 
-  state.searchQuery = q;
-  state.searchScene = scene;
-  state.searchLimit = limit;
+function renderHealthView() {
+  const ov = state.overview || {};
+  const counts = ov.counts || {
+    library_total: state.library.length,
+    tier0_count: 0,
+    tier0_stub_count: 0,
+    tier1_scene_count: 0,
+    tier2_pool_count: 0,
+  };
+
+  document.getElementById('kpi-library').textContent = String(counts.library_total);
+  document.getElementById('kpi-always-on').textContent = String(counts.tier0_count);
+  document.getElementById('kpi-scenes').textContent = String(counts.tier1_scene_count);
+  document.getElementById('kpi-stashed').textContent = String(counts.tier2_pool_count);
+  const subEl = document.getElementById('kpi-scenes-sub');
+  if (subEl) {
+    subEl.textContent =
+      counts.tier0_stub_count > 0
+        ? `含 ${counts.tier0_stub_count} 个独立运行脚本技能`
+        : '按工作流聚合打包';
+  }
+
+  renderHealthBudgets(ov.host_budgets || [], counts);
+  renderHealthDoctor(ov.doctor, counts.library_total);
+  renderHealthAudit(ov.audit);
+}
+
+function renderHealthBudgets(budgets, counts) {
+  const container = document.getElementById('health-budgets');
+  if (!budgets || budgets.length === 0) {
+    container.innerHTML =
+      '<div class="bento-card" style="grid-column:1 / -1;"><div class="empty-inline">添加并启用技能后，这里会实时显示各 AI 工具的上下文占用情况。</div></div>';
+    return;
+  }
+
+  container.innerHTML = budgets
+    .map((hb) => {
+      const tool = hb.tool || '';
+      const pct = Number(hb.utilization_pct) || 0;
+      const isCodex = tool === 'codex';
+      const isClaude = tool === 'claude-code';
+      const isAntigravity = tool === 'antigravity';
+
+      let budgetTitle = '提示词空间占用';
+      let metricText = '';
+      let displayPct = pct;
+      const subRows = [];
+
+      if (isClaude) {
+        budgetTitle = 'Claude Code 技能清单占比';
+        metricText = `${(hb.description_chars ?? 0).toLocaleString()} / ${(hb.reference_budget ?? 16000).toLocaleString()} 字 (${pct.toFixed(1)}%)`;
+        subRows.push(`
+          <div class="budget-sub-row">
+            <span>单个技能描述上限</span>
+            <span class="mono tabular">1,536 字</span>
+          </div>
+        `);
+      } else if (isCodex) {
+        budgetTitle = 'Codex 技能目录总容量';
+        metricText = `${(hb.description_bytes ?? 0).toLocaleString()} / ${(hb.reference_budget ?? 8000).toLocaleString()} B (${pct.toFixed(1)}%)`;
+        const over256 = hb.codex_over_256b_count ?? 0;
+        subRows.push(`
+          <div class="budget-sub-row">
+            <span>描述略长可能被截断的条目</span>
+            <span class="badge ${over256 > 0 ? 'badge-yellow' : 'badge-green'} tabular">${over256} 项</span>
+          </div>
+        `);
+        const totalNative = (hb.tier0_count ?? 0) + (hb.tier0_stub_count ?? counts.tier0_stub_count ?? 0);
+        const warnLimit = hb.max_stub_entries_warn ?? 15;
+        const exceeded = Boolean(hb.stub_noise_exceeded) || totalNative > warnLimit;
+        subRows.push(`
+          <div class="budget-sub-row">
+            <span>常驻与独立脚本总条数</span>
+            <span class="badge ${exceeded ? 'badge-yellow' : 'badge-neutral'} tabular">${totalNative} / ${warnLimit} 建议上限</span>
+          </div>
+        `);
+      } else if (isAntigravity) {
+        const estTokens =
+          hb.antigravity_tokens_est ??
+          Math.ceil(((hb.description_chars ?? 0) + (hb.max_scene_body_bytes ?? 0)) / 4);
+        const tokenLimit = hb.antigravity_tokens_budget ?? 20000;
+        const tokenPct = tokenLimit ? Math.round((estTokens / tokenLimit) * 1000) / 10 : pct;
+        displayPct = tokenPct;
+        const maxBodyBytes = hb.max_scene_body_bytes ?? 0;
+        const maxBodyLimit = hb.max_scene_body_limit_bytes ?? 24000;
+        const bodyKb = (maxBodyBytes / 1000).toFixed(1);
+        const limitKb = Math.round(maxBodyLimit / 1000);
+        const bodyPct = maxBodyLimit ? Math.round((maxBodyBytes / maxBodyLimit) * 1000) / 10 : 0;
+
+        budgetTitle = 'Antigravity 估算上下文占用';
+        metricText = `约 ${estTokens.toLocaleString()} / 20,000 tokens (${tokenPct.toFixed(1)}%)`;
+        subRows.push(`
+          <div class="budget-sub-row">
+            <span>最大场景文档体积（上限 ${limitKb} KB）</span>
+            <span class="mono tabular ${bodyPct > 85 ? 'badge badge-yellow' : ''}">${bodyKb} KB / ${limitKb} KB</span>
+          </div>
+        `);
+      } else {
+        metricText = `${(hb.description_chars ?? 0).toLocaleString()} / ${(hb.reference_budget ?? 16000).toLocaleString()} 字 (${pct.toFixed(1)}%)`;
+      }
+
+      const barWidth = clamp(displayPct, 0, 100);
+      const statusBadge =
+        displayPct >= 100
+          ? '<span class="badge badge-red">超出建议</span>'
+          : displayPct >= 75
+            ? '<span class="badge badge-yellow">接近上限</span>'
+            : '<span class="badge badge-green">充裕</span>';
+
+      subRows.push(`
+        <div class="budget-sub-row">
+          <span>当前同步概览</span>
+          <span class="tabular">常驻 ${hb.tier0_count ?? 0} · 场景 ${hb.tier1_scene_count ?? 0} · 已同步 ${hb.deployed_count ?? 0}</span>
+        </div>
+      `);
+
+      const toolTitle = humanizeToolName(tool);
+      return `
+        <article class="budget-card">
+          <div class="budget-card-head">
+            <div class="budget-tool-name">${escapeHtml(toolTitle)}</div>
+            ${statusBadge}
+          </div>
+          <div>
+            <div class="budget-metric-row">
+              <span class="muted-text">${escapeHtml(budgetTitle)}</span>
+              <span class="mono tabular">${escapeHtml(metricText)}</span>
+            </div>
+            <div
+              class="progress-track"
+              style="margin-top:6px"
+              role="progressbar"
+              aria-label="${escapeAttr(toolTitle)} ${escapeAttr(budgetTitle)}"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="${Math.round(barWidth)}"
+            >
+              <div class="progress-fill ${progressToneClass(displayPct)}" style="width:${barWidth}%"></div>
+            </div>
+          </div>
+          <div class="budget-sub-metrics">${subRows.join('')}</div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+function resolveFindingAction(finding) {
+  const cat = String(finding.category || '').toLowerCase();
+  const subj = String(finding.subject || '');
+
+  if (cat === 'drift') {
+    return { label: '前往同步', run: () => switchView('sync', { autoPreview: true }) };
+  }
+  if (subj.startsWith('scene-')) {
+    const sid = subj.slice('scene-'.length);
+    return { label: '打开该场景', run: () => switchView('scenes', { sceneKey: makeSceneKey('global', sid) }) };
+  }
+  if (subj.includes('/')) {
+    const [sid, skillId] = subj.split('/');
+    if (cat === 'unreviewed_script_stub' && state.library.some((s) => s.id === skillId)) {
+      return { label: '查看并审阅', run: () => openSkillDrawer(skillId) };
+    }
+    if (collectAllScenes(state.config).some((s) => s.id === sid)) {
+      return { label: '打开该场景', run: () => switchView('scenes', { sceneKey: makeSceneKey('global', sid) }) };
+    }
+  }
+  if (state.library.some((s) => s.id === subj)) {
+    return { label: '查看技能', run: () => openSkillDrawer(subj) };
+  }
+  return null;
+}
+
+function renderHealthDoctor(doctor, libraryTotal) {
+  const pillsEl = document.getElementById('doctor-summary-pills');
+  const listEl = document.getElementById('health-doctor-list');
+
+  if (!doctor) {
+    pillsEl.innerHTML = '';
+    listEl.innerHTML = '<div class="empty-inline">暂无体检数据。</div>';
+    return;
+  }
+
+  const summary = doctor.summary || { errors: 0, warnings: 0, info: 0 };
+  pillsEl.innerHTML = `
+    <span class="badge ${summary.errors > 0 ? 'badge-red' : 'badge-neutral'} tabular">阻塞问题 ${summary.errors}</span>
+    <span class="badge ${summary.warnings > 0 ? 'badge-yellow' : 'badge-neutral'} tabular">优化建议 ${summary.warnings}</span>
+  `;
+
+  const findings = Array.isArray(doctor.findings) ? doctor.findings : [];
+
+  // Never flash false green "HEALTHY" on a brand-new empty library
+  if (libraryTotal === 0 && findings.length === 0) {
+    listEl.innerHTML = `
+      <div class="empty-inline">
+        当前还没有收纳任何技能。前往“我的技能”扫描或添加技能后，这里会自动执行健康体检。
+      </div>
+    `;
+    return;
+  }
+
+  if (findings.length === 0) {
+    listEl.innerHTML = `
+      <div class="doctor-healthy-banner">
+        <span>配置状态良好：无冲突、无超限、已与 AI 工具保持同步。</span>
+        <span class="badge badge-green">全部通过</span>
+      </div>
+    `;
+    return;
+  }
+
+  listEl.innerHTML = findings
+    .map((f, idx) => {
+      const sev = String(f.severity || 'info').toLowerCase();
+      const sevBadge =
+        sev === 'error'
+          ? '<span class="badge badge-red">需处理</span>'
+          : sev === 'warning'
+            ? '<span class="badge badge-yellow">建议优化</span>'
+            : '<span class="badge badge-blue">提示</span>';
+      const action = resolveFindingAction(f);
+      const actionHtml = action
+        ? `<button class="btn btn-secondary btn-xs" data-doctor-fix="${idx}" type="button">${escapeHtml(action.label)}</button>`
+        : '';
+
+      return `
+        <div class="doctor-row">
+          <div class="doctor-row-left">
+            <div>${sevBadge}</div>
+            <div class="doctor-main">
+              <div class="doctor-top">
+                <span class="doctor-subject">${escapeHtml(f.subject || '配置项')}</span>
+              </div>
+              <div class="doctor-msg">${escapeHtml(f.message || '')}</div>
+              ${f.hint ? `<div class="doctor-hint">处理建议：${escapeHtml(f.hint)}</div>` : ''}
+            </div>
+          </div>
+          ${actionHtml}
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('[data-doctor-fix]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-doctor-fix'));
+      const f = findings[idx];
+      const action = f ? resolveFindingAction(f) : null;
+      if (action) action.run();
+    });
+  });
+}
+
+function renderHealthAudit(audit) {
+  const t2Body = document.getElementById('audit-ondemand-body');
+  const t2Window = document.getElementById('audit-t2-window');
+  const stBody = document.getElementById('audit-static-body');
+  const driftBadge = document.getElementById('audit-drift-badge');
+
+  if (!audit) {
+    t2Body.innerHTML = '<div class="empty-inline">暂无使用统计。</div>';
+    stBody.innerHTML = '<div class="empty-inline">暂无静态清单。</div>';
+    return;
+  }
+
+  const t2 = audit.tier2_observed || {};
+  if (t2Window) t2Window.textContent = `近 ${t2.window_days ?? 30} 天`;
+
+  const loads = Array.isArray(t2.loads) ? t2.loads : [];
+  const candidates = Array.isArray(t2.promotion_candidates) ? t2.promotion_candidates : [];
+
+  let t2Html = `
+    <div class="audit-stat-strip">
+      <div class="audit-mini-stat">
+        <div class="audit-mini-val tabular">${t2.pool_total ?? 0}</div>
+        <div class="audit-mini-label">暂存技能数</div>
+      </div>
+      <div class="audit-mini-stat">
+        <div class="audit-mini-val tabular">${t2.active_count ?? 0}</div>
+        <div class="audit-mini-label">曾被按需读取</div>
+      </div>
+      <div class="audit-mini-stat">
+        <div class="audit-mini-val tabular">${t2.zero_load_count ?? 0}</div>
+        <div class="audit-mini-label">近期零调用</div>
+      </div>
+    </div>
+  `;
+
+  if (candidates.length > 0) {
+    t2Html += `
+      <div class="notice-box notice-box--ok">
+        <strong>高频按需技能（近期读取 3 次以上，可设为常驻）：</strong>
+        <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:6px;">
+          ${candidates
+            .map(
+              (c) => `
+              <button class="btn btn-secondary btn-xs" data-promote-candidate="${escapeAttr(c.skill_id)}" type="button">
+                ${escapeHtml(c.skill_id)} (${c.load_count}次) · 设为常驻
+              </button>
+            `,
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  if (loads.length === 0) {
+    t2Html += '<div class="empty-inline">近期还没有 AI 按需检索读取暂存技能的记录。</div>';
+  } else {
+    t2Html += `
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>技能</th>
+              <th>主文档读取</th>
+              <th>附带文件读取</th>
+              <th>最近使用</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${loads
+              .slice(0, 12)
+              .map(
+                (row) => `
+                <tr>
+                  <td class="mono">${escapeHtml(row.skill_id)}</td>
+                  <td class="mono tabular">${row.load_count ?? 0}</td>
+                  <td class="mono tabular">${row.resource_load_count ?? 0}</td>
+                  <td class="tabular muted-text">${escapeHtml(formatDateCn(row.last_loaded_at))}</td>
+                </tr>
+              `,
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+  t2Body.innerHTML = t2Html;
+
+  t2Body.querySelectorAll('[data-promote-candidate]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const skillId = btn.getAttribute('data-promote-candidate');
+      if (skillId) setSkillAlwaysOn(skillId, 'global');
+    });
+  });
+
+  const st = audit.tier0_tier1_static || {};
+  if (driftBadge) {
+    const dc = st.drift_count ?? 0;
+    driftBadge.textContent = dc > 0 ? `待同步 ${dc}` : '已全部同步';
+    driftBadge.className = `badge ${dc > 0 ? 'badge-yellow' : 'badge-green'} tabular`;
+  }
+
+  const items = Array.isArray(st.items) ? st.items : [];
+  if (items.length === 0) {
+    stBody.innerHTML = '<div class="empty-inline">当前还没有常驻开启或场景分组的技能。</div>';
+  } else {
+    stBody.innerHTML = `
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>状态</th>
+              <th>名称</th>
+              <th>描述体积</th>
+              <th>已同步到</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${items
+              .map((item) => {
+                const t = String(item.tier || '').toLowerCase();
+                const labelBadge =
+                  t === 'tier0'
+                    ? '<span class="badge badge-blue">常驻开启</span>'
+                    : t === 'tier0_stub'
+                      ? '<span class="badge badge-yellow">独立脚本</span>'
+                      : '<span class="badge badge-green">场景分组</span>';
+                const tools =
+                  Array.isArray(item.deployed_tools) && item.deployed_tools.length > 0
+                    ? item.deployed_tools.map(humanizeToolName).join('、')
+                    : '尚未同步';
+                return `
+                  <tr>
+                    <td>${labelBadge}</td>
+                    <td class="mono">${escapeHtml(item.id)}</td>
+                    <td class="mono tabular">${item.description_bytes ?? 0} B</td>
+                    <td class="muted-text">${escapeHtml(tools)}</td>
+                  </tr>
+                `;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+}
+
+// ---- Collapsible AI On-Demand Search Simulator inside Health ----
+function populateSearchSceneSelect() {
+  const selectEl = document.getElementById('ondemand-scene-filter');
+  if (!selectEl) return;
+  const currentVal = selectEl.value;
+  const gScenes = state.config?.global?.scenes || {};
+  selectEl.innerHTML =
+    '<option value="">在全部技能中检索</option>' +
+    Object.keys(gScenes)
+      .map((sid) => `<option value="${escapeAttr(sid)}">仅限场景：${escapeHtml(sid)}</option>`)
+      .join('');
+  selectEl.value = gScenes[currentVal] ? currentVal : '';
+}
+
+async function runOnDemandSearch() {
+  const q = document.getElementById('ondemand-query-input').value.trim();
+  const scene = document.getElementById('ondemand-scene-filter').value;
+  const limit = Number(document.getElementById('ondemand-limit-select').value) || 10;
+
   state.searchHasRun = true;
-
   const metaEl = document.getElementById('search-hits-meta');
   const listEl = document.getElementById('search-hits-list');
   metaEl.textContent = '检索中…';
@@ -3490,41 +4058,29 @@ async function runTier2Search() {
         ? env.data.hits
         : [];
     state.searchHits = hits;
-
-    metaEl.textContent = `命中 ${hits.length} 条`;
+    metaEl.textContent = `找到 ${hits.length} 项`;
 
     if (hits.length === 0) {
-      listEl.innerHTML = `
-        <div class="empty-inline">
-          未命中与 “${escapeHtml(q || '空查询')}” 相关的技能。请尝试其他中英文关键词或清除场景限定。
-        </div>
-      `;
+      listEl.innerHTML = `<div class="empty-inline">没有匹配到与“${escapeHtml(q || '空查询')}”相关的技能。</div>`;
       return;
     }
 
     listEl.innerHTML = hits
       .map((hit) => {
-        const selectedClass = hit.id === state.selectedHitId ? 'is-selected' : '';
-        const sourceBadge =
-          hit.match_source === 'fts5'
-            ? '<span class="badge badge-blue">FTS5 BM25</span>'
-            : hit.match_source === 'like'
-              ? '<span class="badge badge-yellow">中文 / 子串召回</span>'
-              : '<span class="badge badge-neutral">浏览</span>';
-        const scoreText = typeof hit.score === 'number' && hit.score > 0 ? hit.score.toFixed(2) : '—';
-
+        const selected = hit.id === state.selectedHitId ? 'is-selected' : '';
         return `
-          <button class="hit-card ${selectedClass}" data-hit-id="${escapeAttr(hit.id)}" type="button">
+          <button class="hit-card ${selected}" data-hit-id="${escapeAttr(hit.id)}" type="button">
             <div class="hit-top">
               <span class="hit-title">${escapeHtml(hit.name || hit.id)}</span>
-              <span class="mono-micro">score ${escapeHtml(scoreText)}</span>
+              ${
+                typeof hit.score === 'number' && hit.score > 0
+                  ? `<span class="mono-meta tabular">相关度 ${hit.score.toFixed(1)}</span>`
+                  : ''
+              }
             </div>
-            <div class="mono-micro" style="margin-top:2px;">${escapeHtml(hit.id)}</div>
             <p class="hit-summary">${escapeHtml(hit.summary || '暂无摘要')}</p>
             <div class="pill-group">
-              ${sourceBadge}
-              ${renderCapabilityBadges(hit)}
-              ${(hit.scenes || []).map((s) => `<span class="badge badge-green">scene-${escapeHtml(s)}</span>`).join('')}
+              ${(hit.scenes || []).map((s) => `<span class="badge badge-green">场景：${escapeHtml(s)}</span>`).join('')}
             </div>
           </button>
         `;
@@ -3532,10 +4088,7 @@ async function runTier2Search() {
       .join('');
 
     listEl.querySelectorAll('[data-hit-id]').forEach((card) => {
-      card.addEventListener('click', () => {
-        const id = card.getAttribute('data-hit-id');
-        if (id) loadTier2Skill(id);
-      });
+      card.addEventListener('click', () => loadOnDemandSkill(card.getAttribute('data-hit-id')));
     });
   } catch (err) {
     metaEl.textContent = '检索失败';
@@ -3543,7 +4096,7 @@ async function runTier2Search() {
   }
 }
 
-async function loadTier2Skill(skillId) {
+async function loadOnDemandSkill(skillId) {
   state.selectedHitId = skillId;
   state.activeResourcePath = null;
   state.loadedResource = null;
@@ -3556,12 +4109,11 @@ async function loadTier2Skill(skillId) {
   const contentEl = document.getElementById('search-inspector-content');
   emptyEl.classList.add('is-hidden');
   contentEl.classList.remove('is-hidden');
-  contentEl.innerHTML = '<div class="empty-inline">正在执行按需 load…</div>';
+  contentEl.innerHTML = '<div class="empty-inline">正在加载完整内容…</div>';
 
   try {
     const env = await api(`/api/load/${encodeURIComponent(skillId)}`);
-    const loaded = env.data || {};
-    state.loadedSkill = loaded;
+    state.loadedSkill = env.data || {};
     renderLoadedSkillInspector();
   } catch (err) {
     contentEl.innerHTML = `<div class="notice-box notice-box--err">${escapeHtml(err.message)}</div>`;
@@ -3578,7 +4130,7 @@ function renderLoadedSkillInspector() {
 
   const displayedFilename = viewingResource
     ? state.loadedResource.resource_path || state.activeResourcePath
-    : `${sk.id}/SKILL.md (Tier 2 load 指令)`;
+    : `${sk.id} / 主说明文档`;
   const displayedText = viewingResource
     ? state.loadedResource.content || ''
     : sk.instructions || sk.body || '';
@@ -3589,55 +4141,29 @@ function renderLoadedSkillInspector() {
   contentEl.innerHTML = `
     <div class="card-header-row" style="margin-bottom:10px;">
       <div>
-        <div class="eyebrow">TIER 2 LOAD RESULT</div>
-        <h2 class="drawer-title" style="font-size:21px;">${escapeHtml(sk.name || sk.id)}</h2>
-        <div class="pill-group" style="margin-top:6px;">
-          <span class="mono-micro">${escapeHtml(sk.id)}</span>
-          ${renderCapabilityBadges(sk)}
-        </div>
+        <h3 class="card-title">${escapeHtml(sk.name || sk.id)}</h3>
+        <div class="mono-meta">${escapeHtml(sk.id)}</div>
       </div>
       <div class="inline-actions">
-        <button class="btn btn-secondary btn-sm" id="btn-copy-load-cmd" type="button">复制 CLI 命令</button>
-        <button class="btn btn-secondary btn-sm" id="btn-promote-from-search" type="button">提至 Tier 0</button>
+        <button class="btn btn-secondary btn-xs" id="btn-copy-skill-root" type="button">复制所在路径</button>
+        <button class="btn btn-secondary btn-xs" id="btn-promote-from-search" type="button">设为常驻</button>
       </div>
     </div>
 
-    <div class="skill-root-box">
-      <div style="min-width:0;">
-        <div class="mono-micro">SKILL_ROOT</div>
-        <div class="skill-root-val" title="${escapeAttr(sk.skill_root || '')}">${escapeHtml(sk.skill_root || '—')}</div>
-      </div>
-      <button class="btn btn-secondary btn-xs" id="btn-copy-skill-root" type="button">复制路径</button>
+    <div class="resource-chip-list">
+      <button class="resource-chip ${!viewingResource ? 'is-active' : ''}" data-search-res="" type="button">主说明文档</button>
+      ${resources
+        .map(
+          (r) =>
+            `<button class="resource-chip ${state.activeResourcePath === r ? 'is-active' : ''}" data-search-res="${escapeAttr(r)}" type="button">${escapeHtml(r)}</button>`,
+        )
+        .join('')}
     </div>
-
-    <div>
-      <div class="control-label">附带资源文件 (${resources.length}) — 点击按需安全读取</div>
-      <div class="resource-chip-list">
-        <button class="resource-chip ${!viewingResource ? 'is-active' : ''}" data-search-res="" type="button">完整 load 指令</button>
-        ${
-          resources.length > 0
-            ? resources
-                .map(
-                  (r) =>
-                    `<button class="resource-chip ${state.activeResourcePath === r ? 'is-active' : ''}" data-search-res="${escapeAttr(r)}" type="button">${escapeHtml(r)}</button>`,
-                )
-                .join('')
-            : '<span class="muted-text" style="font-size:12px;">该技能无额外附带资源</span>'
-        }
-      </div>
-    </div>
-
-    ${
-      viewingResource && state.loadedResource.canonical_path
-        ? `<div class="mono-micro" style="margin-bottom:8px;">Canonical Path: ${escapeHtml(state.loadedResource.canonical_path)}</div>`
-        : ''
-    }
 
     <div class="faux-window">
       <div class="faux-window-bar">
-        <span class="faux-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span class="mono-micro">${escapeHtml(displayedFilename)}</span>
-        <span class="mono-micro">${escapeHtml(formatBytes(displayedSize))}</span>
+        <span class="mono-meta">${escapeHtml(displayedFilename)}</span>
+        <span class="mono-meta tabular">${escapeHtml(formatBytes(displayedSize))}</span>
       </div>
       <pre class="code-viewer" id="search-inspector-code"></pre>
     </div>
@@ -3646,18 +4172,10 @@ function renderLoadedSkillInspector() {
   document.getElementById('search-inspector-code').textContent = displayedText;
 
   document.getElementById('btn-copy-skill-root')?.addEventListener('click', () => {
-    copyToClipboard(sk.skill_root || '', '已复制 SKILL_ROOT 绝对路径');
+    copyToClipboard(sk.skill_root || '', '已复制技能本地路径');
   });
-
-  document.getElementById('btn-copy-load-cmd')?.addEventListener('click', () => {
-    const cmd = viewingResource
-      ? `skillscene load ${sk.id} --resource ${state.activeResourcePath}`
-      : `skillscene load ${sk.id}`;
-    copyToClipboard(cmd, '已复制 CLI 命令');
-  });
-
   document.getElementById('btn-promote-from-search')?.addEventListener('click', () => {
-    promoteSkillToTier0(sk.id, 'global');
+    setSkillAlwaysOn(sk.id, 'global');
   });
 
   contentEl.querySelectorAll('[data-search-res]').forEach((chip) => {
@@ -3669,26 +4187,20 @@ function renderLoadedSkillInspector() {
         renderLoadedSkillInspector();
         return;
       }
-      await loadTier2Resource(sk.id, resPath);
+      const codeEl = document.getElementById('search-inspector-code');
+      if (codeEl) codeEl.textContent = `正在读取 ${resPath}…`;
+      try {
+        const resEnv = await api(
+          `/api/load/${encodeURIComponent(sk.id)}?resource=${encodeURIComponent(resPath)}`,
+        );
+        state.activeResourcePath = resPath;
+        state.loadedResource = resEnv.data || {};
+        renderLoadedSkillInspector();
+      } catch (err) {
+        handleApiError(err, `读取文件 ${resPath} 失败`);
+      }
     });
   });
-}
-
-async function loadTier2Resource(skillId, resourcePath) {
-  const codeEl = document.getElementById('search-inspector-code');
-  if (codeEl) codeEl.textContent = `正在安全读取 ${resourcePath} …`;
-
-  try {
-    const env = await api(
-      `/api/load/${encodeURIComponent(skillId)}?resource=${encodeURIComponent(resourcePath)}`,
-    );
-    state.activeResourcePath = resourcePath;
-    state.loadedResource = env.data || {};
-    renderLoadedSkillInspector();
-  } catch (err) {
-    handleApiError(err, `读取资源 ${resourcePath} 失败`);
-    if (codeEl) codeEl.textContent = `读取失败：${err.message}`;
-  }
 }
 
 // ============================================================================
@@ -3696,98 +4208,115 @@ async function loadTier2Resource(skillId, resourcePath) {
 // ============================================================================
 
 function bindEvents() {
-  // Sidebar nav
-  document.querySelectorAll('.nav-item').forEach((btn) => {
+  // Primary sidebar tablist clicks + Arrow/Home/End keyboard navigation
+  const navTabs = Array.from(document.querySelectorAll('#primary-nav .nav-item'));
+  navTabs.forEach((btn, idx) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
-  });
-
-  // Sidebar quick actions
-  document.getElementById('btn-quick-preview')?.addEventListener('click', () => {
-    switchView('deploy', { autoDryRun: true });
-  });
-
-  document.getElementById('btn-quick-undo')?.addEventListener('click', async () => {
-    await loadSnapshots();
-    openUndoConfirmModal(null);
-  });
-
-  // Overview scope tabs & refresh
-  document.querySelectorAll('#overview-scope-tabs .seg-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document
-        .querySelectorAll('#overview-scope-tabs .seg-btn')
-        .forEach((b) => b.classList.remove('is-active'));
-      btn.classList.add('is-active');
-      state.overviewScope = btn.dataset.scope || 'all';
-      loadOverview();
+    btn.addEventListener('keydown', (e) => {
+      let nextIdx = null;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowRight') nextIdx = (idx + 1) % navTabs.length;
+      else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') nextIdx = (idx - 1 + navTabs.length) % navTabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = navTabs.length - 1;
+      if (nextIdx !== null) {
+        e.preventDefault();
+        navTabs[nextIdx].focus();
+        switchView(navTabs[nextIdx].dataset.view);
+      }
     });
   });
-  document.getElementById('btn-refresh-overview')?.addEventListener('click', loadOverview);
 
-  // Library filters & actions
+  // Global Sync Banner & Auto-Sync toggles
+  writeAutoSyncPref(state.autoSync);
+  document.getElementById('toggle-auto-sync')?.addEventListener('change', (e) => {
+    writeAutoSyncPref(e.target.checked);
+  });
+  document.getElementById('sync-page-auto-toggle')?.addEventListener('change', (e) => {
+    writeAutoSyncPref(e.target.checked);
+  });
+  document.getElementById('btn-banner-preview')?.addEventListener('click', () => {
+    switchView('sync', { autoPreview: true });
+  });
+  document.getElementById('btn-banner-sync')?.addEventListener('click', () => {
+    runSafeQuickSync(false);
+  });
+
+  // Inline Help Popovers (hover, focus & click)
+  document.querySelectorAll('.help-tip-btn').forEach((btn) => {
+    btn.addEventListener('mouseenter', () => showHelpPopover(btn));
+    btn.addEventListener('mouseleave', hideHelpPopover);
+    btn.addEventListener('focus', () => showHelpPopover(btn));
+    btn.addEventListener('blur', hideHelpPopover);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const pop = document.getElementById('help-popover');
+      if (pop.classList.contains('is-hidden')) showHelpPopover(btn);
+      else hideHelpPopover();
+    });
+  });
+
+  // Library view controls
   document.getElementById('lib-search-input')?.addEventListener('input', (e) => {
     state.libSearch = e.target.value;
     renderLibrary();
   });
-
-  document.querySelectorAll('#lib-tier-filter .seg-btn').forEach((btn) => {
+  document.querySelectorAll('#lib-state-filter .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document
-        .querySelectorAll('#lib-tier-filter .seg-btn')
-        .forEach((b) => b.classList.remove('is-active'));
-      btn.classList.add('is-active');
-      state.libTierFilter = btn.dataset.tier || 'all';
+      state.libStateFilter = btn.dataset.state || 'all';
+      syncSegmentedActive('#lib-state-filter', 'data-state', state.libStateFilter);
       renderLibrary();
     });
   });
-
-  document.getElementById('lib-cap-filter')?.addEventListener('change', (e) => {
-    state.libCapFilter = e.target.value;
+  document.getElementById('lib-type-filter')?.addEventListener('change', (e) => {
+    state.libTypeFilter = e.target.value;
     renderLibrary();
   });
-
+  document.getElementById('btn-lib-reset-filters')?.addEventListener('click', resetLibraryFilters);
   document.getElementById('btn-refresh-library')?.addEventListener('click', loadLibrary);
   document.getElementById('btn-open-scan')?.addEventListener('click', openScanModal);
   document.getElementById('btn-open-add')?.addEventListener('click', openAddSkillModal);
 
-  // Scenes actions & live description counter
+  // Scenes view controls (prevent Enter form reload!)
+  document.getElementById('scene-meta-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveCurrentSceneMeta();
+  });
   document.getElementById('btn-open-create-scene')?.addEventListener('click', openCreateSceneModal);
+  document.getElementById('btn-empty-create-scene')?.addEventListener('click', openCreateSceneModal);
   document.getElementById('btn-save-scene')?.addEventListener('click', saveCurrentSceneMeta);
   document.getElementById('btn-delete-scene')?.addEventListener('click', () => {
-    if (state.selectedSceneId) openDeleteSceneModal(state.selectedSceneId);
+    const sc = findSelectedScene();
+    if (sc) openDeleteSceneModal(sc);
   });
   document.getElementById('btn-open-add-member')?.addEventListener('click', () => {
-    if (state.selectedSceneId) openAddMemberToSceneModal(state.selectedSceneId);
+    const sc = findSelectedScene();
+    if (sc) openAddMemberToSceneModal(sc);
   });
   document.getElementById('btn-refresh-preview')?.addEventListener('click', () => {
-    if (state.selectedSceneId) loadScenePreview(state.selectedSceneId);
+    if (state.selectedSceneKey) loadScenePreview(state.selectedSceneKey);
   });
   document.getElementById('btn-copy-preview')?.addEventListener('click', () => {
-    const text = document.getElementById('scene-preview-code')?.textContent || '';
-    copyToClipboard(text, '已复制编译预览 SKILL.md');
+    copyToClipboard(document.getElementById('scene-preview-code')?.textContent || '', '已复制场景文档内容');
   });
 
+  const markSceneDirty = () => setSceneDirty(true);
   document.getElementById('scene-desc-input')?.addEventListener('input', (e) => {
-    updateDescByteMeter(e.target.value, {
-      counter: document.getElementById('scene-desc-counter'),
-      dot: document.getElementById('scene-desc-dot'),
-      fill: document.getElementById('scene-desc-gauge-fill'),
-    });
+    updateSceneLengthStatus(e.target.value);
+    markSceneDirty();
   });
+  document.getElementById('scene-mode-select')?.addEventListener('change', markSceneDirty);
+  document.getElementById('scene-notfor-input')?.addEventListener('input', markSceneDirty);
 
-  // Deploy view controls
+  // Sync view controls
   document.querySelectorAll('#deploy-scope-tabs .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document
-        .querySelectorAll('#deploy-scope-tabs .seg-btn')
-        .forEach((b) => b.classList.remove('is-active'));
-      btn.classList.add('is-active');
+      if (btn.disabled) return;
       state.deployScope = btn.dataset.scope || 'all';
+      syncSegmentedActive('#deploy-scope-tabs', 'data-scope', state.deployScope);
       resetTakeoverConfirmation();
       renderDeployControls();
     });
   });
-
   document.getElementById('btn-toggle-all-targets')?.addEventListener('click', () => {
     if (state.deployTargets.size < TOP5_TOOLS.length) {
       state.deployTargets = new Set(TOP5_TOOLS.map((t) => t.key));
@@ -3797,41 +4326,53 @@ function bindEvents() {
     resetTakeoverConfirmation();
     renderDeployControls();
   });
-
   document.getElementById('flag-takeover')?.addEventListener('change', (e) => {
     state.deploy.takeover = Boolean(e.target.checked);
     resetTakeoverConfirmation();
   });
-
   document.getElementById('flag-takeover-confirm')?.addEventListener('change', (e) => {
     state.deploy.takeoverConfirmed = Boolean(e.target.checked);
   });
-
   document.getElementById('btn-save-strategy')?.addEventListener('click', saveProjectStrategy);
   document.getElementById('btn-compile-dryrun')?.addEventListener('click', () => runDeployOp('compile', true));
   document.getElementById('btn-compile-apply')?.addEventListener('click', () => runDeployOp('compile', false));
   document.getElementById('btn-clean-dryrun')?.addEventListener('click', () => runDeployOp('clean', true));
-  document.getElementById('btn-clean-apply')?.addEventListener('click', () => runDeployOp('clean', false));
+  document.getElementById('btn-clean-apply')?.addEventListener('click', openCleanConfirmModal);
   document.getElementById('btn-refresh-snapshots')?.addEventListener('click', loadSnapshots);
   document.getElementById('btn-undo-latest')?.addEventListener('click', () => openUndoConfirmModal(null));
 
-  // Search playground
+  // Health view controls
+  document.querySelectorAll('#health-scope-tabs .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      state.healthScope = btn.dataset.scope || 'all';
+      syncSegmentedActive('#health-scope-tabs', 'data-scope', state.healthScope);
+      loadHealthView();
+    });
+  });
+  document.getElementById('btn-refresh-health')?.addEventListener('click', loadHealthView);
+
+  // On-demand Search Simulator inside Health
+  document.getElementById('health-search-details')?.addEventListener('toggle', (e) => {
+    if (e.target.open && !state.searchHasRun) {
+      runOnDemandSearch();
+    }
+  });
   document.getElementById('search-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     window.clearTimeout(state.searchDebounceTimer);
-    runTier2Search();
+    runOnDemandSearch();
   });
-
-  document.getElementById('tier2-query-input')?.addEventListener('input', () => {
+  document.getElementById('ondemand-query-input')?.addEventListener('input', () => {
     window.clearTimeout(state.searchDebounceTimer);
-    state.searchDebounceTimer = window.setTimeout(runTier2Search, 240);
+    state.searchDebounceTimer = window.setTimeout(runOnDemandSearch, 240);
   });
-  document.getElementById('tier2-scene-filter')?.addEventListener('change', runTier2Search);
-  document.getElementById('tier2-limit-select')?.addEventListener('change', runTier2Search);
+  document.getElementById('ondemand-scene-filter')?.addEventListener('change', runOnDemandSearch);
+  document.getElementById('ondemand-limit-select')?.addEventListener('change', runOnDemandSearch);
 
-  // Modal & Drawer close handlers
-  document.getElementById('btn-close-drawer')?.addEventListener('click', closeDrawer);
-  document.getElementById('drawer-backdrop')?.addEventListener('click', closeDrawer);
+  // Drawer & Modal close controls
+  document.getElementById('btn-close-drawer')?.addEventListener('click', requestCloseDrawer);
+  document.getElementById('drawer-backdrop')?.addEventListener('click', requestCloseDrawer);
   document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
   document.getElementById('modal-backdrop')?.addEventListener('click', (e) => {
     if (e.target.id === 'modal-backdrop' || e.target.closest('[data-modal-close]')) {
@@ -3839,40 +4380,103 @@ function bindEvents() {
     }
   });
 
-  // Global keyboard shortcuts (1-5 views, / search, Escape close overlays)
+  // Dismiss overflow menus & help popover on outside click
+  document.addEventListener('click', (e) => {
+    if (state.openOverflowMenu && !state.openOverflowMenu.menu.contains(e.target)) {
+      closeOverflowMenu();
+    }
+    if (!e.target.closest('.help-tip-btn')) {
+      hideHelpPopover();
+    }
+  });
+
+  // Hash navigation (Back / Forward)
+  window.addEventListener('hashchange', () => {
+    const route = parseHashRoute();
+    if (route.view !== state.activeView || (route.view === 'scenes' && route.sceneParam !== state.selectedSceneKey)) {
+      switchView(route.view, { sceneKey: route.sceneParam, skipHash: true });
+    }
+  });
+
+  // Global keyboard handler: Focus Trap + Top-Most Escape + Guarded Single-Key Shortcuts
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeModal();
-      closeDrawer();
+    // 1. Focus Trap inside top-most active overlay
+    if (e.key === 'Tab' && state.overlayStack.length > 0) {
+      const top = state.overlayStack[state.overlayStack.length - 1];
+      const dialogEl =
+        top === 'modal'
+          ? document.getElementById('modal-dialog')
+          : document.getElementById('skill-drawer');
+      const focusables = getFocusableElements(dialogEl);
+      if (focusables.length > 0) {
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
       return;
     }
 
+    // 2. Escape closes ONLY the top-most layer
+    if (e.key === 'Escape') {
+      if (state.openOverflowMenu) {
+        closeOverflowMenu();
+        return;
+      }
+      const pop = document.getElementById('help-popover');
+      if (pop && !pop.classList.contains('is-hidden')) {
+        hideHelpPopover();
+        return;
+      }
+      const top = state.overlayStack[state.overlayStack.length - 1];
+      if (top === 'modal') {
+        closeModal();
+        return;
+      }
+      if (top === 'drawer') {
+        requestCloseDrawer();
+        return;
+      }
+      return;
+    }
+
+    // 3. Block single-key shortcuts when any modal/drawer is open or user is typing
+    if (state.overlayStack.length > 0) return;
     const tag = (document.activeElement?.tagName || '').toLowerCase();
     const editing = tag === 'input' || tag === 'textarea' || tag === 'select';
     if (editing || e.metaKey || e.ctrlKey || e.altKey) return;
 
-    if (e.key === '1') switchView('overview');
-    else if (e.key === '2') switchView('library');
-    else if (e.key === '3') switchView('scenes');
-    else if (e.key === '4') switchView('deploy');
-    else if (e.key === '5') switchView('search');
+    if (e.key === '1') switchView('library');
+    else if (e.key === '2') switchView('scenes');
+    else if (e.key === '3') switchView('sync');
+    else if (e.key === '4') switchView('health');
     else if (e.key === '/') {
       e.preventDefault();
-      if (state.activeView === 'library') {
-        document.getElementById('lib-search-input')?.focus();
-      } else if (state.activeView === 'search') {
-        document.getElementById('tier2-query-input')?.focus();
-      } else {
-        switchView('search');
-        window.setTimeout(() => document.getElementById('tier2-query-input')?.focus(), 50);
+      if (state.activeView !== 'library') {
+        switchView('library');
       }
+      window.setTimeout(() => document.getElementById('lib-search-input')?.focus(), 40);
     }
   });
 }
 
 async function init() {
   bindEvents();
-  await Promise.allSettled([loadConfig(), loadOverview()]);
+  const route = parseHashRoute();
+  await Promise.allSettled([loadConfig(), refreshSyncStatus()]);
+  // Fetch lightweight overview in background so sidebar health pill stays accurate
+  api('/api/overview?scope=all')
+    .then((env) => {
+      state.overview = env.data || {};
+      updateSidebarChrome();
+    })
+    .catch(() => {});
+  switchView(route.view, { sceneKey: route.sceneParam, skipHash: false });
 }
 
 if (document.readyState === 'loading') {
