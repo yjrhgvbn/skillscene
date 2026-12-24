@@ -35,9 +35,9 @@ use crate::schema::{
 };
 use crate::search::{find, load, sync_index};
 use crate::store::{
-    adopt_skill, generate_csrf_token, hash_directory, list_skills, list_snapshots, scan_tools,
-    set_skill_note, tool_roots_for_home, ListSkillsFilter, ProcessLock, SkillRecord,
-    SkillScenePaths, StateDb,
+    add_skills_batch, adopt_skill, generate_csrf_token, hash_directory, inspect_source,
+    list_skills, list_snapshots, scan_tools, set_skill_note, tool_roots_for_home, BatchAddOptions,
+    ListSkillsFilter, ProcessLock, SkillRecord, SkillScenePaths, StateDb,
 };
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
@@ -613,15 +613,20 @@ fn dispatch(
 
     // ---- JSON API Endpoints ----
     match (method, segments) {
-        // 1. Overview & Live Sync Status
+        // 1. Overview, Live Sync Status & System Helpers
         (Method::Get, ["api", "overview"]) => api_overview(ctx, query),
         (Method::Get, ["api", "sync-status"]) => api_sync_status(ctx),
+        (Method::Post, ["api", "system", "pick-folder"]) => api_system_pick_folder(request),
 
         // 2. Central Library
         (Method::Get, ["api", "library"]) => api_library_list(ctx),
         (Method::Post, ["api", "library", "scan"]) => {
             let out = handle_lib(ctx, LibCommand::Scan)?;
             Ok(HttpPayload::from_command_output(out))
+        }
+        (Method::Post, ["api", "library", "inspect-source"]) => {
+            let body: InspectSourceBody = read_json_body(request)?;
+            api_library_inspect_source(ctx, body)
         }
         (Method::Post, ["api", "library", "adopt"]) => {
             let body: AdoptBody = read_json_body(request)?;
@@ -649,11 +654,23 @@ fn dispatch(
                     subpath: clean_opt_string(body.subpath),
                     git_ref: clean_opt_string(body.git_ref),
                     overwrite: body.overwrite,
+                    batch: false,
                 },
             )?;
             Ok(HttpPayload::from_command_output(out))
         }
-        (Method::Get, ["api", "library", skill_id]) => api_library_detail(ctx, skill_id),
+        (Method::Post, ["api", "library", "add-batch"]) => {
+            let body: AddBatchBody = read_json_body(request)?;
+            api_library_add_batch(ctx, body)
+        }
+        (Method::Get, ["api", "library", skill_id])
+            if !matches!(
+                *skill_id,
+                "scan" | "adopt" | "adopt-batch" | "add" | "add-batch" | "inspect-source"
+            ) =>
+        {
+            api_library_detail(ctx, skill_id)
+        }
         (Method::Post, ["api", "library", skill_id, "trust"]) => {
             let body: TrustBody = read_json_body(request)?;
             api_library_trust(ctx, skill_id, body.trusted)
@@ -810,8 +827,14 @@ fn dispatch(
                 segments,
                 ["api", "overview"]
                     | ["api", "sync-status"]
+                    | ["api", "system", "pick-folder"]
                     | ["api", "library"]
+                    | ["api", "library", "scan"]
+                    | ["api", "library", "inspect-source"]
+                    | ["api", "library", "adopt"]
                     | ["api", "library", "adopt-batch"]
+                    | ["api", "library", "add"]
+                    | ["api", "library", "add-batch"]
                     | ["api", "config"]
                     | ["api", "tools"]
                     | ["api", "tools", "targets"]
@@ -894,6 +917,32 @@ struct AddSkillBody {
     git_ref: Option<String>,
     #[serde(default)]
     overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct InspectSourceBody {
+    source: String,
+    #[serde(default)]
+    subpath: Option<String>,
+    #[serde(default)]
+    git_ref: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct AddBatchBody {
+    source: String,
+    #[serde(default)]
+    subpaths: Vec<String>,
+    #[serde(default)]
+    git_ref: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default = "default_true_bool")]
+    skip_existing: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1058,6 +1107,7 @@ struct OverviewResponse {
     has_project: bool,
     home: String,
     version: String,
+    can_pick_folder: bool,
     counts: OverviewCounts,
     status: StatusReport,
     doctor: DoctorReport,
@@ -1201,6 +1251,7 @@ fn api_overview(ctx: &CliContext, query: &BTreeMap<String, String>) -> Result<Ht
         has_project,
         home: status.home.clone(),
         version: status.version.clone(),
+        can_pick_folder: cfg!(target_os = "macos"),
         counts: OverviewCounts {
             library_total: status.library_total,
             tier0_count,
@@ -1345,6 +1396,97 @@ fn api_sync_status(ctx: &CliContext) -> Result<HttpPayload> {
 struct BatchAdoptFailure {
     target: String,
     error: String,
+}
+
+fn api_system_pick_folder(request: &mut Request) -> Result<HttpPayload> {
+    let _: serde_json::Value = read_json_body(request)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose folder with prompt \"选择要导入的技能文件夹\")",
+            ])
+            .output()
+            .map_err(|e| AppError::io_msg(format!("Failed to invoke macOS folder picker: {e}")))?;
+
+        if output.status.success() {
+            let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let cleaned = if raw == "/" {
+                raw
+            } else {
+                raw.trim_end_matches('/').to_string()
+            };
+            return Ok(HttpPayload::ok(serde_json::json!({
+                "supported": true,
+                "cancelled": false,
+                "path": cleaned,
+            })));
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("-128") || stderr.contains("User canceled") {
+            return Ok(HttpPayload::ok(serde_json::json!({
+                "supported": true,
+                "cancelled": true,
+                "path": serde_json::Value::Null,
+            })));
+        }
+
+        Err(AppError::io_msg(format!(
+            "Folder picker failed: {}",
+            stderr.trim()
+        )))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(HttpPayload::ok(serde_json::json!({
+            "supported": false,
+            "cancelled": false,
+            "path": serde_json::Value::Null,
+        })))
+    }
+}
+
+fn api_library_inspect_source(
+    ctx: &CliContext,
+    body: InspectSourceBody,
+) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let report = inspect_source(
+        &ctx.paths,
+        &ctx.user_home,
+        &db,
+        &body.source,
+        clean_opt_string(body.subpath).as_deref(),
+        clean_opt_string(body.git_ref).as_deref(),
+    )?;
+    let warnings = report.warnings.clone();
+    Ok(HttpPayload::ok_with_meta(&report, warnings, Vec::new()))
+}
+
+fn api_library_add_batch(ctx: &CliContext, body: AddBatchBody) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let _lock = ProcessLock::acquire_exclusive(&ctx.paths.process_lock_file())?;
+    let mut db = StateDb::open(&ctx.paths.state_db())?;
+    let res = add_skills_batch(
+        &ctx.paths,
+        &ctx.user_home,
+        &mut db,
+        BatchAddOptions {
+            source: body.source,
+            subpaths: body.subpaths,
+            base_subpath: None,
+            git_ref: clean_opt_string(body.git_ref),
+            overwrite: body.overwrite,
+            skip_existing: body.skip_existing,
+        },
+    )?;
+    let warnings = res.warnings.clone();
+    Ok(HttpPayload::ok_with_meta(&res, warnings, Vec::new()))
 }
 
 fn api_library_adopt_batch(ctx: &CliContext, body: AdoptBatchBody) -> Result<HttpPayload> {
@@ -3450,6 +3592,227 @@ mod tests {
             after_del["data"]["global_targets"],
             serde_json::json!(["claude-code", "grok-build"])
         );
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_inspect_source_batch_add_pick_folder_csrf_and_traversal_guard() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let user_home = ctx.user_home.clone();
+        let server = start_server(ctx, 0).unwrap();
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let auth_headers = [("X-SkillScene-Token", token.as_str())];
+
+        // 1. Overview exposes `can_pick_folder` matching target OS
+        let overview = http_request(port, "GET", "/api/overview?scope=all", &[], None).json();
+        assert_eq!(overview["ok"], true);
+        assert_eq!(overview["data"]["can_pick_folder"], cfg!(target_os = "macos"));
+
+        // 2. Security guardrails on new endpoints: missing CSRF -> 403, wrong method -> 405
+        assert_eq!(
+            http_request(port, "POST", "/api/system/pick-folder", &[], Some("{}")).status,
+            403
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/system/pick-folder",
+                &[("X-SkillScene-Token", "wrong-token")],
+                Some("{}"),
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            http_request(port, "GET", "/api/system/pick-folder", &[], None).status,
+            405
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/library/inspect-source",
+                &[],
+                Some(r#"{"source":"~/pack"}"#),
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            http_request(port, "GET", "/api/library/inspect-source", &[], None).status,
+            405
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/library/add-batch",
+                &[],
+                Some(r#"{"source":"~/pack"}"#),
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            http_request(port, "GET", "/api/library/add-batch", &[], None).status,
+            405
+        );
+
+        // 3. Prepare multi-skill local folder under `user_home/pack`:
+        //    - skills/brand-new (new, with nested references/sub/SKILL.md that must be pruned)
+        //    - skills/already-synced (pre-installed with identical hash)
+        //    - skills/has-update (pre-installed with older v1 content)
+        //    - .git/ignored-skill (ignored)
+        let pack = user_home.join("pack");
+        create_test_skill(
+            &pack.join("skills/brand-new"),
+            "brand-new",
+            "description: Fresh skill",
+            "# Fresh",
+        );
+        create_test_skill(
+            &pack.join("skills/brand-new/references/sub"),
+            "nested-ref",
+            "description: Must be pruned",
+            "# Pruned",
+        );
+        create_test_skill(
+            &pack.join("skills/already-synced"),
+            "already-synced",
+            "description: Identical skill",
+            "# Same v1",
+        );
+        create_test_skill(
+            &pack.join("skills/has-update"),
+            "has-update",
+            "description: Newer v2 skill",
+            "# Updated v2",
+        );
+        create_test_skill(
+            &pack.join(".git/ignored-skill"),
+            "ignored-skill",
+            "description: Inside .git",
+            "# Ignored",
+        );
+
+        // Pre-install already-synced and older v1 of has-update
+        let add_synced = http_request(
+            port,
+            "POST",
+            "/api/library/add",
+            &auth_headers,
+            Some(r#"{"source":"~/pack/skills/already-synced"}"#),
+        );
+        assert_eq!(add_synced.status, 200, "pre-add failed: {}", add_synced.body);
+
+        let old_v1 = tmp.path().join("old-has-update");
+        create_test_skill(
+            &old_v1,
+            "has-update",
+            "description: Older v1",
+            "# Old v1",
+        );
+        let add_old = http_request(
+            port,
+            "POST",
+            "/api/library/add",
+            &auth_headers,
+            Some(&serde_json::json!({ "source": old_v1.to_string_lossy() }).to_string()),
+        );
+        assert_eq!(add_old.status, 200, "pre-add v1 failed: {}", add_old.body);
+
+        // 4. POST /api/library/inspect-source with `~/pack`
+        let inspect_res = http_request(
+            port,
+            "POST",
+            "/api/library/inspect-source",
+            &auth_headers,
+            Some(r#"{"source":"~/pack"}"#),
+        );
+        assert_eq!(
+            inspect_res.status, 200,
+            "inspect-source failed: {}",
+            inspect_res.body
+        );
+        let inspect_json = inspect_res.json();
+        assert_eq!(inspect_json["ok"], true);
+        assert_eq!(inspect_json["data"]["source_kind"], "local");
+        assert_eq!(inspect_json["data"]["is_single_skill"], false);
+        assert_eq!(inspect_json["data"]["total_found"], 3);
+        assert_eq!(inspect_json["data"]["already_synced_count"], 1);
+        assert_eq!(inspect_json["data"]["actionable_count"], 2);
+
+        let skills = inspect_json["data"]["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 3);
+        let find_skill = |id: &str| {
+            skills
+                .iter()
+                .find(|s| s["suggested_id"] == id)
+                .expect("expected inspected skill")
+        };
+        assert_eq!(find_skill("brand-new")["already_in_store"], false);
+        assert_eq!(find_skill("already-synced")["already_in_store"], true);
+        assert_eq!(find_skill("already-synced")["store_sha256_matches"], true);
+        assert_eq!(find_skill("has-update")["already_in_store"], true);
+        assert_eq!(find_skill("has-update")["store_sha256_matches"], false);
+
+        // 5. POST /api/library/add-batch rejects path traversal with 409 E_CAPABILITY_VIOLATION
+        let trav = http_request(
+            port,
+            "POST",
+            "/api/library/add-batch",
+            &auth_headers,
+            Some(r#"{"source":"~/pack","subpaths":["../old-has-update"]}"#),
+        );
+        assert_eq!(trav.status, 409, "expected 409 traversal block: {}", trav.body);
+        assert_eq!(trav.json()["errors"][0]["code"], "E_CAPABILITY_VIOLATION");
+
+        // 6. POST /api/library/add-batch imports selected subpaths (adds new, overwrites updated, skips synced)
+        let batch_res = http_request(
+            port,
+            "POST",
+            "/api/library/add-batch",
+            &auth_headers,
+            Some(
+                r#"{"source":"~/pack","subpaths":["skills/brand-new","skills/already-synced","skills/has-update"],"overwrite":true,"skip_existing":true}"#,
+            ),
+        );
+        assert_eq!(
+            batch_res.status, 200,
+            "add-batch failed: {}",
+            batch_res.body
+        );
+        let batch_json = batch_res.json();
+        assert_eq!(batch_json["ok"], true);
+        assert_eq!(batch_json["data"]["source_kind"], "local");
+        assert_eq!(batch_json["data"]["added"].as_array().unwrap().len(), 2);
+        assert_eq!(batch_json["data"]["skipped"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            batch_json["data"]["skipped"][0]["suggested_id"],
+            "already-synced"
+        );
+        assert_eq!(
+            batch_json["data"]["skipped"][0]["reason"],
+            "already_in_store"
+        );
+        assert!(batch_json["data"]["failed"].as_array().unwrap().is_empty());
+
+        // 7. Re-inspect shows all 3 synced, 0 actionable
+        let reinspect = http_request(
+            port,
+            "POST",
+            "/api/library/inspect-source",
+            &auth_headers,
+            Some(r#"{"source":"~/pack"}"#),
+        )
+        .json();
+        assert_eq!(reinspect["data"]["total_found"], 3);
+        assert_eq!(reinspect["data"]["already_synced_count"], 3);
+        assert_eq!(reinspect["data"]["actionable_count"], 0);
 
         server.stop();
     }

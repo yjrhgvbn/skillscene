@@ -25,6 +25,7 @@ pub struct CliContext {
 }
 
 /// Uniform command execution result rendered either as `JsonEnvelope<T>` or human-readable output.
+#[derive(Debug)]
 pub struct CommandOutput {
     pub json_data: serde_json::Value,
     pub human_text: String,
@@ -160,22 +161,36 @@ pub enum LibCommand {
         #[arg(long)]
         overwrite: bool,
     },
-    /// Add a skill into the central store from a local directory or Git URL
-    Add {
-        /// Local directory path or Git URL (supports `<url>#<subpath>`)
+    /// Inspect a local folder or Git repository for single or multiple installable skills
+    Inspect {
+        /// Local folder path (supports `~/...`) or Git URL (supports `<url>#<subpath>`)
         source: String,
-        /// Optional custom canonical skill ID
-        #[arg(long)]
-        id: Option<String>,
-        /// Optional subdirectory inside a Git repository
+        /// Optional subdirectory inside the local folder or Git repository
         #[arg(long)]
         subpath: Option<String>,
         /// Optional Git branch, tag, or commit SHA
-        #[arg(long = "git-ref")]
+        #[arg(long = "ref", alias = "git-ref")]
+        git_ref: Option<String>,
+    },
+    /// Add a skill (or batch-import a folder/repo) into the central store from a local path or Git URL
+    Add {
+        /// Local directory path (supports `~/...`) or Git URL (supports `<url>#<subpath>`)
+        source: String,
+        /// Optional custom canonical skill ID (single-skill mode only)
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional subdirectory inside a local folder or Git repository
+        #[arg(long)]
+        subpath: Option<String>,
+        /// Optional Git branch, tag, or commit SHA
+        #[arg(long = "git-ref", alias = "ref")]
         git_ref: Option<String>,
         /// Overwrite existing store entry if ID already exists
         #[arg(long)]
         overwrite: bool,
+        /// Batch-import all skills discovered inside a local folder or multi-skill Git repository
+        #[arg(long)]
+        batch: bool,
     },
     /// List skills registered in the central library
     List {

@@ -25,12 +25,12 @@ use crate::schema::{
 };
 use crate::search::{find, load, sync_index, LoadSkillResult};
 use crate::store::{
-    add_skill, adopt_skill, clear_skill_note, create_snapshot, get_skill_note, get_snapshot,
-    hash_directory, is_git_source, latest_snapshot, list_skills, list_snapshots, remove_skill,
-    scan_tools, set_skill_note, tool_roots_for_home, trust_skill_verified, untrust_skill,
-    update_skill, AddSkillOptions, BridgeStatus, CreateSnapshotRequest, KeptCopyRef,
-    ListSkillsFilter, ProcessLock, SkillRecord, SkillScenePaths, SnapshotRecord, StateDb,
-    TrustSkillResult, UntrustSkillResult,
+    add_skill, add_skills_batch, adopt_skill, clear_skill_note, create_snapshot, get_skill_note,
+    get_snapshot, hash_directory, inspect_source, is_git_source, latest_snapshot, list_skills,
+    list_snapshots, remove_skill, scan_tools, set_skill_note, tool_roots_for_home,
+    trust_skill_verified, untrust_skill, update_skill, AddSkillOptions, BatchAddOptions,
+    BridgeStatus, CreateSnapshotRequest, KeptCopyRef, ListSkillsFilter, ProcessLock, SkillRecord,
+    SkillScenePaths, SnapshotRecord, StateDb, TrustSkillResult, UntrustSkillResult,
 };
 
 const BUNDLED_META_SKILL_MD: &str =
@@ -1403,35 +1403,136 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
             let warnings = res.warnings.clone();
             Ok(CommandOutput::ok(&res, human)?.with_warnings(warnings))
         }
+        LibCommand::Inspect {
+            source,
+            subpath,
+            git_ref,
+        } => {
+            let db = open_db(ctx)?;
+            let report = inspect_source(
+                &ctx.paths,
+                &ctx.user_home,
+                &db,
+                &source,
+                subpath.as_deref(),
+                git_ref.as_deref(),
+            )?;
+            let mut lines = Vec::new();
+            lines.push(format!(
+                "Inspected {} source '{}' ({}): {} skill(s) found ({} actionable, {} already in store).",
+                report.source_kind,
+                report.resolved_root,
+                if report.is_single_skill {
+                    "single skill"
+                } else {
+                    "multi-skill folder"
+                },
+                report.total_found,
+                report.actionable_count,
+                report.already_synced_count
+            ));
+            for item in &report.skills {
+                let status = if item.already_in_store {
+                    if item.store_sha256_matches {
+                        "in-store"
+                    } else {
+                        "updated"
+                    }
+                } else {
+                    "new"
+                };
+                lines.push(format!(
+                    "  - {} [{}] path={} risk={} tier={}",
+                    item.suggested_id,
+                    status,
+                    item.rel_path,
+                    item.risk_level.as_str(),
+                    item.tier_restriction.as_str()
+                ));
+            }
+            let warnings = report.warnings.clone();
+            Ok(CommandOutput::ok(&report, lines.join("\n"))?.with_warnings(warnings))
+        }
         LibCommand::Add {
             source,
             id,
             subpath,
             git_ref,
             overwrite,
+            batch,
         } => {
             let _lock = acquire_write_lock(ctx)?;
             let mut db = open_db(ctx)?;
-            let res = add_skill(
-                &ctx.paths,
-                &mut db,
-                AddSkillOptions {
-                    source,
-                    skill_id: id,
-                    subpath,
-                    git_ref,
-                    overwrite,
-                },
-            )?;
-            let human = format!(
-                "Added '{}' from {} (risk: {}, tier_restriction: {})",
-                res.record.id,
-                res.record.source_type,
-                res.record.risk_level.as_str(),
-                res.record.tier_restriction.as_str()
-            );
-            let warnings = res.warnings.clone();
-            Ok(CommandOutput::ok(&res, human)?.with_warnings(warnings))
+            if batch {
+                if id.is_some() {
+                    return Err(AppError::invalid_config(
+                        "--id cannot be combined with --batch; batch import derives canonical IDs per skill",
+                    ));
+                }
+                let res = add_skills_batch(
+                    &ctx.paths,
+                    &ctx.user_home,
+                    &mut db,
+                    BatchAddOptions {
+                        source,
+                        subpaths: Vec::new(),
+                        base_subpath: subpath,
+                        git_ref,
+                        overwrite,
+                        skip_existing: true,
+                    },
+                )?;
+                let mut lines = Vec::new();
+                lines.push(format!(
+                    "Batch import from {} source '{}': {} added, {} skipped, {} failed.",
+                    res.source_kind,
+                    res.source,
+                    res.added.len(),
+                    res.skipped.len(),
+                    res.failed.len()
+                ));
+                for item in &res.added {
+                    lines.push(format!(
+                        "  + {} (risk: {}, tier: {})",
+                        item.record.id,
+                        item.record.risk_level.as_str(),
+                        item.record.tier_restriction.as_str()
+                    ));
+                }
+                for item in &res.skipped {
+                    lines.push(format!(
+                        "  = {} [skipped: {}] ({})",
+                        item.suggested_id, item.reason, item.rel_path
+                    ));
+                }
+                for item in &res.failed {
+                    lines.push(format!("  ! {} [failed: {}]", item.rel_path, item.error));
+                }
+                let warnings = res.warnings.clone();
+                Ok(CommandOutput::ok(&res, lines.join("\n"))?.with_warnings(warnings))
+            } else {
+                let res = add_skill(
+                    &ctx.paths,
+                    &mut db,
+                    AddSkillOptions {
+                        source,
+                        skill_id: id,
+                        subpath,
+                        git_ref,
+                        overwrite,
+                        user_home: Some(ctx.user_home.clone()),
+                    },
+                )?;
+                let human = format!(
+                    "Added '{}' from {} (risk: {}, tier_restriction: {})",
+                    res.record.id,
+                    res.record.source_type,
+                    res.record.risk_level.as_str(),
+                    res.record.tier_restriction.as_str()
+                );
+                let warnings = res.warnings.clone();
+                Ok(CommandOutput::ok(&res, human)?.with_warnings(warnings))
+            }
         }
         LibCommand::List { risk, tier } => {
             let db = open_db(ctx)?;
@@ -2222,6 +2323,7 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
                                     subpath: None,
                                     git_ref: locked.resolved_commit.clone(),
                                     overwrite: false,
+                                    user_home: Some(ctx.user_home.clone()),
                                 },
                             )?;
                             if res.record.content_sha256 != locked.content_sha256 {
@@ -2649,6 +2751,7 @@ fn install_bundled_meta_skill(
                 subpath: None,
                 git_ref: None,
                 overwrite,
+                user_home: Some(ctx.user_home.clone()),
             },
         )?;
         return Ok(());
@@ -2665,6 +2768,7 @@ fn install_bundled_meta_skill(
                 subpath: None,
                 git_ref: None,
                 overwrite,
+                user_home: Some(ctx.user_home.clone()),
             },
         )?;
         return Ok(());
@@ -2689,6 +2793,7 @@ fn install_bundled_meta_skill(
             subpath: None,
             git_ref: None,
             overwrite,
+            user_home: Some(ctx.user_home.clone()),
         },
     );
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -3170,4 +3275,108 @@ pub fn handle_ui(ctx: &CliContext, args: UiArgs) -> Result<CommandOutput> {
         "port": port,
     });
     CommandOutput::ok(&payload, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_ctx(tmp: &TempDir) -> (CliContext, PathBuf) {
+        let ss_home = tmp.path().join("ss-home");
+        let user_home = tmp.path().join("user-home");
+        let project_root = tmp.path().join("project");
+        fs::create_dir_all(&user_home).unwrap();
+        fs::create_dir_all(&project_root).unwrap();
+        let ctx = CliContext {
+            paths: SkillScenePaths::from_home(&ss_home),
+            user_home: user_home.clone(),
+            project_root,
+            json: true,
+        };
+        (ctx, user_home)
+    }
+
+    fn write_skill_fixture(dir: &Path, name: &str, desc: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n# {name}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cli_lib_inspect_and_add_batch_work_with_tilde_paths() {
+        let tmp = TempDir::new().unwrap();
+        let (ctx, user_home) = make_ctx(&tmp);
+
+        let pack = user_home.join("my-pack");
+        write_skill_fixture(&pack.join("a/skill-one"), "skill-one", "First skill");
+        write_skill_fixture(&pack.join("b/skill-two"), "skill-two", "Second skill");
+
+        // 1. `lib inspect ~/my-pack`
+        let inspect_out = handle_lib(
+            &ctx,
+            LibCommand::Inspect {
+                source: "~/my-pack".to_string(),
+                subpath: None,
+                git_ref: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(inspect_out.json_data["total_found"], 2);
+        assert_eq!(inspect_out.json_data["actionable_count"], 2);
+        assert_eq!(inspect_out.json_data["already_synced_count"], 0);
+        assert!(inspect_out.human_text.contains("skill-one"));
+        assert!(inspect_out.human_text.contains("skill-two"));
+
+        // 2. `lib add --batch --id foo` rejected cleanly
+        let bad_combo = handle_lib(
+            &ctx,
+            LibCommand::Add {
+                source: "~/my-pack".to_string(),
+                id: Some("custom".to_string()),
+                subpath: None,
+                git_ref: None,
+                overwrite: false,
+                batch: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_combo.code(), ErrorCode::E_INVALID_CONFIG);
+
+        // 3. `lib add ~/my-pack --batch` installs both skills
+        let batch_out = handle_lib(
+            &ctx,
+            LibCommand::Add {
+                source: "~/my-pack".to_string(),
+                id: None,
+                subpath: None,
+                git_ref: None,
+                overwrite: false,
+                batch: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(batch_out.json_data["added"].as_array().unwrap().len(), 2);
+        assert!(batch_out.json_data["skipped"].as_array().unwrap().is_empty());
+        assert!(batch_out.json_data["failed"].as_array().unwrap().is_empty());
+
+        // 4. Re-running `lib add ~/my-pack --batch` skips both already-synced skills
+        let repeat_out = handle_lib(
+            &ctx,
+            LibCommand::Add {
+                source: "~/my-pack".to_string(),
+                id: None,
+                subpath: None,
+                git_ref: None,
+                overwrite: false,
+                batch: true,
+            },
+        )
+        .unwrap();
+        assert!(repeat_out.json_data["added"].as_array().unwrap().is_empty());
+        assert_eq!(repeat_out.json_data["skipped"].as_array().unwrap().len(), 2);
+    }
 }

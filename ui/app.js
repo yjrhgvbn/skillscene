@@ -1584,7 +1584,7 @@ async function removeSkillFromSceneQuick(sceneId, skillId, scope = 'global') {
   }
 }
 
-// ---- Scan & Batch Adopt Modal ----
+// ---- Scan & Batch Adopt Modal (Strictly hides already-synced items) ----
 async function openScanModal() {
   openModal({
     title: '扫描本机 AI 工具中的已有技能',
@@ -1599,83 +1599,137 @@ async function openScanModal() {
     const discovered = Array.isArray(report.discovered) ? report.discovered : [];
     const scannedRoots = Array.isArray(report.scanned_roots) ? report.scanned_roots : [];
 
-    if (discovered.length === 0) {
-      document.getElementById('modal-body').innerHTML = `
-        <div class="notice-box">已扫描 ${scannedRoots.length} 个本地目录，没有发现尚未收纳的新技能。</div>
-      `;
-      return;
-    }
-
-    const selectable = discovered.filter((d) => !(d.already_in_store && d.store_sha256_matches));
-    const selectedPaths = new Set(selectable.map((d) => d.canonical_path || d.suggested_id));
+    // Filter out skills already in store with matching content; never render synced items
+    const actionable = discovered.filter((d) => !(d.already_in_store && d.store_sha256_matches));
+    const itemKey = (d) => d.canonical_path || d.suggested_id;
+    const selectedPaths = new Set(actionable.map(itemKey));
+    let filterQuery = '';
 
     const renderScanBody = () => {
-      const checkedCount = selectedPaths.size;
+      const modalBody = document.getElementById('modal-body');
+      if (!modalBody) return;
+
+      if (actionable.length === 0) {
+        modalBody.innerHTML = `
+          <div class="notice-box">已扫描 ${scannedRoots.length} 个本机目录，暂未发现需要导入的新技能。</div>
+        `;
+        return;
+      }
+
+      const checkedCount = actionable.filter((d) => selectedPaths.has(itemKey(d))).length;
+      const q = filterQuery.trim().toLowerCase();
+      const visibleItems = q
+        ? actionable.filter((d) => {
+            const toolsText = Array.isArray(d.found_in_tools)
+              ? d.found_in_tools.map(humanizeToolName).join(' ')
+              : '';
+            const hay = `${d.name || ''} ${d.suggested_id || ''} ${d.description || ''} ${toolsText}`.toLowerCase();
+            return hay.includes(q);
+          })
+        : actionable;
+
+      const filterBarHtml =
+        actionable.length > 6
+          ? `
+            <div class="search-field" style="margin-bottom:10px;">
+              <svg class="search-field-icon" width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+              <label for="scan-filter-input" class="sr-only">筛选发现的技能</label>
+              <input
+                type="search"
+                id="scan-filter-input"
+                class="input-plain"
+                value="${escapeAttr(filterQuery)}"
+                placeholder="按名称、简介或来源工具筛选…"
+                autocomplete="off"
+              >
+            </div>
+          `
+          : '';
+
       const html = `
         <div class="scan-batch-bar">
           <div class="inline-actions">
             <label class="checkbox-inline" for="scan-select-all">
-              <input type="checkbox" id="scan-select-all" ${checkedCount > 0 && checkedCount === selectable.length ? 'checked' : ''} ${selectable.length === 0 ? 'disabled' : ''}>
-              <span>全选可收编项（已选 ${checkedCount} / ${selectable.length} 项）</span>
+              <input type="checkbox" id="scan-select-all" ${checkedCount > 0 && checkedCount === actionable.length ? 'checked' : ''}>
+              <span class="tabular">全选可导入项（已选 ${checkedCount} / ${actionable.length} 项）</span>
             </label>
           </div>
           <button class="btn btn-primary btn-sm" id="btn-adopt-batch" type="button" ${checkedCount === 0 ? 'disabled' : ''}>
-            一键全部收编 (${checkedCount} 项)
+            一键全部导入 (${checkedCount} 项)
           </button>
         </div>
 
-        <div id="scan-items-list">
-          ${discovered
-            .map((item, idx) => {
-              const targetKey = item.canonical_path || item.suggested_id;
-              const synced = Boolean(item.already_in_store && item.store_sha256_matches);
-              const statusBadge = item.already_in_store
-                ? synced
-                  ? '<span class="badge badge-green">已在库中</span>'
-                  : '<span class="badge badge-yellow">本地有更新</span>'
-                : '<span class="badge badge-blue">未收纳</span>';
-              const toolsText = Array.isArray(item.found_in_tools)
-                ? item.found_in_tools.map(humanizeToolName).join('、')
-                : '';
+        ${filterBarHtml}
 
-              return `
-                <div class="scan-item-row">
-                  <div class="inline-actions" style="align-items:flex-start; flex:1; min-width:0;">
-                    <input
-                      type="checkbox"
-                      data-scan-check="${escapeAttr(targetKey)}"
-                      aria-label="选择收编 ${escapeAttr(item.suggested_id || item.name)}"
-                      ${selectedPaths.has(targetKey) ? 'checked' : ''}
-                      ${synced ? 'disabled' : ''}
-                      style="margin-top:4px; accent-color:var(--ink-primary); width:15px; height:15px;"
-                    >
-                    <div style="min-width:0; flex:1;">
-                      <div class="inline-actions" style="margin-bottom:4px;">
-                        <strong>${escapeHtml(item.name || item.suggested_id)}</strong>
-                        ${statusBadge}
+        <div id="scan-items-list" class="scan-items-scroll">
+          ${
+            visibleItems.length === 0
+              ? '<div class="empty-inline">没有匹配当前关键词的待导入技能。</div>'
+              : visibleItems
+                  .map((item) => {
+                    const targetKey = itemKey(item);
+                    const statusBadge = item.already_in_store
+                      ? '<span class="badge badge-yellow">本地有更新</span>'
+                      : '<span class="badge badge-blue">未收纳</span>';
+                    const toolsText = Array.isArray(item.found_in_tools)
+                      ? item.found_in_tools.map(humanizeToolName).join('、')
+                      : '';
+
+                    return `
+                      <div class="scan-item-row">
+                        <div class="inline-actions" style="align-items:flex-start; flex:1; min-width:0;">
+                          <input
+                            type="checkbox"
+                            data-scan-check="${escapeAttr(targetKey)}"
+                            aria-label="选择导入 ${escapeAttr(item.suggested_id || item.name)}"
+                            ${selectedPaths.has(targetKey) ? 'checked' : ''}
+                            style="margin-top:4px; accent-color:var(--ink-primary); width:15px; height:15px;"
+                          >
+                          <div style="min-width:0; flex:1;">
+                            <div class="inline-actions" style="margin-bottom:4px;">
+                              <strong>${escapeHtml(item.name || item.suggested_id)}</strong>
+                              ${statusBadge}
+                            </div>
+                            <div class="muted-text">${escapeHtml(item.description || '暂无简介')}</div>
+                            <div class="mono-meta" style="margin-top:4px;">发现于：${escapeHtml(toolsText || '本机目录')}</div>
+                          </div>
+                        </div>
+                        <div style="flex-shrink:0;">
+                          <button class="btn btn-secondary btn-xs" data-adopt-key="${escapeAttr(targetKey)}" type="button">
+                            ${item.already_in_store ? '更新' : '导入'}
+                          </button>
+                        </div>
                       </div>
-                      <div class="muted-text">${escapeHtml(item.description || '暂无简介')}</div>
-                      <div class="mono-meta" style="margin-top:4px;">发现于：${escapeHtml(toolsText || '本机目录')}</div>
-                    </div>
-                  </div>
-                  <div style="flex-shrink:0;">
-                    <button class="btn ${synced ? 'btn-secondary' : 'btn-secondary'} btn-xs" data-adopt-one="${idx}" ${synced ? 'disabled' : ''} type="button">
-                      ${synced ? '已收纳' : item.already_in_store ? '更新' : '收编'}
-                    </button>
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}
+                    `;
+                  })
+                  .join('')
+          }
         </div>
       `;
 
-      document.getElementById('modal-body').innerHTML = html;
+      modalBody.innerHTML = html;
+
+      const filterEl = document.getElementById('scan-filter-input');
+      if (filterEl) {
+        filterEl.addEventListener('input', (e) => {
+          filterQuery = e.target.value;
+          const pos = e.target.selectionStart;
+          renderScanBody();
+          const next = document.getElementById('scan-filter-input');
+          if (next) {
+            next.focus();
+            if (typeof pos === 'number') next.setSelectionRange(pos, pos);
+          }
+        });
+      }
 
       document.getElementById('scan-select-all')?.addEventListener('change', (e) => {
         selectedPaths.clear();
         if (e.target.checked) {
-          for (const d of selectable) selectedPaths.add(d.canonical_path || d.suggested_id);
+          for (const d of actionable) selectedPaths.add(itemKey(d));
         }
         renderScanBody();
       });
@@ -1690,11 +1744,11 @@ async function openScanModal() {
       });
 
       document.getElementById('btn-adopt-batch')?.addEventListener('click', async () => {
-        const targets = Array.from(selectedPaths);
+        const targets = actionable.filter((d) => selectedPaths.has(itemKey(d))).map(itemKey);
         if (targets.length === 0) return;
         const btn = document.getElementById('btn-adopt-batch');
         btn.disabled = true;
-        btn.textContent = '正在批量收编…';
+        btn.textContent = '正在批量导入…';
         try {
           const batchEnv = await api('/api/library/adopt-batch', {
             method: 'POST',
@@ -1708,10 +1762,10 @@ async function openScanModal() {
 
           if (failed.length === 0) {
             closeModal();
-            showToast(`已成功收编 ${adopted.length} 个技能`, '现在可以在“我的技能”中按需开启或分组。', 'ok');
+            showToast(`已成功导入 ${adopted.length} 个技能`, '现在可以在“我的技能”中按需开启或分组。', 'ok');
           } else {
             showToast(
-              `已收编 ${adopted.length} 个，${failed.length} 个失败`,
+              `已导入 ${adopted.length} 个，${failed.length} 个失败`,
               failed.map((f) => `${f.target}: ${f.error}`).join('；'),
               'warn',
               7000,
@@ -1720,38 +1774,43 @@ async function openScanModal() {
           }
         } catch (err) {
           btn.disabled = false;
-          btn.textContent = `一键全部收编 (${targets.length} 项)`;
-          handleApiError(err, '批量收编失败');
+          btn.textContent = `一键全部导入 (${targets.length} 项)`;
+          handleApiError(err, '批量导入失败');
         }
       });
 
-      document.querySelectorAll('[data-adopt-one]').forEach((btn) => {
+      document.querySelectorAll('[data-adopt-key]').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          const idx = Number(btn.getAttribute('data-adopt-one'));
-          const item = discovered[idx];
-          if (!item) return;
+          const key = btn.getAttribute('data-adopt-key');
+          const idx = actionable.findIndex((d) => itemKey(d) === key);
+          if (idx === -1) return;
+          const item = actionable[idx];
           btn.disabled = true;
-          btn.textContent = '收编中…';
+          btn.textContent = '导入中…';
           try {
             await api('/api/library/adopt', {
               method: 'POST',
               body: {
-                target: item.canonical_path || item.suggested_id,
+                target: key,
                 overwrite: Boolean(item.already_in_store && !item.store_sha256_matches),
               },
             });
-            item.already_in_store = true;
-            item.store_sha256_matches = true;
-            selectedPaths.delete(item.canonical_path || item.suggested_id);
-            showToast(`已收纳技能：${item.name || item.suggested_id}`, '', 'ok');
+            actionable.splice(idx, 1);
+            selectedPaths.delete(key);
+            showToast(`已导入技能：${item.name || item.suggested_id}`, '', 'ok');
             await fetchLibraryData();
             if (state.activeView === 'library') renderLibrary();
             await refreshSyncStatus();
-            renderScanBody();
+            if (actionable.length === 0) {
+              closeModal();
+              showToast('全部发现的技能已导入完成', '', 'ok');
+            } else {
+              renderScanBody();
+            }
           } catch (err) {
             btn.disabled = false;
             btn.textContent = '重试';
-            handleApiError(err, '收编技能失败');
+            handleApiError(err, '导入技能失败');
           }
         });
       });
@@ -1765,65 +1824,579 @@ async function openScanModal() {
   }
 }
 
-// ---- Add Skill Modal ----
+// ---- Add Skill Modal (Single Skill or Multi-Skill Folder / Git Repo Batch Import) ----
+function renderInspectedSkillBadges(skill) {
+  const badges = [];
+  if (skill.already_in_store) {
+    badges.push('<span class="badge badge-yellow">本地有更新</span>');
+  } else {
+    badges.push('<span class="badge badge-blue">新技能</span>');
+  }
+  const caps = normalizeCapabilities(skill.capabilities);
+  const risk = String(skill.risk_level || '').toLowerCase();
+  const hasScripts =
+    caps.includes('has_scripts') ||
+    caps.includes('dynamic_command_preprocess') ||
+    risk === 'scripts_unreviewed' ||
+    risk === 'scripts_reviewed';
+  if (hasScripts) {
+    badges.push('<span class="badge badge-yellow">含可执行脚本</span>');
+  } else if (!isPureKnowledgeCaps(caps)) {
+    badges.push('<span class="badge badge-neutral">独立运行</span>');
+  }
+  return badges.join('');
+}
+
+function resolveBatchSubpath(baseSubpath, relPath) {
+  const base = String(baseSubpath || '').trim().replace(/^\/+|\/+$/g, '');
+  const rel = String(relPath || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!base) return rel || '.';
+  if (!rel || rel === '.') return base;
+  if (rel === base || rel.startsWith(`${base}/`)) return rel;
+  return `${base}/${rel}`;
+}
+
 function openAddSkillModal() {
+  const canPickFolderInitial = Boolean(state.overview?.can_pick_folder);
+
   openModal({
-    title: '添加技能（本地目录或 Git 仓库）',
+    title: '添加技能（支持单技能或文件夹批量导入）',
+    wide: true,
+    splitFooter: true,
     bodyHtml: `
       <form id="add-skill-form" class="form-stack">
         <div class="form-field">
-          <label for="add-source-input">技能来源路径或 Git 地址</label>
-          <input type="text" id="add-source-input" class="input-field mono" required placeholder="/path/to/my-skill 或 https://github.com/org/repo.git">
-          <span class="field-hint">支持包含 SKILL.md 的本地文件夹，或 Git 仓库地址。</span>
-        </div>
-        <div class="form-row-2">
-          <div class="form-field">
-            <label for="add-id-input">自定义标识名（可选）</label>
-            <input type="text" id="add-id-input" class="input-field mono" placeholder="留空自动使用目录名">
+          <label for="add-source-input">本地文件夹路径或 Git 仓库地址</label>
+          <div class="add-source-row">
+            <input
+              type="text"
+              id="add-source-input"
+              class="input-field mono"
+              placeholder="~/my-skills、/path/to/folder 或 https://github.com/org/repo.git"
+              autocomplete="off"
+              required
+            >
+            <button
+              class="btn btn-secondary btn-sm ${canPickFolderInitial ? '' : 'is-hidden'}"
+              id="btn-pick-folder"
+              type="button"
+            >选择文件夹…</button>
+            <button class="btn btn-secondary btn-sm" id="btn-inspect-source" type="button">扫描目录</button>
           </div>
-          <div class="form-field">
-            <label for="add-subpath-input">仓库内子目录（可选）</label>
-            <input type="text" id="add-subpath-input" class="input-field mono" placeholder="例如 skills/frontend-design">
-          </div>
+          <span class="field-hint">支持单个技能目录、包含多个技能的文件夹，或 Git 仓库地址；已入库且内容一致的技能会自动隐藏。</span>
         </div>
+
+        <details class="disclosure-panel disclosure-panel--compact" id="add-advanced-details">
+          <summary class="disclosure-summary">
+            <span>高级选项</span>
+            <span class="muted-text">单技能自定义标识、限定子目录与分支</span>
+          </summary>
+          <div class="disclosure-body">
+            <div class="form-row-2">
+              <div class="form-field">
+                <label for="add-id-input">单技能自定义标识（可选）</label>
+                <input type="text" id="add-id-input" class="input-field mono" placeholder="仅单技能生效，留空自动命名">
+              </div>
+              <div class="form-field">
+                <label for="add-subpath-input">限定子目录（可选）</label>
+                <input type="text" id="add-subpath-input" class="input-field mono" placeholder="例如 skills/frontend">
+              </div>
+            </div>
+            <div class="form-field" style="margin-top:10px;">
+              <label for="add-ref-input">Git 分支或标签（可选）</label>
+              <input type="text" id="add-ref-input" class="input-field mono" placeholder="例如 main 或 v1.0.0">
+            </div>
+          </div>
+        </details>
+
+        <div id="add-preview-area" class="add-preview-area"></div>
       </form>
     `,
     footerHtml: `
-      <button class="btn btn-secondary" data-modal-close type="button">取消</button>
-      <button class="btn btn-primary" id="btn-submit-add-skill" type="button">确认添加</button>
+      <span class="muted-text tabular" id="add-modal-footer-status">输入路径后可先扫描预览，或直接点击导入</span>
+      <div class="inline-actions">
+        <button class="btn btn-secondary" data-modal-close type="button">取消</button>
+        <button class="btn btn-primary" id="btn-submit-add-skill" type="button">扫描并导入</button>
+      </div>
     `,
     onOpen: () => {
-      const submit = async () => {
-        const source = document.getElementById('add-source-input').value.trim();
-        const id = document.getElementById('add-id-input').value.trim();
-        const subpath = document.getElementById('add-subpath-input').value.trim();
-        if (!source) {
-          showToast('请填写本地目录路径或 Git 地址', '', 'warn');
+      const sourceInput = document.getElementById('add-source-input');
+      const idInput = document.getElementById('add-id-input');
+      const subpathInput = document.getElementById('add-subpath-input');
+      const refInput = document.getElementById('add-ref-input');
+      const pickBtn = document.getElementById('btn-pick-folder');
+      const inspectBtn = document.getElementById('btn-inspect-source');
+      const previewArea = document.getElementById('add-preview-area');
+      const footerStatus = document.getElementById('add-modal-footer-status');
+      const submitBtn = document.getElementById('btn-submit-add-skill');
+
+      let inspectedSignature = null;
+      let inspectedReport = null;
+      let actionableSkills = [];
+      const selectedRelPaths = new Set();
+      let previewFilter = '';
+      let isScanning = false;
+      let isImporting = false;
+      let lastFailedNotices = [];
+
+      // If overview hasn't loaded yet, hydrate can_pick_folder silently
+      if (!state.overview) {
+        api('/api/overview?scope=all')
+          .then((env) => {
+            state.overview = env.data || {};
+            if (state.overview.can_pick_folder && pickBtn && pickBtn.isConnected) {
+              pickBtn.classList.remove('is-hidden');
+            }
+          })
+          .catch(() => {});
+      }
+
+      const currentInputs = () => ({
+        source: sourceInput.value.trim(),
+        id: idInput.value.trim(),
+        subpath: subpathInput.value.trim(),
+        gitRef: refInput.value.trim(),
+      });
+
+      const currentSignature = () => {
+        const { source, subpath, gitRef } = currentInputs();
+        return `${source}||${subpath}||${gitRef}`;
+      };
+
+      const renderPreviewAndFooter = () => {
+        const failHtml =
+          lastFailedNotices.length > 0
+            ? `<div class="notice-box notice-box--warn"><strong>部分项目导入失败：</strong>${escapeHtml(
+                lastFailedNotices.map((f) => `${f.rel_path || '根目录'}: ${f.error}`).join('；'),
+              )}</div>`
+            : '';
+
+        if (isScanning) {
+          previewArea.innerHTML = '<div class="empty-inline">正在扫描目录中的技能…</div>';
+          footerStatus.textContent = '正在扫描来源目录…';
+          submitBtn.disabled = true;
+          submitBtn.textContent = '扫描中…';
           return;
         }
-        const btn = document.getElementById('btn-submit-add-skill');
-        btn.disabled = true;
-        btn.textContent = '添加中…';
+
+        if (!inspectedReport) {
+          previewArea.innerHTML = failHtml;
+          footerStatus.textContent = '输入路径后可先扫描预览，或直接点击导入';
+          submitBtn.disabled = isImporting;
+          submitBtn.textContent = isImporting ? '处理中…' : '扫描并导入';
+          return;
+        }
+
+        // Case 1: Single skill directory / repo
+        if (inspectedReport.is_single_skill) {
+          const single = Array.isArray(inspectedReport.skills) ? inspectedReport.skills[0] : null;
+          if (!single) {
+            previewArea.innerHTML = `${failHtml}<div class="notice-box">未在该位置发现有效的技能说明文件。</div>`;
+            footerStatus.textContent = '未发现可导入技能';
+            submitBtn.disabled = true;
+            submitBtn.textContent = '无可导入技能';
+            return;
+          }
+
+          if (single.already_in_store && single.store_sha256_matches) {
+            previewArea.innerHTML = `${failHtml}<div class="notice-box">该技能已入库且内容一致，无需重复导入。</div>`;
+            footerStatus.textContent = '该技能已在库中且内容一致';
+            submitBtn.disabled = true;
+            submitBtn.textContent = '无需重复导入';
+            return;
+          }
+
+          const sizeHint =
+            typeof single.body_bytes === 'number' && single.body_bytes > 0
+              ? `<span class="mono-meta tabular">${formatBytes(single.body_bytes)}</span>`
+              : '';
+          previewArea.innerHTML = `
+            ${failHtml}
+            <div class="add-single-card">
+              <div class="add-single-card-head">
+                <div class="inline-actions">
+                  <strong>${escapeHtml(single.name || single.suggested_id)}</strong>
+                  <span class="mono-meta">${escapeHtml(single.suggested_id || '')}</span>
+                  ${renderInspectedSkillBadges(single)}
+                </div>
+                ${sizeHint}
+              </div>
+              <div class="muted-text">${escapeHtml(single.description || '暂无简介')}</div>
+            </div>
+          `;
+          footerStatus.textContent = single.already_in_store
+            ? '检测到本地内容有更新，可覆盖更新'
+            : '发现 1 个可导入的新技能';
+          submitBtn.disabled = isImporting;
+          submitBtn.textContent = isImporting
+            ? '导入中…'
+            : single.already_in_store
+              ? '覆盖更新'
+              : '确认导入';
+          return;
+        }
+
+        // Case 2: Multi-skill folder or Git repo (strictly hide already-synced items!)
+        if ((inspectedReport.total_found || 0) === 0) {
+          previewArea.innerHTML = `${failHtml}<div class="notice-box">该目录下未发现包含技能说明的文件夹，请确认路径是否正确。</div>`;
+          footerStatus.textContent = '未发现可导入技能';
+          submitBtn.disabled = true;
+          submitBtn.textContent = '无可导入技能';
+          return;
+        }
+
+        if (actionableSkills.length === 0) {
+          previewArea.innerHTML = `${failHtml}<div class="notice-box">该目录中的技能均已入库且内容一致，无需重复导入。</div>`;
+          footerStatus.textContent = '目录内所有技能均已入库';
+          submitBtn.disabled = true;
+          submitBtn.textContent = '无需重复导入';
+          return;
+        }
+
+        const selectedCount = actionableSkills.filter((s) => selectedRelPaths.has(s.rel_path)).length;
+        const q = previewFilter.trim().toLowerCase();
+        const visibleList = q
+          ? actionableSkills.filter((s) => {
+              const hay = `${s.name || ''} ${s.suggested_id || ''} ${s.description || ''} ${s.rel_path || ''}`.toLowerCase();
+              return hay.includes(q);
+            })
+          : actionableSkills;
+
+        const filterInputHtml =
+          actionableSkills.length > 6
+            ? `
+              <div class="search-field">
+                <svg class="search-field-icon" width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.8"/>
+                  <path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+                <label for="add-preview-filter" class="sr-only">筛选可导入技能</label>
+                <input
+                  type="search"
+                  id="add-preview-filter"
+                  class="input-plain"
+                  value="${escapeAttr(previewFilter)}"
+                  placeholder="按技能名称、简介或子目录路径筛选…"
+                  autocomplete="off"
+                >
+              </div>
+            `
+            : '';
+
+        previewArea.innerHTML = `
+          ${failHtml}
+          <div class="scan-batch-bar" style="margin-bottom:0;">
+            <label class="checkbox-inline" for="add-select-all">
+              <input type="checkbox" id="add-select-all" ${selectedCount > 0 && selectedCount === actionableSkills.length ? 'checked' : ''}>
+              <span class="tabular">全选可导入项（已选 ${selectedCount} / ${actionableSkills.length} 项）</span>
+            </label>
+            <span class="muted-text">${inspectedReport.source_kind === 'git' ? 'Git 仓库批量导入' : '本地文件夹批量导入'}</span>
+          </div>
+
+          ${filterInputHtml}
+
+          <div class="add-batch-list" id="add-batch-list">
+            ${
+              visibleList.length === 0
+                ? '<div class="empty-inline">没有匹配当前关键词的可导入技能。</div>'
+                : visibleList
+                    .map((s) => {
+                      const safeRel = escapeAttr(s.rel_path);
+                      const checked = selectedRelPaths.has(s.rel_path);
+                      return `
+                        <div class="scan-item-row">
+                          <label class="inline-actions" style="align-items:flex-start; flex:1; min-width:0; cursor:pointer;">
+                            <input
+                              type="checkbox"
+                              data-batch-rel="${safeRel}"
+                              aria-label="选择导入 ${escapeAttr(s.name || s.suggested_id)}"
+                              ${checked ? 'checked' : ''}
+                              style="margin-top:4px; accent-color:var(--ink-primary); width:15px; height:15px; flex-shrink:0;"
+                            >
+                            <div style="min-width:0; flex:1;">
+                              <div class="inline-actions" style="margin-bottom:4px;">
+                                <strong>${escapeHtml(s.name || s.suggested_id)}</strong>
+                                ${renderInspectedSkillBadges(s)}
+                              </div>
+                              <div class="muted-text">${escapeHtml(s.description || '暂无简介')}</div>
+                              <div class="mono-meta" style="margin-top:4px;">目录：${escapeHtml(s.rel_path)}</div>
+                            </div>
+                          </label>
+                        </div>
+                      `;
+                    })
+                    .join('')
+            }
+          </div>
+        `;
+
+        footerStatus.textContent = `已选 ${selectedCount} / ${actionableSkills.length} 个可导入技能`;
+        submitBtn.disabled = isImporting || selectedCount === 0;
+        submitBtn.textContent = isImporting ? '批量导入中…' : `批量导入（${selectedCount} 个技能）`;
+
+        const filterEl = document.getElementById('add-preview-filter');
+        if (filterEl) {
+          filterEl.addEventListener('input', (e) => {
+            previewFilter = e.target.value;
+            const pos = e.target.selectionStart;
+            renderPreviewAndFooter();
+            const next = document.getElementById('add-preview-filter');
+            if (next) {
+              next.focus();
+              if (typeof pos === 'number') next.setSelectionRange(pos, pos);
+            }
+          });
+        }
+
+        document.getElementById('add-select-all')?.addEventListener('change', (e) => {
+          selectedRelPaths.clear();
+          if (e.target.checked) {
+            for (const s of actionableSkills) selectedRelPaths.add(s.rel_path);
+          }
+          renderPreviewAndFooter();
+        });
+
+        previewArea.querySelectorAll('[data-batch-rel]').forEach((chk) => {
+          chk.addEventListener('change', () => {
+            const rel = chk.getAttribute('data-batch-rel');
+            if (chk.checked) selectedRelPaths.add(rel);
+            else selectedRelPaths.delete(rel);
+            renderPreviewAndFooter();
+          });
+        });
+      };
+
+      const runInspectSource = async () => {
+        const { source, subpath, gitRef } = currentInputs();
+        if (!source) {
+          showToast('请先填写本地文件夹路径或 Git 地址', '', 'warn');
+          sourceInput.focus();
+          return null;
+        }
+
+        isScanning = true;
+        lastFailedNotices = [];
+        if (inspectBtn) inspectBtn.disabled = true;
+        renderPreviewAndFooter();
+
         try {
           const payload = { source };
+          if (subpath) payload.subpath = subpath;
+          if (gitRef) payload.git_ref = gitRef;
+
+          const env = await api('/api/library/inspect-source', {
+            method: 'POST',
+            body: payload,
+          });
+          const data = env.data || {};
+          inspectedSignature = currentSignature();
+          inspectedReport = data;
+          const allFound = Array.isArray(data.skills) ? data.skills : [];
+          // Strictly filter out already-synced items
+          actionableSkills = allFound.filter(
+            (s) => !(s.already_in_store && s.store_sha256_matches),
+          );
+          selectedRelPaths.clear();
+          for (const s of actionableSkills) selectedRelPaths.add(s.rel_path);
+          previewFilter = '';
+          isScanning = false;
+          renderPreviewAndFooter();
+          return data;
+        } catch (err) {
+          isScanning = false;
+          inspectedReport = null;
+          inspectedSignature = null;
+          actionableSkills = [];
+          selectedRelPaths.clear();
+          renderPreviewAndFooter();
+          previewArea.innerHTML = `<div class="notice-box notice-box--err">${escapeHtml(err.message || '扫描目录失败')}</div>`;
+          handleApiError(err, '扫描来源目录失败');
+          return null;
+        } finally {
+          if (inspectBtn) inspectBtn.disabled = false;
+        }
+      };
+
+      const executeSingleImport = async (single) => {
+        const { source, id, subpath, gitRef } = currentInputs();
+        isImporting = true;
+        renderPreviewAndFooter();
+        try {
+          const payload = { source, overwrite: Boolean(single?.already_in_store) };
           if (id) payload.id = id;
           if (subpath) payload.subpath = subpath;
+          if (gitRef) payload.git_ref = gitRef;
+
           const env = await api('/api/library/add', { method: 'POST', body: payload });
-          const addedId = env.data?.record?.id || id || source;
+          const addedId = env.data?.record?.id || env.data?.id || id || single?.suggested_id || '新技能';
           closeModal();
-          showToast(`已添加到技能库：${addedId}`, '新添加的技能默认留在暂存库，你可以随时开启或分组。', 'ok');
+          showToast(
+            single?.already_in_store ? `已更新技能：${addedId}` : `已添加到技能库：${addedId}`,
+            '新添加的技能默认留在暂存库，你可以随时开启或分组。',
+            'ok',
+          );
           await fetchLibraryData();
           if (state.activeView === 'library') renderLibrary();
           await refreshSyncStatus();
         } catch (err) {
-          btn.disabled = false;
-          btn.textContent = '确认添加';
+          isImporting = false;
+          renderPreviewAndFooter();
           handleApiError(err, '添加技能失败');
         }
       };
 
-      document.getElementById('add-skill-form')?.addEventListener('submit', submit);
-      document.getElementById('btn-submit-add-skill')?.addEventListener('click', submit);
+      const executeBatchImport = async () => {
+        const { source, subpath: baseSubpath, gitRef } = currentInputs();
+        const picked = actionableSkills.filter((s) => selectedRelPaths.has(s.rel_path));
+        if (picked.length === 0) return;
+
+        isImporting = true;
+        lastFailedNotices = [];
+        renderPreviewAndFooter();
+
+        try {
+          const subpaths = picked.map((s) => resolveBatchSubpath(baseSubpath, s.rel_path));
+          const payload = {
+            source,
+            subpaths,
+            overwrite: true,
+            skip_existing: true,
+          };
+          if (gitRef) payload.git_ref = gitRef;
+
+          const env = await api('/api/library/add-batch', {
+            method: 'POST',
+            body: payload,
+          });
+          const data = env.data || {};
+          const added = Array.isArray(data.added) ? data.added : [];
+          const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+          const failed = Array.isArray(data.failed) ? data.failed : [];
+
+          await fetchLibraryData();
+          if (state.activeView === 'library') renderLibrary();
+          await refreshSyncStatus();
+
+          if (failed.length === 0) {
+            closeModal();
+            const detail =
+              skipped.length > 0
+                ? `另有 ${skipped.length} 个已入库项自动跳过。`
+                : '默认留在暂存库，你可以随时设为常驻或编入场景。';
+            showToast(`已成功导入 ${added.length} 个技能`, detail, 'ok');
+          } else {
+            isImporting = false;
+            lastFailedNotices = failed;
+            showToast(
+              `成功导入 ${added.length} 个，${failed.length} 个失败`,
+              '请查看窗口内的失败原因并按需重试。',
+              'warn',
+              7000,
+            );
+            await runInspectSource();
+            lastFailedNotices = failed;
+            renderPreviewAndFooter();
+          }
+        } catch (err) {
+          isImporting = false;
+          renderPreviewAndFooter();
+          handleApiError(err, '批量导入失败');
+        }
+      };
+
+      const handlePrimarySubmit = async () => {
+        if (isScanning || isImporting) return;
+        const { source } = currentInputs();
+        if (!source) {
+          showToast('请填写本地文件夹路径或 Git 地址', '', 'warn');
+          sourceInput.focus();
+          return;
+        }
+
+        // Intuitive fallback: if user didn't click "扫描目录" first, inspect automatically
+        if (!inspectedReport || inspectedSignature !== currentSignature()) {
+          const report = await runInspectSource();
+          if (!report) return;
+
+          if (report.is_single_skill) {
+            const single = Array.isArray(report.skills) ? report.skills[0] : null;
+            if (!single) return;
+            if (single.already_in_store && single.store_sha256_matches) {
+              showToast('该技能已入库且内容一致', '无需重复导入。', 'ok');
+              return;
+            }
+            if (!single.already_in_store) {
+              // Single brand-new skill: import immediately in one click
+              await executeSingleImport(single);
+            }
+            // If locally updated single skill, keep preview visible so user confirms "覆盖更新"
+            return;
+          }
+
+          // Multi-skill folder/repo: preview list is now expanded & pre-selected for 1-click confirm
+          if (actionableSkills.length === 0 && (report.total_found || 0) > 0) {
+            showToast('目录中的技能均已入库且内容一致', '无需重复导入。', 'ok');
+          }
+          return;
+        }
+
+        // Already inspected current source -> execute import
+        if (inspectedReport.is_single_skill) {
+          const single = Array.isArray(inspectedReport.skills) ? inspectedReport.skills[0] : null;
+          if (!single || (single.already_in_store && single.store_sha256_matches)) return;
+          await executeSingleImport(single);
+        } else {
+          await executeBatchImport();
+        }
+      };
+
+      const invalidatePreview = () => {
+        if (inspectedSignature !== null && inspectedSignature !== currentSignature()) {
+          inspectedReport = null;
+          inspectedSignature = null;
+          actionableSkills = [];
+          selectedRelPaths.clear();
+          lastFailedNotices = [];
+          renderPreviewAndFooter();
+        }
+      };
+
+      sourceInput?.addEventListener('input', invalidatePreview);
+      subpathInput?.addEventListener('input', invalidatePreview);
+      refInput?.addEventListener('input', invalidatePreview);
+
+      inspectBtn?.addEventListener('click', runInspectSource);
+
+      pickBtn?.addEventListener('click', async () => {
+        pickBtn.disabled = true;
+        pickBtn.textContent = '选择中…';
+        try {
+          const env = await api('/api/system/pick-folder', { method: 'POST', body: {} });
+          const data = env.data || {};
+          if (data.supported === false) {
+            pickBtn.classList.add('is-hidden');
+            return;
+          }
+          if (!data.cancelled && data.path) {
+            sourceInput.value = data.path;
+            invalidatePreview();
+            await runInspectSource();
+          }
+        } catch (err) {
+          handleApiError(err, '打开文件夹选择器失败');
+        } finally {
+          pickBtn.disabled = false;
+          pickBtn.textContent = '选择文件夹…';
+        }
+      });
+
+      document.getElementById('add-skill-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        handlePrimarySubmit();
+      });
+      submitBtn?.addEventListener('click', handlePrimarySubmit);
+
+      renderPreviewAndFooter();
     },
   });
 }

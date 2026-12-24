@@ -2700,6 +2700,68 @@ kbd {
   border-bottom: none;
 }
 
+/* Add Skill Folder Batch Import Modal */
+.add-source-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.add-source-row .input-field {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.disclosure-panel--compact .disclosure-summary {
+  padding: 9px 13px;
+  font-size: 13px;
+}
+
+.disclosure-panel--compact .disclosure-body {
+  padding: 12px 13px;
+}
+
+.add-preview-area {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.add-single-card {
+  padding: 14px 16px;
+  border: 1px solid var(--border-warm);
+  border-radius: 8px;
+  background: var(--bg-surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.add-single-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.add-batch-list {
+  max-height: 36vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-warm);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  padding: 0 14px;
+}
+
+.scan-items-scroll {
+  max-height: 46vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .delete-options-box {
   padding: 12px 14px;
   border-radius: 6px;

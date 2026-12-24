@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::error::{AppError, Result};
+use crate::error::{AppError, ErrorCode, Result};
 use crate::schema::{
     find_skill_md_file, parse_skill_md_lenient, scan_skill_dir, scan_skill_dir_lenient,
     validate_skill_id, RiskLevel, SkillAnalysis, SkillCapability, TierRestriction,
@@ -16,7 +16,21 @@ use crate::schema::{
 use crate::search::preprocess_search_tokens;
 use crate::store::db::{SkillRecord, StateDb};
 use crate::store::hash::{hash_directory, list_relative_files, to_posix_rel_path, DEFAULT_HASH_EXCLUDES};
-use crate::store::paths::{SkillScenePaths, ToolRoot};
+use crate::store::paths::{resolve_user_home, SkillScenePaths, ToolRoot};
+
+const INSPECT_MAX_DEPTH: usize = 5;
+const INSPECT_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+    ".DS_Store",
+];
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -94,6 +108,92 @@ pub struct AddSkillOptions {
     pub subpath: Option<String>,
     pub git_ref: Option<String>,
     pub overwrite: bool,
+    /// Optional explicit user home directory for expanding leading `~/` on local paths.
+    pub user_home: Option<PathBuf>,
+}
+
+/// Summary of an individual skill discovered by `inspect_source`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectedSkill {
+    pub suggested_id: String,
+    pub rel_path: String,
+    pub name: String,
+    pub description: String,
+    pub capabilities: Vec<SkillCapability>,
+    pub risk_level: RiskLevel,
+    pub tier_restriction: TierRestriction,
+    pub body_bytes: usize,
+    pub content_sha256: String,
+    pub already_in_store: bool,
+    pub store_sha256_matches: bool,
+}
+
+/// Report returned by `inspect_source` (`lib inspect` / `POST /api/library/inspect-source`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectSourceReport {
+    pub source: String,
+    pub source_kind: String,
+    pub resolved_root: String,
+    pub is_single_skill: bool,
+    pub total_found: usize,
+    pub already_synced_count: usize,
+    pub actionable_count: usize,
+    pub skills: Vec<InspectedSkill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Options for `add_skills_batch` (`lib add --batch` / `POST /api/library/add-batch`).
+#[derive(Debug, Clone)]
+pub struct BatchAddOptions {
+    pub source: String,
+    /// Selected relative paths (`"."` or safe relative subpaths). Empty means auto-discover all.
+    pub subpaths: Vec<String>,
+    /// Optional parent subdirectory inside `source` when auto-discovering (`subpaths` empty).
+    pub base_subpath: Option<String>,
+    pub git_ref: Option<String>,
+    pub overwrite: bool,
+    pub skip_existing: bool,
+}
+
+impl Default for BatchAddOptions {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            subpaths: Vec::new(),
+            base_subpath: None,
+            git_ref: None,
+            overwrite: false,
+            skip_existing: true,
+        }
+    }
+}
+
+/// Record of a skill skipped during batch import (e.g. already stored with identical hash).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchAddSkipped {
+    pub rel_path: String,
+    pub suggested_id: String,
+    pub reason: String,
+}
+
+/// Record of a single skill failure during batch import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchAddFailure {
+    pub rel_path: String,
+    pub error: String,
+}
+
+/// Result returned by `add_skills_batch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchAddResult {
+    pub source: String,
+    pub source_kind: String,
+    pub added: Vec<InstallSkillResult>,
+    pub skipped: Vec<BatchAddSkipped>,
+    pub failed: Vec<BatchAddFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Result returned by `lib add` or `lib adopt`.
@@ -869,6 +969,585 @@ fn clone_git_source(
     Ok(String::from_utf8_lossy(&rev.stdout).trim().to_string())
 }
 
+/// Expands a leading `~` or `~/` (or `~\` on Windows) against `user_home`.
+pub fn expand_local_path(raw: &str, user_home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return user_home.to_path_buf();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return user_home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Validates and resolves a relative subpath strictly inside `canonical_root`,
+/// rejecting absolute paths, `..` traversal, and escaping/dangling symlinks.
+fn resolve_safe_subpath(canonical_root: &Path, raw_subpath: &str) -> Result<(String, PathBuf)> {
+    let trimmed = raw_subpath.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_config(
+            "Subpath must not be empty (use '.' for root)",
+        ));
+    }
+
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err(AppError::capability_violation(
+            format!("Subpath '{}' must be relative to the source root", trimmed),
+            "Pass '.' or a safe relative subdirectory inside the source folder.",
+        ));
+    }
+
+    let mut normalized_parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                normalized_parts.push(seg.to_string_lossy().into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::capability_violation(
+                    format!(
+                        "Subpath '{}' attempts path traversal outside the source root",
+                        trimmed
+                    ),
+                    "Subpaths must not contain '..' or escape the source root.",
+                ));
+            }
+        }
+    }
+
+    if normalized_parts.is_empty() {
+        return Ok((".".to_string(), canonical_root.to_path_buf()));
+    }
+
+    let normalized_rel = normalized_parts.join("/");
+    let candidate = canonical_root.join(&normalized_rel);
+
+    // Check symlink_metadata first so dangling symlinks pointing outside are rejected as security errors
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::not_found(format!(
+                "Subpath '{}' does not exist inside source root",
+                normalized_rel
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let canonical_target = match candidate.canonicalize() {
+        Ok(p) => p,
+        Err(err) if meta.file_type().is_symlink() => {
+            return Err(AppError::capability_violation(
+                format!(
+                    "Subpath '{}' is a broken or escaping symlink ({})",
+                    normalized_rel, err
+                ),
+                "Symlinks pointing outside the source root are strictly rejected.",
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if !canonical_target.starts_with(canonical_root) {
+        return Err(AppError::capability_violation(
+            format!(
+                "Subpath '{}' resolves outside the source root boundary",
+                normalized_rel
+            ),
+            "Symlinks or paths escaping the source root are strictly rejected.",
+        ));
+    }
+
+    Ok((normalized_rel, canonical_target))
+}
+
+/// Discovers skill directories inside `canonical_root`:
+/// - If `canonical_root` itself contains `SKILL.md`/`skill.md`, returns `(true, [(".", canonical_root)])`.
+/// - Otherwise walks up to `max_depth`, skipping VCS/build/hidden/managed directories and pruning
+///   immediately once a skill directory is matched (preventing false hits inside `references/`).
+fn discover_skills_in_dir(
+    canonical_root: &Path,
+    max_depth: usize,
+) -> Result<(bool, Vec<(String, PathBuf)>)> {
+    if find_skill_md_file(canonical_root).is_some() {
+        return Ok((true, vec![(".".to_string(), canonical_root.to_path_buf())]));
+    }
+
+    let mut by_canonical: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut iter = WalkDir::new(canonical_root)
+        .max_depth(max_depth)
+        .follow_links(false)
+        .into_iter();
+
+    while let Some(entry_res) = iter.next() {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if INSPECT_SKIP_DIRS.contains(&name.as_ref()) || name.starts_with('.') {
+            iter.skip_current_dir();
+            continue;
+        }
+
+        let dir_path = entry.path();
+        if dir_path.join(".skillscene-managed.json").is_file() {
+            iter.skip_current_dir();
+            continue;
+        }
+
+        if find_skill_md_file(dir_path).is_some() {
+            let rel = dir_path
+                .strip_prefix(canonical_root)
+                .map_err(|e| AppError::internal(format!("strip_prefix failed: {e}")))?;
+            let rel_posix = to_posix_rel_path(rel);
+            let canonical = fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
+            by_canonical.entry(canonical).or_insert(rel_posix);
+            // Prune immediately so nested `references/` or bundled examples are not misclassified
+            iter.skip_current_dir();
+        }
+    }
+
+    let mut discovered: Vec<(String, PathBuf)> = by_canonical
+        .into_iter()
+        .map(|(canon, rel)| (rel, canon))
+        .collect();
+    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    Ok((false, discovered))
+}
+
+fn check_store_status(
+    paths: &SkillScenePaths,
+    db: &StateDb,
+    skill_id: &str,
+    content_sha256: &str,
+) -> Result<(bool, bool)> {
+    let store_record = db.get_skill(skill_id)?;
+    let store_dir = paths.skill_dir(skill_id);
+    let already_in_store = store_record.is_some() || store_dir.is_dir();
+    let store_sha256_matches = if store_dir.is_dir() {
+        hash_directory(&store_dir)
+            .ok()
+            .as_deref()
+            .is_some_and(|h| h == content_sha256)
+    } else {
+        store_record
+            .as_ref()
+            .is_some_and(|r| r.content_sha256 == content_sha256)
+    };
+    Ok((already_in_store, store_sha256_matches))
+}
+
+/// Inspects a local directory (expanding leading `~/`) or a Git repository (single shallow clone
+/// into an auto-cleaned staging directory) to discover single or multiple installable skills.
+pub fn inspect_source(
+    paths: &SkillScenePaths,
+    user_home: &Path,
+    db: &StateDb,
+    source: &str,
+    subpath: Option<&str>,
+    git_ref: Option<&str>,
+) -> Result<InspectSourceReport> {
+    let trimmed_source = source.trim();
+    if trimmed_source.is_empty() {
+        return Err(AppError::invalid_config(
+            "Source path or Git URL must not be empty",
+        ));
+    }
+
+    let mut _git_staging_guard: Option<StagingDir> = None;
+    let (source_kind, resolved_root_display, scan_root) = if is_git_source(trimmed_source) {
+        paths.ensure_layout()?;
+        let (url, eff_subpath) = split_git_source_and_subpath(trimmed_source, subpath)?;
+        let staging = StagingDir::create_in(&paths.store_dir(), "inspect-git")?;
+        let _commit = clone_git_source(&url, git_ref, staging.path())?;
+        let canonical_clone = staging.path().canonicalize()?;
+        let target_dir = if let Some(ref sp) = eff_subpath {
+            let (_, resolved) = resolve_safe_subpath(&canonical_clone, sp)?;
+            resolved
+        } else {
+            canonical_clone
+        };
+        if !target_dir.is_dir() {
+            return Err(AppError::not_found(format!(
+                "Subdirectory '{}' not found in Git repository '{}'",
+                eff_subpath.as_deref().unwrap_or("."),
+                url
+            )));
+        }
+        let display_root = match &eff_subpath {
+            Some(sp) => format!("{url}#{sp}"),
+            None => url,
+        };
+        _git_staging_guard = Some(staging);
+        ("git".to_string(), display_root, target_dir)
+    } else {
+        let expanded = expand_local_path(trimmed_source, user_home);
+        let canonical_base = expanded.canonicalize().map_err(|_| {
+            AppError::not_found(format!(
+                "Local source directory not found: {}",
+                expanded.display()
+            ))
+        })?;
+        if !canonical_base.is_dir() {
+            return Err(AppError::invalid_config(format!(
+                "Local source '{}' is not a directory",
+                canonical_base.display()
+            )));
+        }
+        let target_dir = if let Some(sp) = subpath.map(str::trim).filter(|s| !s.is_empty()) {
+            let (_, resolved) = resolve_safe_subpath(&canonical_base, sp)?;
+            if !resolved.is_dir() {
+                return Err(AppError::invalid_config(format!(
+                    "Subpath '{}' is not a directory",
+                    sp
+                )));
+            }
+            resolved
+        } else {
+            canonical_base
+        };
+        let display_root = target_dir.to_string_lossy().into_owned();
+        ("local".to_string(), display_root, target_dir)
+    };
+
+    let (is_single_skill, discovered_dirs) =
+        discover_skills_in_dir(&scan_root, INSPECT_MAX_DEPTH)?;
+    let mut skills = Vec::with_capacity(discovered_dirs.len());
+    let mut warnings = Vec::new();
+
+    for (rel_path, skill_dir) in discovered_dirs {
+        let (analysis, scan_warns) = match scan_skill_dir_lenient(&skill_dir) {
+            Ok(res) => res,
+            Err(err) => {
+                warnings.push(format!(
+                    "Failed to analyze skill at '{}': {}",
+                    rel_path, err
+                ));
+                continue;
+            }
+        };
+        warnings.extend(scan_warns);
+
+        let content_sha256 = match hash_directory(&skill_dir) {
+            Ok(h) => h,
+            Err(err) => {
+                warnings.push(format!("Failed to hash skill at '{}': {}", rel_path, err));
+                continue;
+            }
+        };
+
+        let suggested_id = determine_skill_id(&skill_dir, &analysis, None)
+            .unwrap_or_else(|_| sanitize_suggested_id(&analysis.name));
+        let (already_in_store, store_sha256_matches) =
+            check_store_status(paths, db, &suggested_id, &content_sha256)?;
+
+        skills.push(InspectedSkill {
+            suggested_id,
+            rel_path,
+            name: analysis.name,
+            description: analysis.description,
+            capabilities: analysis.capabilities,
+            risk_level: analysis.risk_level,
+            tier_restriction: analysis.tier_restriction,
+            body_bytes: analysis.body_bytes,
+            content_sha256,
+            already_in_store,
+            store_sha256_matches,
+        });
+    }
+
+    let total_found = skills.len();
+    let already_synced_count = skills
+        .iter()
+        .filter(|s| s.already_in_store && s.store_sha256_matches)
+        .count();
+    let actionable_count = total_found.saturating_sub(already_synced_count);
+
+    Ok(InspectSourceReport {
+        source: trimmed_source.to_string(),
+        source_kind,
+        resolved_root: resolved_root_display,
+        is_single_skill,
+        total_found,
+        already_synced_count,
+        actionable_count,
+        skills,
+        warnings,
+    })
+}
+
+/// Batch-installs multiple skills from a local folder (expanding `~/`) or a Git repository
+/// (via a single shallow clone), enforcing strict relative-path boundary checks.
+pub fn add_skills_batch(
+    paths: &SkillScenePaths,
+    user_home: &Path,
+    db: &mut StateDb,
+    opts: BatchAddOptions,
+) -> Result<BatchAddResult> {
+    let trimmed_source = opts.source.trim().to_string();
+    if trimmed_source.is_empty() {
+        return Err(AppError::invalid_config(
+            "Source path or Git URL must not be empty",
+        ));
+    }
+
+    paths.ensure_layout()?;
+
+    let mut _git_staging_guard: Option<StagingDir> = None;
+    let (source_kind, canonical_base, git_url_and_base_subpath, resolved_commit) =
+        if is_git_source(&trimmed_source) {
+            let (url, eff_base_subpath) =
+                split_git_source_and_subpath(&trimmed_source, opts.base_subpath.as_deref())?;
+            let staging = StagingDir::create_in(&paths.store_dir(), "batch-git")?;
+            let commit = clone_git_source(&url, opts.git_ref.as_deref(), staging.path())?;
+            let canonical_clone = staging.path().canonicalize()?;
+            let base_dir = if let Some(ref sp) = eff_base_subpath {
+                let (_, resolved) = resolve_safe_subpath(&canonical_clone, sp)?;
+                if !resolved.is_dir() {
+                    return Err(AppError::not_found(format!(
+                        "Subdirectory '{}' not found in Git repository '{}'",
+                        sp, url
+                    )));
+                }
+                resolved
+            } else {
+                canonical_clone
+            };
+            _git_staging_guard = Some(staging);
+            (
+                "git".to_string(),
+                base_dir,
+                Some((url, eff_base_subpath)),
+                Some(commit),
+            )
+        } else {
+            let expanded = expand_local_path(&trimmed_source, user_home);
+            let canonical = expanded.canonicalize().map_err(|_| {
+                AppError::not_found(format!(
+                    "Local source directory not found: {}",
+                    expanded.display()
+                ))
+            })?;
+            if !canonical.is_dir() {
+                return Err(AppError::invalid_config(format!(
+                    "Local source '{}' is not a directory",
+                    canonical.display()
+                )));
+            }
+            let base_dir = if let Some(sp) = opts
+                .base_subpath
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (_, resolved) = resolve_safe_subpath(&canonical, sp)?;
+                if !resolved.is_dir() {
+                    return Err(AppError::invalid_config(format!(
+                        "Subpath '{}' is not a directory",
+                        sp
+                    )));
+                }
+                resolved
+            } else {
+                canonical
+            };
+            ("local".to_string(), base_dir, None, None)
+        };
+
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+    let mut warnings = Vec::new();
+
+    // Build target skill list: explicit subpaths (validated upfront) or auto-discovered skills
+    let targets: Vec<(String, PathBuf)> = if opts.subpaths.is_empty() {
+        let (_, discovered) = discover_skills_in_dir(&canonical_base, INSPECT_MAX_DEPTH)?;
+        if discovered.is_empty() {
+            warnings.push(format!(
+                "No skills containing SKILL.md were found under '{}'",
+                trimmed_source
+            ));
+        }
+        discovered
+    } else {
+        // Security gate: validate ALL requested subpaths before installing any skill so
+        // path traversal / escaping symlink payloads fail atomically with zero side effects.
+        let mut validated = Vec::new();
+        let mut seen_rel = BTreeSet::new();
+        for raw_sp in &opts.subpaths {
+            match resolve_safe_subpath(&canonical_base, raw_sp) {
+                Ok((norm_rel, resolved_dir)) => {
+                    if seen_rel.insert(norm_rel.clone()) {
+                        validated.push((norm_rel, resolved_dir));
+                    }
+                }
+                Err(err) if err.code() == ErrorCode::E_CAPABILITY_VIOLATION => {
+                    return Err(err);
+                }
+                Err(err) if err.code() == ErrorCode::E_INVALID_CONFIG => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    failed.push(BatchAddFailure {
+                        rel_path: raw_sp.trim().to_string(),
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+        validated
+    };
+
+    for (rel_path, skill_dir) in targets {
+        if !skill_dir.is_dir() || find_skill_md_file(&skill_dir).is_none() {
+            failed.push(BatchAddFailure {
+                rel_path,
+                error: format!(
+                    "Directory '{}' does not contain SKILL.md or skill.md",
+                    skill_dir.display()
+                ),
+            });
+            continue;
+        }
+
+        let analysis = match scan_skill_dir(&skill_dir) {
+            Ok(a) => a,
+            Err(err) => {
+                failed.push(BatchAddFailure {
+                    rel_path,
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let suggested_id = match determine_skill_id(&skill_dir, &analysis, None) {
+            Ok(id) => id,
+            Err(err) => {
+                failed.push(BatchAddFailure {
+                    rel_path,
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let content_sha256 = match hash_directory(&skill_dir) {
+            Ok(h) => h,
+            Err(err) => {
+                failed.push(BatchAddFailure {
+                    rel_path,
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let (already_in_store, store_sha256_matches) =
+            check_store_status(paths, db, &suggested_id, &content_sha256)?;
+
+        if already_in_store && store_sha256_matches && opts.skip_existing {
+            skipped.push(BatchAddSkipped {
+                rel_path,
+                suggested_id,
+                reason: "already_in_store".to_string(),
+            });
+            continue;
+        }
+
+        let item_uri = if let Some((ref url, ref base_sp)) = git_url_and_base_subpath {
+            let combined_sp = match (base_sp.as_deref(), rel_path.as_str()) {
+                (None, ".") => None,
+                (Some(b), ".") => Some(b.to_string()),
+                (None, r) => Some(r.to_string()),
+                (Some(b), r) => Some(format!("{}/{}", b.trim_end_matches('/'), r)),
+            };
+            match combined_sp {
+                Some(sp) => format!("{url}#{sp}"),
+                None => url.clone(),
+            }
+        } else {
+            skill_dir.to_string_lossy().into_owned()
+        };
+
+        let allow_overwrite =
+            opts.overwrite || (already_in_store && store_sha256_matches && !opts.skip_existing);
+
+        match install_from_local_dir(
+            paths,
+            db,
+            LocalInstallSpec {
+                source_dir: &skill_dir,
+                custom_id: Some(&suggested_id),
+                source_type: &source_kind,
+                source_uri: &item_uri,
+                resolved_commit: resolved_commit.clone(),
+                overwrite: allow_overwrite,
+            },
+        ) {
+            Ok(res) => {
+                warnings.extend(res.warnings.clone());
+                added.push(res);
+            }
+            Err(err) => {
+                failed.push(BatchAddFailure {
+                    rel_path,
+                    error: err.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(BatchAddResult {
+        source: trimmed_source,
+        source_kind,
+        added,
+        skipped,
+        failed,
+        warnings,
+    })
+}
+
+fn check_batch_hint_if_missing_skill_md(source_dir: &Path, display_source: &str) -> Result<()> {
+    if !source_dir.is_dir() || find_skill_md_file(source_dir).is_some() {
+        return Ok(());
+    }
+    let canonical = source_dir
+        .canonicalize()
+        .unwrap_or_else(|_| source_dir.to_path_buf());
+    if let Ok((false, nested)) = discover_skills_in_dir(&canonical, INSPECT_MAX_DEPTH) {
+        if !nested.is_empty() {
+            return Err(AppError::with_hint(
+                ErrorCode::E_INVALID_CONFIG,
+                format!(
+                    "Directory '{}' does not contain a top-level SKILL.md, but contains {} skill(s) in subdirectories",
+                    source_dir.display(),
+                    nested.len()
+                ),
+                format!(
+                    "Run `skillscene lib add {} --batch` (or `skillscene lib inspect {}`) to batch-import skills from this directory.",
+                    display_source, display_source
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Installs a skill into the central store from a local directory path or Git URL,
 /// filtering `.git` and escaping symlinks and running static capability scanning.
 pub fn add_skill(
@@ -891,6 +1570,7 @@ pub fn add_skill(
             Some(sp) => format!("{url}#{sp}"),
             None => url,
         };
+        check_batch_hint_if_missing_skill_md(&skill_src, &canonical_uri)?;
 
         install_from_local_dir(
             paths,
@@ -905,13 +1585,27 @@ pub fn add_skill(
             },
         )
     } else {
-        let src_path = PathBuf::from(&opts.source);
+        let src_path = if let Some(ref home) = opts.user_home {
+            expand_local_path(&opts.source, home)
+        } else if opts.source.trim() == "~"
+            || opts.source.trim().starts_with("~/")
+            || opts.source.trim().starts_with("~\\")
+        {
+            match resolve_user_home() {
+                Ok(home) => expand_local_path(&opts.source, &home),
+                Err(_) => PathBuf::from(opts.source.trim()),
+            }
+        } else {
+            PathBuf::from(opts.source.trim())
+        };
         let canonical = src_path.canonicalize().map_err(|_| {
             AppError::not_found(format!(
                 "Local skill source not found: {}",
                 src_path.display()
             ))
         })?;
+        check_batch_hint_if_missing_skill_md(&canonical, opts.source.trim())?;
+
         let uri = canonical.to_string_lossy().into_owned();
         install_from_local_dir(
             paths,
@@ -1679,5 +2373,245 @@ mod tests {
         set_skill_note(&db, "deploy-helper", "Will be pruned on remove").unwrap();
         remove_skill(&paths, &mut db, "deploy-helper").unwrap();
         assert!(db.get_skill_note("deploy-helper").unwrap().is_none());
+    }
+
+    #[test]
+    fn expand_local_path_handles_tilde_and_regular_paths() {
+        let home = Path::new("/tmp/fake-user-home");
+        assert_eq!(expand_local_path("~", home), PathBuf::from("/tmp/fake-user-home"));
+        assert_eq!(
+            expand_local_path("~/my-skills/pack", home),
+            PathBuf::from("/tmp/fake-user-home/my-skills/pack")
+        );
+        assert_eq!(
+            expand_local_path("/abs/path", home),
+            PathBuf::from("/abs/path")
+        );
+    }
+
+    #[test]
+    fn inspect_source_and_batch_add_local_folder_and_reject_traversal() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("user-home");
+        let ss_home = tmp.path().join("ss-home");
+        let paths = SkillScenePaths::from_home(&ss_home);
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        // Build a multi-skill folder under ~/skill-pack:
+        // - new-skill (brand new) + nested references/nested-doc/SKILL.md (must be pruned!)
+        // - synced-skill (already installed with identical content)
+        // - updated-skill (already installed, but local folder has newer content)
+        // - .git/hidden-skill, .hidden-dir/ghost, node_modules/pkg, managed-out/.skillscene-managed.json (all skipped!)
+        let pack = fake_home.join("skill-pack");
+        write_sample_skill(&pack.join("skills/new-skill"), "new-skill", "Brand new skill", "# New");
+        write_sample_skill(
+            &pack.join("skills/new-skill/references/nested-doc"),
+            "nested-doc",
+            "Must be pruned",
+            "# Ignored nested",
+        );
+        write_sample_skill(
+            &pack.join("skills/synced-skill"),
+            "synced-skill",
+            "Already synced",
+            "# Synced v1",
+        );
+        write_sample_skill(
+            &pack.join("skills/updated-skill"),
+            "updated-skill",
+            "Updated local version",
+            "# Updated v2",
+        );
+        write_sample_skill(&pack.join(".git/git-skill"), "git-skill", "Skip .git", "# Skip");
+        write_sample_skill(&pack.join(".hidden/ghost"), "ghost", "Skip hidden", "# Skip");
+        write_sample_skill(&pack.join("node_modules/pkg"), "pkg", "Skip node_modules", "# Skip");
+        write_sample_skill(
+            &pack.join("managed-out"),
+            "managed-out",
+            "Skip managed",
+            "# Managed",
+        );
+        fs::write(pack.join("managed-out/.skillscene-managed.json"), "{}").unwrap();
+
+        // Pre-install synced-skill (exact same) and updated-skill (older v1)
+        add_skill(
+            &paths,
+            &mut db,
+            AddSkillOptions {
+                source: "~/skill-pack/skills/synced-skill".to_string(),
+                user_home: Some(fake_home.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let old_upd_src = tmp.path().join("old-updated");
+        write_sample_skill(&old_upd_src, "updated-skill", "Old v1", "# Updated v1");
+        add_skill(
+            &paths,
+            &mut db,
+            AddSkillOptions {
+                source: old_upd_src.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Single-skill add on parent folder gives clear --batch hint
+        let hint_err = add_skill(
+            &paths,
+            &mut db,
+            AddSkillOptions {
+                source: "~/skill-pack".to_string(),
+                user_home: Some(fake_home.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(hint_err.code(), ErrorCode::E_INVALID_CONFIG);
+        assert!(hint_err.hint().unwrap_or("").contains("--batch"));
+
+        // 2. inspect_source with ~/ expansion finds exactly 3 skills (pruned nested & ignored dirs)
+        let report = inspect_source(&paths, &fake_home, &db, "~/skill-pack", None, None).unwrap();
+        assert_eq!(report.source_kind, "local");
+        assert!(!report.is_single_skill);
+        assert_eq!(report.total_found, 3);
+        assert_eq!(report.already_synced_count, 1);
+        assert_eq!(report.actionable_count, 2);
+
+        let by_id: BTreeMap<&str, &InspectedSkill> = report
+            .skills
+            .iter()
+            .map(|s| (s.suggested_id.as_str(), s))
+            .collect();
+        assert!(!by_id["new-skill"].already_in_store);
+        assert!(by_id["synced-skill"].already_in_store && by_id["synced-skill"].store_sha256_matches);
+        assert!(
+            by_id["updated-skill"].already_in_store && !by_id["updated-skill"].store_sha256_matches
+        );
+
+        // 3. Path traversal in subpaths must be rejected atomically with E_CAPABILITY_VIOLATION
+        let trav_err = add_skills_batch(
+            &paths,
+            &fake_home,
+            &mut db,
+            BatchAddOptions {
+                source: "~/skill-pack".to_string(),
+                subpaths: vec!["../outside".to_string()],
+                overwrite: true,
+                skip_existing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(trav_err.code(), ErrorCode::E_CAPABILITY_VIOLATION);
+
+        // Escaping symlink subpath is also rejected
+        let outside = tmp.path().join("outside-skill");
+        write_sample_skill(&outside, "outside-skill", "Outside", "# Outside");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, pack.join("escape-link")).unwrap();
+            let esc_err = add_skills_batch(
+                &paths,
+                &fake_home,
+                &mut db,
+                BatchAddOptions {
+                    source: "~/skill-pack".to_string(),
+                    subpaths: vec!["escape-link".to_string()],
+                    overwrite: true,
+                    skip_existing: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(esc_err.code(), ErrorCode::E_CAPABILITY_VIOLATION);
+        }
+
+        // 4. Batch add auto-discovers all 3: adds new-skill, overwrites updated-skill, skips synced-skill
+        let batch = add_skills_batch(
+            &paths,
+            &fake_home,
+            &mut db,
+            BatchAddOptions {
+                source: "~/skill-pack".to_string(),
+                subpaths: vec![],
+                overwrite: true,
+                skip_existing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.source_kind, "local");
+        assert_eq!(batch.added.len(), 2);
+        assert_eq!(batch.skipped.len(), 1);
+        assert_eq!(batch.skipped[0].suggested_id, "synced-skill");
+        assert_eq!(batch.skipped[0].reason, "already_in_store");
+        assert!(batch.failed.is_empty());
+
+        // Re-inspect now shows all 3 synced, 0 actionable
+        let after = inspect_source(&paths, &fake_home, &db, "~/skill-pack", None, None).unwrap();
+        assert_eq!(after.total_found, 3);
+        assert_eq!(after.already_synced_count, 3);
+        assert_eq!(after.actionable_count, 0);
+    }
+
+    #[test]
+    fn inspect_and_batch_add_multi_skill_git_repo_in_single_clone() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let ss_home = tmp.path().join("ss-home");
+        let paths = SkillScenePaths::from_home(&ss_home);
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        let repo = tmp.path().join("multi-skill-repo");
+        write_sample_skill(&repo.join("skills/alpha"), "alpha", "Alpha rules", "# Alpha");
+        write_sample_skill(&repo.join("skills/beta"), "beta", "Beta rules", "# Beta");
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial multi-skill repo"]);
+
+        let git_url = format!("file://{}", repo.display());
+        let inspected = inspect_source(&paths, &fake_home, &db, &git_url, None, None).unwrap();
+        assert_eq!(inspected.source_kind, "git");
+        assert!(!inspected.is_single_skill);
+        assert_eq!(inspected.total_found, 2);
+        assert_eq!(inspected.actionable_count, 2);
+
+        let batch = add_skills_batch(
+            &paths,
+            &fake_home,
+            &mut db,
+            BatchAddOptions {
+                source: git_url.clone(),
+                subpaths: vec!["skills/alpha".to_string(), "skills/beta".to_string()],
+                overwrite: false,
+                skip_existing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.source_kind, "git");
+        assert_eq!(batch.added.len(), 2);
+        assert!(batch.skipped.is_empty());
+        assert!(batch.failed.is_empty());
+
+        // Each installed skill keeps its exact `#subpath` source_uri so `lib update` works later
+        let alpha_rec = db.get_skill("alpha").unwrap().unwrap();
+        assert_eq!(alpha_rec.source_type, "git");
+        assert_eq!(alpha_rec.source_uri, format!("{git_url}#skills/alpha"));
+        assert!(alpha_rec.resolved_commit.is_some());
     }
 }
