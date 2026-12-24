@@ -1652,6 +1652,22 @@ kbd {
   border-color: var(--ink-primary);
 }
 
+.target-chip--more {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--bg-canvas);
+  font-family: inherit;
+  text-align: left;
+  align-items: center;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .target-chip--more:hover {
+    background: var(--bg-surface);
+    border-color: var(--ink-primary);
+  }
+}
+
 .target-chip input {
   margin-top: 3px;
   accent-color: var(--ink-primary);

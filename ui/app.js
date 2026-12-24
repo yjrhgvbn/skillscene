@@ -3087,6 +3087,8 @@ async function loadSyncView() {
   renderDeployControls();
 }
 
+const MAX_MAIN_EXTRA_DETECTED = 5;
+
 function getMainVisibleTools(allTools) {
   const selectedAndDetected = [];
   const selectedOnly = [];
@@ -3100,13 +3102,20 @@ function getMainVisibleTools(allTools) {
     else if (isDet) detectedOnly.push(t);
   }
 
-  const combined = [...selectedAndDetected, ...selectedOnly, ...detectedOnly];
-  if (combined.length > 0) return combined;
+  const extraDetected = detectedOnly.slice(0, MAX_MAIN_EXTRA_DETECTED);
+  const hiddenDetectedCount = Math.max(0, detectedOnly.length - MAX_MAIN_EXTRA_DETECTED);
+  const combined = [...selectedAndDetected, ...selectedOnly, ...extraDetected];
+  if (combined.length > 0) {
+    return { visible: combined, hiddenDetectedCount };
+  }
 
   // Fallback to 5 popular defaults when nothing is selected or detected
   const fallbackKeys = new Set(TOP5_TOOLS.map((t) => t.key));
   const fallback = allTools.filter((t) => fallbackKeys.has(t.key));
-  return fallback.length > 0 ? fallback : allTools.slice(0, 5);
+  return {
+    visible: fallback.length > 0 ? fallback : allTools.slice(0, 5),
+    hiddenDetectedCount: 0,
+  };
 }
 
 function formatToolChipPathHint(tool) {
@@ -3198,10 +3207,14 @@ function matchesToolSearch(tool, rawQuery) {
   return hay.includes(q);
 }
 
-async function openToolPickerModal() {
+async function openToolPickerModal(initialCategory = 'all') {
   await loadToolsCatalog();
   const draftSelected = new Set(state.deployTargets);
-  let activeCategory = 'all'; // all | detected | coding | assistant | custom
+  const validCategories = new Set(['all', 'detected', 'coding', 'assistant', 'custom']);
+  let activeCategory =
+    typeof initialCategory === 'string' && validCategories.has(initialCategory)
+      ? initialCategory
+      : 'all';
   let searchQuery = '';
   let customPanelOpen = false;
   let pendingDeleteKey = null;
@@ -3649,7 +3662,7 @@ function syncTakeoverUi() {
 
 function renderDeployControls() {
   const allTools = getAllCatalogTools();
-  const visibleTools = getMainVisibleTools(allTools);
+  const { visible: visibleTools, hiddenDetectedCount } = getMainVisibleTools(allTools);
   const detectedCount =
     state.toolsCatalog?.detected_count ?? allTools.filter((t) => t.detected).length;
   const customCount =
@@ -3664,34 +3677,53 @@ function renderDeployControls() {
 
   const selectDetBtn = document.getElementById('btn-select-detected-tools');
   if (selectDetBtn) {
-    selectDetBtn.classList.toggle('is-hidden', detectedCount === 0);
+    selectDetBtn.classList.toggle('is-hidden', detectedCount === 0 || detectedCount > 10);
   }
 
   const listEl = document.getElementById('deploy-targets-list');
-  listEl.innerHTML = visibleTools
-    .map((t) => {
-      const checked = state.deployTargets.has(t.key);
-      const displayName = t.display_name || humanizeToolName(t.key);
-      const pathHint = formatToolChipPathHint(t);
-      const pillHtml = t.detected
-        ? '<span class="tool-pill tool-pill--detected"><span class="tool-dot" aria-hidden="true"></span>本机已安装</span>'
-        : t.is_custom
-          ? '<span class="tool-pill tool-pill--custom">自定义</span>'
-          : '';
-      return `
-        <label class="target-chip ${checked ? 'is-checked' : ''}">
-          <input type="checkbox" data-deploy-target="${escapeAttr(t.key)}" ${checked ? 'checked' : ''}>
+  const overflowChipHtml =
+    hiddenDetectedCount > 0
+      ? `
+        <button class="target-chip target-chip--more" id="btn-more-detected-tools" type="button">
           <div class="target-chip-body">
             <div class="target-chip-head">
-              <span class="target-chip-title">${escapeHtml(displayName)}</span>
-              ${pillHtml}
+              <span class="target-chip-title tabular">+ 还有 ${hiddenDetectedCount} 个本机已检测工具</span>
             </div>
-            <div class="target-chip-path" title="${escapeAttr(pathHint)}">${escapeHtml(pathHint)}</div>
+            <div class="target-chip-path">点击打开「本机已安装」列表按需勾选</div>
           </div>
-        </label>
-      `;
-    })
-    .join('');
+        </button>
+      `
+      : '';
+
+  listEl.innerHTML =
+    visibleTools
+      .map((t) => {
+        const checked = state.deployTargets.has(t.key);
+        const displayName = t.display_name || humanizeToolName(t.key);
+        const pathHint = formatToolChipPathHint(t);
+        const pillHtml = t.detected
+          ? '<span class="tool-pill tool-pill--detected"><span class="tool-dot" aria-hidden="true"></span>本机已安装</span>'
+          : t.is_custom
+            ? '<span class="tool-pill tool-pill--custom">自定义</span>'
+            : '';
+        return `
+          <label class="target-chip ${checked ? 'is-checked' : ''}">
+            <input type="checkbox" data-deploy-target="${escapeAttr(t.key)}" ${checked ? 'checked' : ''}>
+            <div class="target-chip-body">
+              <div class="target-chip-head">
+                <span class="target-chip-title">${escapeHtml(displayName)}</span>
+                ${pillHtml}
+              </div>
+              <div class="target-chip-path" title="${escapeAttr(pathHint)}">${escapeHtml(pathHint)}</div>
+            </div>
+          </label>
+        `;
+      })
+      .join('') + overflowChipHtml;
+
+  document.getElementById('btn-more-detected-tools')?.addEventListener('click', () => {
+    openToolPickerModal('detected');
+  });
 
   listEl.querySelectorAll('[data-deploy-target]').forEach((input) => {
     input.addEventListener('change', () => {
