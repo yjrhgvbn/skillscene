@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0; defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive_ext: tar.gz
+            bin_name: skillscene
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive_ext: tar.gz
+            bin_name: skillscene
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive_ext: tar.gz
+            bin_name: skillscene
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            archive_ext: tar.gz
+            bin_name: skillscene
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_name: skillscene.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version tag (Unix)
+        if: runner.os != 'Windows'
+        id: version_unix
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_TAG="${{ inputs.tag }}"
+            if [ -z "$RAW_TAG" ]; then
+              PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+              RAW_TAG="v${PKG_VER}"
+            fi
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$RAW_TAG" in
+            v*) TAG="$RAW_TAG" ;;
+            *)  TAG="v${RAW_TAG}" ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve release version tag (Windows)
+        if: runner.os == 'Windows'
+        id: version_win
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $rawTag = "${{ inputs.tag }}"
+            if ([string]::IsNullOrWhiteSpace($rawTag)) {
+              $pkgVer = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+              $rawTag = "v$pkgVer"
+            }
+          } else {
+            $rawTag = "$env:GITHUB_REF_NAME"
+          }
+          if (-not $rawTag.StartsWith('v')) {
+            $rawTag = "v$rawTag"
+          }
+          "tag=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install Rust toolchain and target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+          cargo --version
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package Unix tar.gz archive
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.version_unix.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          ARCHIVE="skillscene-${TAG}-${TARGET}.tar.gz"
+          mkdir -p dist stage
+          cp "target/${TARGET}/release/${{ matrix.bin_name }}" stage/
+          chmod +x "stage/${{ matrix.bin_name }}"
+          cp README.md LICENSE stage/
+          tar -czf "dist/${ARCHIVE}" -C stage .
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Package Windows zip archive
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.version_win.outputs.tag }}"
+          $target = "${{ matrix.target }}"
+          $archive = "skillscene-$tag-$target.zip"
+          New-Item -ItemType Directory -Path dist, stage -Force | Out-Null
+          Copy-Item "target\$target\release\${{ matrix.bin_name }}" stage\
+          Copy-Item README.md, LICENSE stage\
+          Compress-Archive -Path stage\* -DestinationPath "dist\$archive" -Force
+          Get-Item "dist\$archive"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_TAG="${{ inputs.tag }}"
+            if [ -z "$RAW_TAG" ]; then
+              PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+              RAW_TAG="v${PKG_VER}"
+            fi
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$RAW_TAG" in
+            v*) TAG="$RAW_TAG" ;;
+            *)  TAG="v${RAW_TAG}" ;;
+          esac
+
+          (
+            cd dist
+            sha256sum skillscene-* > checksums.txt
+            cat checksums.txt
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "SkillScene ${TAG}" \
+              --generate-notes
+          fi

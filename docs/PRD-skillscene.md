@@ -1,7 +1,7 @@
 # PRD: SkillScene — AI-Native 声明式技能与场景编译器
 
 > 版本：v0.2 产品定稿（基于 v0.1.0 已验证底座与第 1 轮决策树对齐）
-> 仓库：`/Users/wu/Desktop/github/skillscene`
+> 仓库：https://github.com/yjrhgvbn/skillscene
 
 ---
 
