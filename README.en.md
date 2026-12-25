@@ -7,11 +7,21 @@ Manage all your AI agent skills (`SKILL.md`) across coding tools and assistants 
 - **57+ AI Tools Auto-Detected & One-Click Sync**: Built-in support for Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Windsurf, Kiro, and 50+ more tools plus custom directories. Toggle any tool to sync automatically.
 - **Workbench Peer Management + Dedicated Scene Detail**: Manage standalone skills and scenes side-by-side with per-item switches, multi-select batch actions (create scene, update, toggle, delete), AI-assisted scene creation prompts, and one-click cleanup of exclusive test skills when deleting a scene.
 - **Built-in `skills.sh` Discovery, Auto-Updates & IDE File Explorer**: Search and preview popular `skills.sh` community skills and install in one click; check/apply updates individually or in batch; create and edit `SKILL.md` and bundled assets (Markdown preview/edit, code, images, and live font specimens).
-- **3-Level Force-Into-Scene-Subdirectory, Workspace Subdirs & Bilingual UI**: Control whether scripted skills inside scenes bundle into `scene-<id>/references/<skill>/` (globally, per scene, or per skill); pin skills/scenes to monorepo subdirectories automatically or forcefully; switch between Simplified Chinese and English for both the UI and the bundled `manage-skillscene` AI skill.
+- **3-Level Force-Into-Scene-Subdirectory, Workspace Subdirs & Bilingual UI**: Control whether scripted skills inside scenes bundle into `scene-<id>/references/<skill>/` (globally, per scene, or per skill); pin skills/scenes to monorepo subdirectories automatically or forcefully; switch between Simplified Chinese and English for both the UI and the bundled `skillscene` AI skill.
 
 ---
 
 ## Install (Zero-Compile, No Rust Required)
+
+### Option 1: Install Directly via `skills.sh` (Zero CLI Pre-Install)
+
+```sh
+npx skills add yjrhgvbn/skillscene
+```
+
+Start using `skillscene` in your AI assistant right away — on first run, the bundled bootstrapper automatically downloads the SHA-256-verified official release binary and executes commands (including launching the local Web UI).
+
+### Option 2: One-Line CLI Installer (Auto-Detects Tools & Deploys Skill)
 
 **macOS / Linux:**
 
@@ -25,7 +35,11 @@ curl -fsSL https://raw.githubusercontent.com/yjrhgvbn/skillscene/main/install.sh
 irm https://raw.githubusercontent.com/yjrhgvbn/skillscene/main/install.ps1 | iex
 ```
 
-Or download a prebuilt single-binary archive directly from [GitHub Releases](https://github.com/yjrhgvbn/skillscene/releases/latest), extract it, and run `./skillscene bridge install --with-meta-skill --promote-meta-skill --lang en`.
+Or download a prebuilt single-binary archive directly from [GitHub Releases](https://github.com/yjrhgvbn/skillscene/releases/latest), extract it, and run one command:
+
+```sh
+./skillscene init
+```
 
 <details>
 <summary>Developers: Build from source (requires Rust; Node / pnpm only if editing frontend)</summary>
@@ -36,7 +50,7 @@ cd skillscene
 # If you modified web-ui/, rebuild the embedded static bundle first:
 # (cd web-ui && pnpm install && pnpm build)
 cargo build --release
-./target/release/skillscene bridge install --with-meta-skill --promote-meta-skill --lang en
+./target/release/skillscene init
 ```
 
 </details>
@@ -63,6 +77,7 @@ Your browser opens the embedded React + Base UI dashboard (single binary, zero r
 ## Common CLI Commands
 
 ```bash
+skillscene init                                              # One-step setup: install CLI, detect AI tools, deploy `skillscene` skill & sync
 skillscene ui                                                # Open the local Web UI dashboard
 skillscene upgrade                                           # Check & upgrade SkillScene CLI (--check for check-only; alias: self-update)
 skillscene lib discover react                                # Search community skills on skills.sh

@@ -375,9 +375,9 @@ const zhCN = {
   settingsSubdirProjectPath: '当前工作区：{path}',
 
   settingsLangTitle: '界面语言与多语言管理技能',
-  settingsLangSubtitle: '支持手动切换界面语言，并为 AI 助手切换对应语言的内置管理技能（manage-skillscene）。',
+  settingsLangSubtitle: '支持手动切换界面语言，并为 AI 助手切换对应语言的内置管理技能（skillscene）。',
   settingsUiLangLabel: '界面显示语言',
-  settingsMetaLangLabel: 'AI 管理技能语言 (manage-skillscene)',
+  settingsMetaLangLabel: 'AI 管理技能语言 (skillscene)',
   settingsMetaLangDesc: '决定 AI 读取的「管理 SkillScene 指南」使用哪种语言版本，可与界面语言独立设置。',
   settingsMetaSyncBtn: '切换并同步管理技能',
   settingsMetaPreviewToggle: '预览当前语言的管理技能文档',
@@ -752,9 +752,9 @@ const en: Dict = {
   settingsSubdirProjectPath: 'Workspace: {path}',
 
   settingsLangTitle: 'Language & Management Skill',
-  settingsLangSubtitle: 'Switch UI language and choose the language version of the bundled AI management skill (manage-skillscene).',
+  settingsLangSubtitle: 'Switch UI language and choose the language version of the bundled AI management skill (skillscene).',
   settingsUiLangLabel: 'Interface Language',
-  settingsMetaLangLabel: 'Management Skill Language (manage-skillscene)',
+  settingsMetaLangLabel: 'Management Skill Language (skillscene)',
   settingsMetaLangDesc: 'Choose which language edition of the SkillScene management guide your AI reads.',
   settingsMetaSyncBtn: 'Switch & Sync Management Skill',
   settingsMetaPreviewToggle: 'Preview management skill in selected language',

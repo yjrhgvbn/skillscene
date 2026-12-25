@@ -14,8 +14,9 @@ Usage:
   curl -fsSL https://raw.githubusercontent.com/yjrhgvbn/skillscene/main/install.sh | sh -s -- [OPTIONS]
 
 Options:
-  --version <ver>     Install a specific release tag (e.g. v0.1.0); overrides SKILLSCENE_VERSION
-  --no-meta-skill     Install only the CLI bridge without bundling manage-skillscene Meta-Skill
+  --version <ver>     Install a specific release tag (e.g. v0.2.1); overrides SKILLSCENE_VERSION
+  --no-skill          Install only the CLI binary without deploying the bundled skillscene skill
+  --no-meta-skill     Alias for --no-skill
   -h, --help          Show this help message
 
 Environment variables:
@@ -26,7 +27,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --no-meta-skill)
+        --no-skill|--no-meta-skill)
             INSTALL_META_SKILL=0
             shift
             ;;
@@ -187,11 +188,11 @@ fi
 chmod +x "$BIN_PATH"
 
 if [ "$INSTALL_META_SKILL" -eq 1 ]; then
-    echo "  Installing CLI bridge and bundled manage-skillscene Meta-Skill..."
-    "$BIN_PATH" bridge install --with-meta-skill --promote-meta-skill
+    echo "  Initializing SkillScene (auto-detecting AI tools & deploying skillscene skill)..."
+    "$BIN_PATH" init
 else
-    echo "  Installing CLI bridge (--no-meta-skill)..."
-    "$BIN_PATH" bridge install
+    echo "  Installing SkillScene CLI binary (--no-skill)..."
+    "$BIN_PATH" init --no-skill --no-sync
 fi
 
 INSTALL_HOME="${SKILLSCENE_HOME:-$HOME/.skillscene}"

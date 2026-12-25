@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::{DetectedToolInfo, ToolRegistry};
 use crate::cli::{
     parse_tool_targets, BridgeCommand, CleanArgs, CliContext, CommandOutput, CompileArgs,
-    DemoteTierArg, FindArgs, LibCommand, LoadArgs, ProjectCommand, ProjectSubdirCommand,
+    DemoteTierArg, FindArgs, InitArgs, LibCommand, LoadArgs, ProjectCommand, ProjectSubdirCommand,
     PromoteTierArg, SceneCommand, ScopeArg, SingleScopeArg, SnapshotsArgs, ToolsCommand, UiArgs,
     UndoArgs,
 };
@@ -36,10 +36,29 @@ use crate::store::{
     ListSkillsFilter, ProcessLock, SnapshotRecord, StateDb,
 };
 
-const BUNDLED_META_SKILL_EN: &str =
-    include_str!("../../meta-skill/manage-skillscene/SKILL.en.md");
-const BUNDLED_META_SKILL_ZH_CN: &str =
-    include_str!("../../meta-skill/manage-skillscene/SKILL.zh-CN.md");
+/// Canonical ID of the bundled management skill deployed by `skillscene init` / `bridge install`.
+pub const META_SKILL_ID: &str = "skillscene";
+/// Legacy ID used in v0.1.0–v0.2.0, automatically migrated to `skillscene` on init/upgrade.
+pub const LEGACY_META_SKILL_ID: &str = "manage-skillscene";
+
+const BUNDLED_META_SKILL_EN: &str = include_str!("../../meta-skill/skillscene/SKILL.en.md");
+const BUNDLED_META_SKILL_ZH_CN: &str = include_str!("../../meta-skill/skillscene/SKILL.zh-CN.md");
+
+/// Detects preferred default language (`zh-CN` or `en`) from system locale environment variables.
+pub fn detect_system_meta_lang() -> &'static str {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("C") && !trimmed.eq_ignore_ascii_case("POSIX") {
+                if trimmed.to_ascii_lowercase().starts_with("zh") {
+                    return "zh-CN";
+                }
+                return "en";
+            }
+        }
+    }
+    "en"
+}
 
 /// Normalizes a language tag to one of the supported meta-skill language codes (`zh-CN` or `en`).
 pub fn normalize_meta_skill_lang(raw: &str) -> &'static str {
@@ -1278,8 +1297,9 @@ pub fn seamless_sync_impl(ctx: &CliContext) -> Result<CompileReport> {
     )
 }
 
-/// Switches the installed `manage-skillscene` Meta-Skill to the chosen language (`zh-CN` or `en`),
-/// persists `meta_skill_lang` in SQLite `app_settings`, and optionally syncs immediately.
+/// Switches the installed `skillscene` management skill to the chosen language (`zh-CN` or `en`),
+/// migrates any legacy `manage-skillscene` entry, persists `meta_skill_lang` in SQLite `app_settings`,
+/// and optionally syncs immediately.
 pub fn set_meta_skill_lang_impl(
     ctx: &CliContext,
     lang: &str,
@@ -1303,7 +1323,7 @@ pub fn set_meta_skill_lang_impl(
             &mut db,
             AddSkillOptions {
                 source: tmp_dir.to_string_lossy().into_owned(),
-                skill_id: Some("manage-skillscene".to_string()),
+                skill_id: Some(META_SKILL_ID.to_string()),
                 subpath: None,
                 git_ref: None,
                 overwrite: true,
@@ -1312,6 +1332,10 @@ pub fn set_meta_skill_lang_impl(
         );
         let _ = fs::remove_dir_all(&tmp_dir);
         res?;
+        let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+        if migrate_legacy_meta_skill(ctx, &db, &mut cfg) {
+            let _ = cfg.save(&ctx.paths.scenes_yaml());
+        }
         db.set_app_setting("meta_skill_lang", norm_lang)?;
     }
 
@@ -3551,27 +3575,79 @@ pub struct BridgeInstallOutput {
     pub meta_skill_promoted: bool,
 }
 
+/// Migrates legacy `manage-skillscene` references & store entry cleanly to `skillscene`.
+/// Returns `true` if any legacy reference or store entry was cleaned up.
+fn migrate_legacy_meta_skill(
+    ctx: &CliContext,
+    db: &StateDb,
+    cfg: &mut GlobalConfig,
+) -> bool {
+    let mut changed = false;
+
+    let had_legacy_direct = cfg.direct.iter().any(|d| d.id == LEGACY_META_SKILL_ID);
+    if had_legacy_direct {
+        cfg.direct.retain(|d| d.id != LEGACY_META_SKILL_ID);
+        if !cfg.direct.iter().any(|d| d.id == META_SKILL_ID) {
+            cfg.direct.push(DirectSkillEntry {
+                id: META_SKILL_ID.to_string(),
+                reason: Some("control-plane".to_string()),
+            });
+        }
+        changed = true;
+    }
+
+    for sc in cfg.scenes.values_mut() {
+        let had_legacy = sc.skills.iter().any(|m| m.id == LEGACY_META_SKILL_ID);
+        if had_legacy {
+            let already_has_new = sc.skills.iter().any(|m| m.id == META_SKILL_ID);
+            if already_has_new {
+                sc.skills.retain(|m| m.id != LEGACY_META_SKILL_ID);
+            } else {
+                for m in &mut sc.skills {
+                    if m.id == LEGACY_META_SKILL_ID {
+                        m.id = META_SKILL_ID.to_string();
+                    }
+                }
+            }
+            changed = true;
+        }
+    }
+
+    if db.get_skill(LEGACY_META_SKILL_ID).ok().flatten().is_some() {
+        let _ = db.delete_skill(LEGACY_META_SKILL_ID);
+        changed = true;
+    }
+    let legacy_dir = ctx.paths.skill_dir(LEGACY_META_SKILL_ID);
+    if legacy_dir.exists() {
+        let _ = fs::remove_dir_all(&legacy_dir);
+        changed = true;
+    }
+
+    changed
+}
+
 fn install_bundled_meta_skill(
     ctx: &CliContext,
     db: &mut StateDb,
     explicit_path: Option<&Path>,
     lang: Option<&str>,
     overwrite: bool,
-) -> Result<()> {
+) -> Result<&'static str> {
     if let Some(p) = explicit_path {
         add_skill(
             &ctx.paths,
             db,
             AddSkillOptions {
                 source: p.to_string_lossy().into_owned(),
-                skill_id: Some("manage-skillscene".to_string()),
+                skill_id: Some(META_SKILL_ID.to_string()),
                 subpath: None,
                 git_ref: None,
                 overwrite,
                 user_home: Some(ctx.user_home.clone()),
             },
         )?;
-        return Ok(());
+        let chosen = lang.map(normalize_meta_skill_lang).unwrap_or("en");
+        return Ok(chosen);
     }
 
     let chosen_lang = lang
@@ -3581,7 +3657,7 @@ fn install_bundled_meta_skill(
                 .ok()
                 .flatten()
                 .map(|s| normalize_meta_skill_lang(&s))
-                .unwrap_or("en")
+                .unwrap_or_else(detect_system_meta_lang)
         });
     let (norm_lang, content) = bundled_meta_skill_for_lang(chosen_lang);
 
@@ -3600,7 +3676,7 @@ fn install_bundled_meta_skill(
         db,
         AddSkillOptions {
             source: tmp_dir.to_string_lossy().into_owned(),
-            skill_id: Some("manage-skillscene".to_string()),
+            skill_id: Some(META_SKILL_ID.to_string()),
             subpath: None,
             git_ref: None,
             overwrite,
@@ -3610,7 +3686,215 @@ fn install_bundled_meta_skill(
     let _ = fs::remove_dir_all(&tmp_dir);
     res?;
     let _ = db.set_app_setting("meta_skill_lang", norm_lang);
-    Ok(())
+    Ok(norm_lang)
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitOutput {
+    pub bridge_path: PathBuf,
+    pub version: String,
+    pub fresh_config: bool,
+    pub detected_tools: Vec<String>,
+    pub targets: Vec<String>,
+    pub skill_id: String,
+    pub skill_lang: Option<String>,
+    pub skill_installed: bool,
+    pub migrated_legacy_skill: bool,
+    pub synced: bool,
+    pub deployed_paths: Vec<String>,
+}
+
+/// One-step `skillscene init`: installs CLI binary to `~/.skillscene/bin/skillscene`,
+/// auto-detects installed AI tools on fresh setup, installs & promotes the bundled `skillscene` skill
+/// (migrating any legacy `manage-skillscene`), and immediately syncs it into active AI tool directories.
+pub fn handle_init(ctx: &CliContext, args: InitArgs) -> Result<CommandOutput> {
+    let mut warnings = Vec::new();
+    let scenes_yaml_path = ctx.paths.scenes_yaml();
+    let fresh_config = !scenes_yaml_path.is_file();
+
+    let (
+        bridge_path,
+        detected_tools,
+        targets,
+        skill_lang,
+        skill_installed,
+        migrated_legacy_skill,
+    ) = {
+        let _lock = acquire_write_lock(ctx)?;
+        let mut db = open_db(ctx)?;
+        let current_exe = std::env::current_exe()?;
+        let bridge_path = ctx
+            .paths
+            .install_bridge(&current_exe, env!("CARGO_PKG_VERSION"))?;
+
+        let mut cfg = GlobalConfig::load_or_default(&scenes_yaml_path)?;
+        let registry = ToolRegistry::with_custom(&cfg.custom_tools);
+        let detected_infos = registry.list_with_detection(&ctx.user_home, None, true);
+        let detected_keys: Vec<String> = detected_infos.iter().map(|t| t.key.clone()).collect();
+
+        let mut cfg_dirty = fresh_config;
+        if !args.targets.is_empty() {
+            let parsed = parse_tool_targets(&args.targets)?;
+            registry.validate_targets(&parsed)?;
+            cfg.defaults.targets = parsed;
+            cfg_dirty = true;
+        } else if fresh_config && !detected_keys.is_empty() {
+            // Auto-select top detected tools (registry is ordered by popularity) without
+            // accidentally flooding dozens of stale directories on machines with many prior installs.
+            let detected_targets: Vec<ToolTarget> = detected_keys
+                .iter()
+                .take(6)
+                .filter_map(|k| ToolTarget::parse(k).ok())
+                .collect();
+            if !detected_targets.is_empty() {
+                cfg.defaults.targets = detected_targets;
+                cfg_dirty = true;
+            }
+        }
+
+        let mut skill_lang: Option<String> = None;
+        let mut skill_installed = false;
+        let mut migrated = false;
+
+        if !args.no_skill {
+            let explicit_lang = args.lang.as_deref();
+            let chosen = if explicit_lang.is_some() {
+                explicit_lang
+            } else if fresh_config {
+                Some(detect_system_meta_lang())
+            } else {
+                None
+            };
+            let norm_lang = install_bundled_meta_skill(ctx, &mut db, None, chosen, true)?;
+            skill_lang = Some(norm_lang.to_string());
+            skill_installed = true;
+
+            if fresh_config {
+                let _ = db.set_app_setting("ui_lang", norm_lang);
+            }
+
+            migrated = migrate_legacy_meta_skill(ctx, &db, &mut cfg);
+            if !cfg.direct.iter().any(|d| d.id == META_SKILL_ID) {
+                cfg.direct.push(DirectSkillEntry {
+                    id: META_SKILL_ID.to_string(),
+                    reason: Some("control-plane".to_string()),
+                });
+                cfg_dirty = true;
+            } else if migrated {
+                cfg_dirty = true;
+            }
+        }
+
+        if cfg_dirty {
+            cfg.save(&scenes_yaml_path)?;
+        }
+
+        let target_keys: Vec<String> = cfg
+            .defaults
+            .targets
+            .iter()
+            .map(|t| t.as_str().to_string())
+            .collect();
+
+        (
+            bridge_path,
+            detected_keys,
+            target_keys,
+            skill_lang,
+            skill_installed,
+            migrated,
+        )
+    };
+
+    let mut synced = false;
+    let mut deployed_paths = Vec::new();
+    if !args.no_sync && !args.no_skill {
+        match seamless_sync_impl(ctx) {
+            Ok(report) => {
+                synced = true;
+                for act in &report.actions {
+                    if act.artifact_name == META_SKILL_ID
+                        && act.action != "remove"
+                        && act.action != "retained_shared"
+                    {
+                        let p = act.target_path.to_string_lossy().into_owned();
+                        if !deployed_paths.contains(&p) {
+                            deployed_paths.push(p);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Initialized CLI and skill, but automatic sync skipped: {}",
+                    err
+                ));
+            }
+        }
+    }
+
+    let out = InitOutput {
+        bridge_path: bridge_path.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        fresh_config,
+        detected_tools: detected_tools.clone(),
+        targets: targets.clone(),
+        skill_id: META_SKILL_ID.to_string(),
+        skill_lang: skill_lang.clone(),
+        skill_installed,
+        migrated_legacy_skill,
+        synced,
+        deployed_paths: deployed_paths.clone(),
+    };
+
+    let mut lines = vec![
+        format!("SkillScene v{} initialized!", out.version),
+        format!("  Binary:  {}", out.bridge_path.display()),
+        format!(
+            "  Targets: {} ({} detected)",
+            if out.targets.is_empty() {
+                "(none)".to_string()
+            } else {
+                out.targets.join(", ")
+            },
+            out.detected_tools.len()
+        ),
+    ];
+    if out.skill_installed {
+        let lang_str = out.skill_lang.as_deref().unwrap_or("en");
+        if out.synced {
+            lines.push(format!(
+                "  Skill:   {} ({}) deployed to {} path(s)",
+                META_SKILL_ID,
+                lang_str,
+                out.deployed_paths.len()
+            ));
+            for p in &out.deployed_paths {
+                lines.push(format!("    - {p}"));
+            }
+        } else {
+            lines.push(format!(
+                "  Skill:   {} ({}) staged in central store (sync skipped)",
+                META_SKILL_ID, lang_str
+            ));
+        }
+    }
+    if out.migrated_legacy_skill {
+        lines.push(format!(
+            "  Migrated legacy '{}' -> '{}'",
+            LEGACY_META_SKILL_ID, META_SKILL_ID
+        ));
+    }
+
+    let next_actions = if out.synced || args.no_skill {
+        vec!["skillscene ui".to_string()]
+    } else {
+        vec!["skillscene compile --scope global --shared".to_string()]
+    };
+
+    Ok(CommandOutput::ok(&out, lines.join("\n"))?
+        .with_warnings(warnings)
+        .with_next_actions(next_actions))
 }
 
 pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutput> {
@@ -3618,12 +3902,13 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
         BridgeCommand::Status => {
             let db = open_db(ctx)?;
             let bridge = ctx.paths.check_bridge_status(env!("CARGO_PKG_VERSION"))?;
-            let meta_skill_installed = db.get_skill("manage-skillscene")?.is_some();
+            let meta_skill_installed = db.get_skill(META_SKILL_ID)?.is_some()
+                || db.get_skill(LEGACY_META_SKILL_ID)?.is_some();
             let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
             let meta_skill_in_global_direct = global_cfg
                 .direct
                 .iter()
-                .any(|d| d.id == "manage-skillscene");
+                .any(|d| d.id == META_SKILL_ID || d.id == LEGACY_META_SKILL_ID);
 
             let out = BridgeStatusOutput {
                 bridge_path: ctx.paths.bridge_binary(),
@@ -3634,7 +3919,7 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
                 meta_skill_in_global_direct,
             };
             let human = format!(
-                "CLI bridge: {:?} ({}) | manage-skillscene installed: {}, global Tier 0: {}",
+                "CLI bridge: {:?} ({}) | skillscene skill installed: {}, global Tier 0: {}",
                 out.bridge,
                 out.bridge_path.display(),
                 out.meta_skill_installed,
@@ -3662,8 +3947,8 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
 
             if install_meta {
                 let should_overwrite =
-                    overwrite || ctx.paths.skill_dir("manage-skillscene").exists();
-                install_bundled_meta_skill(
+                    overwrite || ctx.paths.skill_dir(META_SKILL_ID).exists();
+                let _ = install_bundled_meta_skill(
                     ctx,
                     &mut db,
                     meta_skill_path.as_deref(),
@@ -3673,16 +3958,23 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
                 meta_installed = true;
             }
 
-            if promote_meta_skill {
+            if promote_meta_skill || install_meta {
                 let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                if !cfg.direct.iter().any(|d| d.id == "manage-skillscene") {
-                    cfg.direct.push(DirectSkillEntry {
-                        id: "manage-skillscene".to_string(),
-                        reason: Some("control-plane".to_string()),
-                    });
+                let migrated = migrate_legacy_meta_skill(ctx, &db, &mut cfg);
+                let mut dirty = migrated;
+                if promote_meta_skill {
+                    if !cfg.direct.iter().any(|d| d.id == META_SKILL_ID) {
+                        cfg.direct.push(DirectSkillEntry {
+                            id: META_SKILL_ID.to_string(),
+                            reason: Some("control-plane".to_string()),
+                        });
+                        dirty = true;
+                    }
+                    meta_promoted = true;
+                }
+                if dirty {
                     cfg.save(&ctx.paths.scenes_yaml())?;
                 }
-                meta_promoted = true;
             }
 
             let out = BridgeInstallOutput {
@@ -3696,10 +3988,10 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
             if meta_promoted {
                 next_actions.push("skillscene compile --scope global --dry-run".to_string());
             } else if meta_installed {
-                next_actions.push(
-                    "skillscene scene promote manage-skillscene --to tier0 --scope global"
-                        .to_string(),
-                );
+                next_actions.push(format!(
+                    "skillscene scene promote {} --to tier0 --scope global",
+                    META_SKILL_ID
+                ));
             }
 
             let human = format!(
@@ -3718,8 +4010,8 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
                 "synced": synced,
             });
             let human = format!(
-                "Switched manage-skillscene meta-skill language to '{}'.",
-                norm_lang
+                "Switched {} management skill language to '{}'.",
+                META_SKILL_ID, norm_lang
             );
             Ok(CommandOutput::ok(&payload, human)?
                 .with_next_actions(["skillscene compile --scope global"]))

@@ -3,7 +3,7 @@
     SkillScene zero-compile installer for Windows (x86_64).
 .DESCRIPTION
     Downloads the prebuilt Windows x86_64 archive and checksums.txt from GitHub Releases,
-    verifies SHA-256, and runs `skillscene.exe bridge install --with-meta-skill --promote-meta-skill`.
+    verifies SHA-256, and runs `skillscene.exe init` to auto-detect AI tools and deploy the `skillscene` skill.
 .EXAMPLE
     irm https://raw.githubusercontent.com/yjrhgvbn/skillscene/main/install.ps1 | iex
 #>
@@ -86,15 +86,15 @@ try {
     }
 
     if ($NoMetaSkill) {
-        Write-Host "  Installing CLI bridge (-NoMetaSkill)..."
-        & $ExtractedExe bridge install
+        Write-Host "  Installing SkillScene CLI binary (-NoMetaSkill)..."
+        & $ExtractedExe init --no-skill --no-sync
     } else {
-        Write-Host "  Installing CLI bridge and bundled manage-skillscene Meta-Skill..."
-        & $ExtractedExe bridge install --with-meta-skill --promote-meta-skill
+        Write-Host "  Initializing SkillScene (auto-detecting AI tools & deploying skillscene skill)..."
+        & $ExtractedExe init
     }
 
     if ($LASTEXITCODE -ne 0) {
-        throw "skillscene bridge install exited with code $LASTEXITCODE"
+        throw "skillscene init exited with code $LASTEXITCODE"
     }
 
     $InstallHome = if (-not [string]::IsNullOrWhiteSpace($env:SKILLSCENE_HOME)) {

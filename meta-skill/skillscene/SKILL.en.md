@@ -1,5 +1,5 @@
 ---
-name: manage-skillscene
+name: skillscene
 description: >-
   Manage AI agent skills, Layer 1 active skills, scenes, skills.sh discovery, updates, and subdirectory sync via skillscene CLI.
   Use ONLY when installing, creating, editing, updating, organizing, syncing, or troubleshooting skills or scenes.
@@ -17,6 +17,9 @@ Always invoke `~/.skillscene/bin/skillscene` (fallback: `skillscene` on PATH). A
 5. Respect many-to-many placement: a skill can belong to multiple scenes AND stay active in Layer 1 (`direct`) at the same time.
 
 ## Command Quick Map
+- **Initialize, UI & Self-Upgrade**:
+  - `init [--lang en|zh-CN] [--no-skill] [--no-sync]` (install CLI, auto-detect tools, deploy `skillscene` skill & sync)
+  - `ui [--port <p>]` | `upgrade [--check] [--version <ver>] [--force]` (alias `self-update`)
 - **Discover & Install (`skills.sh` / Local / Git)**:
   - `lib discover "<query>" [--limit 15]` (search `skills.sh`)
   - `lib install-remote <owner/repo> <skill-id> [--overwrite]`
@@ -34,15 +37,11 @@ Always invoke `~/.skillscene/bin/skillscene` (fallback: `skillscene` on PATH). A
   - `project init` | `project sync` | `project diff` | `project set-strategy <local-exclude|repo-committed>`
   - `project subdir list` | `project subdir set-mode <auto|force>` | `project subdir add <rel-path> [--mode auto|force] [--skills a,b] [--scenes s1]` | `project subdir remove <rel-path>`
   - **Subdirectory guidance**: When `subdir_mode` is `auto`, inspect workspace subfolders (`package.json`, `Cargo.toml`, etc.) and recommend/place domain skills into matching subdirs; when `force`, always deploy pinned skills/scenes directly to `<project>/<subdir>/<tool_skills_dir>/`.
-- **Tools & Sync**:
+- **Tools, Sync & Search**:
   - `tools list [--detected]` | `tools detect` | `tools set-targets <targets...>` | `tools add-custom` | `tools remove-custom`
   - `compile [--scope global|project|all] [--force] [--shared] [--dry-run] [--check]` | `clean`
-- **Search, Language & UI**:
-  - `find "<query>" [--limit 5]` | `load <id> [--resource <rel>]`
-  - `status` | `doctor` | `snapshots` | `undo [snap_id]`
-  - `bridge install --with-meta-skill --lang <en|zh-CN>` | `bridge set-lang <en|zh-CN>`
-  - `upgrade [--check] [--version <ver>] [--force]` (alias `self-update`, updates SkillScene CLI itself)
-  - `ui [--port <p>]`
+  - `find "<query>" [--limit 5]` | `load <id> [--resource <rel>]` | `status` | `doctor` | `snapshots` | `undo [snap_id]`
+  - `bridge set-lang <en|zh-CN>`
 
 ## Confirmation Guideline
 Only stop to confirm before irreversible destructive deletes (`lib remove`, `scene delete --with-skills`, `compile --takeover`). Routine installs, updates, scene moves, and syncs can run smoothly and are protected by automatic undo snapshots.

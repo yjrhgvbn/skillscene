@@ -405,7 +405,7 @@ pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<He
                 code: None,
                 subject: ctx.paths.bridge_binary().to_string_lossy().into_owned(),
                 message: "CLI bridge (~/.skillscene/bin/skillscene) is not installed".to_string(),
-                hint: Some("Run `skillscene bridge install --with-meta-skill`.".to_string()),
+                hint: Some("Run `skillscene init`.".to_string()),
             });
         }
         BridgeStatus::Outdated { installed, current } => {
@@ -1332,7 +1332,7 @@ pub fn compute_doctor(ctx: &CliContext) -> Result<DoctorReport> {
                 code: None,
                 subject: ctx.paths.bridge_binary().to_string_lossy().into_owned(),
                 message: "CLI bridge (~/.skillscene/bin/skillscene) is not installed".to_string(),
-                hint: Some("Run `skillscene bridge install --with-meta-skill`.".to_string()),
+                hint: Some("Run `skillscene init`.".to_string()),
             });
         }
         BridgeStatus::Outdated { installed, current } => {

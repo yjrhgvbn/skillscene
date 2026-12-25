@@ -35,5 +35,5 @@ jobs:
       - name: Validate embedded frontend bundle exists & parses
         run: node --check ui/dist/assets/app.js
 
-      - name: Validate POSIX installer script syntax
-        run: sh -n install.sh
+      - name: Validate POSIX installer & bootstrapper script syntax
+        run: sh -n install.sh && sh -n skills/skillscene/scripts/run.sh

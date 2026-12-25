@@ -1640,3 +1640,118 @@ fn playbook_8_tools_registry_detect_custom_and_targets() {
     assert_eq!(removed["data"]["removed"], "my-lab-bot");
     assert_eq!(removed["data"]["removed_from_global_targets"], true);
 }
+
+/// Playbook 9: One-step `skillscene init` auto-detects installed AI tools, installs the binary,
+/// deploys the bundled `skillscene` skill directly to detected tool directories, supports
+/// `--no-skill --no-sync` (for skills.sh bootstrapper), and cleanly migrates legacy `manage-skillscene`.
+#[test]
+fn playbook_9_init_auto_detects_deploys_skillscene_and_migrates_legacy() {
+    let h = Harness::new();
+
+    // Simulate Claude Code + Cursor installed under isolated user_home
+    fs::create_dir_all(h.user_home.join(".claude")).unwrap();
+    fs::create_dir_all(h.user_home.join(".cursor")).unwrap();
+
+    // 1. Fresh `skillscene init --lang zh-CN`
+    let (code, init_out, stderr) = h.run_json(&["init", "--lang", "zh-CN"]);
+    assert_eq!(code, 0, "init failed: {stderr}");
+    assert_eq!(init_out["ok"], true);
+    assert_eq!(init_out["data"]["fresh_config"], true);
+    assert_eq!(init_out["data"]["skill_id"], "skillscene");
+    assert_eq!(init_out["data"]["skill_lang"], "zh-CN");
+    assert_eq!(init_out["data"]["skill_installed"], true);
+    assert_eq!(init_out["data"]["synced"], true);
+    assert_eq!(
+        init_out["data"]["deployed_paths"].as_array().unwrap().len(),
+        2
+    );
+
+    assert!(h.ss_home.join("bin/skillscene").is_file());
+    assert!(h.ss_home.join("store/skillscene/SKILL.md").is_file());
+    let claude_deployed = h.user_home.join(".claude/skills/skillscene/SKILL.md");
+    let cursor_deployed = h.user_home.join(".cursor/skills/skillscene/SKILL.md");
+    assert!(
+        claude_deployed.is_file(),
+        "init should immediately deploy skillscene into ~/.claude/skills/skillscene/"
+    );
+    assert!(
+        cursor_deployed.is_file(),
+        "init should immediately deploy skillscene into ~/.cursor/skills/skillscene/"
+    );
+    let deployed_body = fs::read_to_string(&claude_deployed).unwrap();
+    assert!(deployed_body.contains("简体中文"));
+
+    // 2. Legacy `manage-skillscene` migration: simulate an older installation and re-run `init`
+    let h2 = Harness::new();
+    fs::create_dir_all(h2.user_home.join(".claude")).unwrap();
+    let legacy_src = h2.sources.join("manage-skillscene");
+    h2.write_skill(
+        &legacy_src,
+        "manage-skillscene",
+        "Legacy management skill.",
+        "",
+        "Old body.",
+        &[],
+    );
+    assert_eq!(
+        h2.run_json(&["lib", "add", legacy_src.to_str().unwrap()]).0,
+        0
+    );
+    assert_eq!(
+        h2.run_json(&[
+            "tools",
+            "set-targets",
+            "claude-code",
+            "--scope",
+            "global"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        h2.run_json(&[
+            "scene",
+            "promote",
+            "manage-skillscene",
+            "--to",
+            "tier0",
+            "--scope",
+            "global"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(h2.run_json(&["compile", "--scope", "global"]).0, 0);
+    assert!(h2
+        .user_home
+        .join(".claude/skills/manage-skillscene/SKILL.md")
+        .is_file());
+
+    let (code, mig_out, stderr) = h2.run_json(&["init", "--lang", "en"]);
+    assert_eq!(code, 0, "migration init failed: {stderr}");
+    assert_eq!(mig_out["data"]["migrated_legacy_skill"], true);
+    assert_eq!(mig_out["data"]["synced"], true);
+    assert!(
+        !h2.ss_home.join("store/manage-skillscene").exists(),
+        "legacy manage-skillscene store dir should be removed"
+    );
+    assert!(
+        !h2.user_home.join(".claude/skills/manage-skillscene").exists(),
+        "legacy deployed manage-skillscene should be cleaned on sync"
+    );
+    assert!(h2
+        .user_home
+        .join(".claude/skills/skillscene/SKILL.md")
+        .is_file());
+
+    // 3. `--no-skill --no-sync` (used by skills.sh bootstrap script) installs CLI without deploying skill
+    let h3 = Harness::new();
+    fs::create_dir_all(h3.user_home.join(".claude")).unwrap();
+    let (code, no_sk, stderr) = h3.run_json(&["init", "--no-skill", "--no-sync"]);
+    assert_eq!(code, 0, "no-skill init failed: {stderr}");
+    assert_eq!(no_sk["data"]["skill_installed"], false);
+    assert_eq!(no_sk["data"]["synced"], false);
+    assert!(h3.ss_home.join("bin/skillscene").is_file());
+    assert!(!h3.ss_home.join("store/skillscene").exists());
+    assert!(!h3.user_home.join(".claude/skills/skillscene").exists());
+}

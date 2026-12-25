@@ -100,6 +100,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// One-step setup: install CLI binary, auto-detect AI tools, deploy `skillscene` skill, and sync
+    #[command(alias = "setup")]
+    Init(InitArgs),
     /// Central skill library discovery, installation, update, and removal
     Lib {
         #[command(subcommand)]
@@ -628,6 +631,22 @@ pub struct UiArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Language for the bundled `skillscene` skill (`zh-CN` or `en`; auto-detected from locale if omitted)
+    #[arg(long)]
+    pub lang: Option<String>,
+    /// Skip deploying the bundled `skillscene` skill (install CLI binary and detect tools only)
+    #[arg(long = "no-skill", alias = "no-meta-skill")]
+    pub no_skill: bool,
+    /// Skip syncing deployed skills to AI tool directories after initializing
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
+    /// Explicitly choose target AI tools (comma-separated or repeated; defaults to auto-detected tools)
+    #[arg(long, value_delimiter = ',')]
+    pub targets: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct UpgradeArgs {
     /// Check whether a newer SkillScene CLI release is available without installing
     #[arg(long)]
@@ -1041,6 +1060,7 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
             );
             CommandOutput::ok(&info, human)?
         }
+        Some(Commands::Init(args)) => commands::handle_init(&ctx, args)?,
         Some(Commands::Lib { command }) => commands::handle_lib(&ctx, command)?,
         Some(Commands::Scene { command }) => commands::handle_scene(&ctx, command)?,
         Some(Commands::Project { command }) => commands::handle_project(&ctx, command)?,

@@ -123,7 +123,7 @@ pub(crate) fn target_for_os_arch(os: &str, arch: &str) -> Result<&'static str> {
         _ => Err(AppError::with_hint(
             ErrorCode::E_INVALID_CONFIG,
             format!("No prebuilt release binary is published for {os}/{arch}"),
-            "Build and install from source with `cargo build --release && ./target/release/skillscene bridge install --with-meta-skill`.",
+            "Build and install from source with `cargo build --release && ./target/release/skillscene init`.",
         )),
     }
 }
@@ -715,18 +715,24 @@ pub fn execute_upgrade(
         fs::set_permissions(&extracted_bin, fs::Permissions::from_mode(0o755))?;
     }
 
-    // Determine whether manage-skillscene should be refreshed / promoted while preserving user tier choice
+    // Determine whether bundled `skillscene` (or legacy `manage-skillscene`) should be refreshed / promoted
     let (should_install_meta, should_promote_meta) = if args.no_meta_skill {
         (false, false)
     } else {
         let meta_exists_in_db = ctx.paths.state_db().is_file()
             && StateDb::open(&ctx.paths.state_db())
                 .ok()
-                .and_then(|db| db.get_skill("manage-skillscene").ok().flatten())
-                .is_some();
+                .is_some_and(|db| {
+                    db.get_skill("skillscene").ok().flatten().is_some()
+                        || db.get_skill("manage-skillscene").ok().flatten().is_some()
+                });
         let meta_in_direct = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())
             .ok()
-            .is_some_and(|cfg| cfg.direct.iter().any(|d| d.id == "manage-skillscene"));
+            .is_some_and(|cfg| {
+                cfg.direct
+                    .iter()
+                    .any(|d| d.id == "skillscene" || d.id == "manage-skillscene")
+            });
         // Promote only on fresh setup or if already promoted; preserve intentional demotion.
         (true, !meta_exists_in_db || meta_in_direct)
     };

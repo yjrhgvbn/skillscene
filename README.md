@@ -7,11 +7,21 @@
 - **57+ AI 工具自动检测与一键自动同步**：内置 Claude Code、Codex、Antigravity、Cursor、Gemini CLI、Windsurf、Kiro 等 57 款常用工具并支持自定义目录；开关即生效，默认自动同步。
 - **工作台同级管理 + 独立场景详情页**：技能与场景在工作台平级展示、自由启停；支持多选批量创建场景/更新/启停/删除、AI 提示词一键辅助建场景，以及删除场景时一键清理该场景独占的测试技能。
 - **内置 `skills.sh` 发现、自动更新与 IDE 双栏文件浏览**：直接搜索浏览 `skills.sh` 热门技能并实时预览文档、一键安装；支持自动/手动检查与批量更新；支持手动新建与编辑 `SKILL.md` 及附属文件（Markdown、代码、图片与字体实时预览）。
-- **带脚本技能三层子目录控制 + 项目子目录放置 + 中英双语**：支持全局 / 单场景 / 单技能三层控制是否将带脚本技能强制收进场景子目录（`scene-xxx/references/<技能>/`）；支持 Monorepo 项目子目录自动或强制同步；支持简体中文 / English 界面与内置 AI 管理技能（`manage-skillscene`）独立切换。
+- **带脚本技能三层子目录控制 + 项目子目录放置 + 中英双语**：支持全局 / 单场景 / 单技能三层控制是否将带脚本技能强制收进场景子目录（`scene-xxx/references/<技能>/`）；支持 Monorepo 项目子目录自动或强制同步；支持简体中文 / English 界面与内置 AI 管理技能（`skillscene`）独立切换。
 
 ---
 
 ## 安装（免编译、无需 Rust）
+
+### 方式一：通过 `skills.sh` 直接安装技能（零提前装 CLI）
+
+```sh
+npx skills add yjrhgvbn/skillscene
+```
+
+装完即可直接在 AI 对话里使用 `skillscene`；首次调用时内置脚本会自动下载官方单文件 Release 二进制（SHA-256 校验）并立即执行，也可以直接让 AI 启动可视化面板。
+
+### 方式二：一键安装 CLI 并自动部署同步（推荐）
 
 **macOS / Linux：**
 
@@ -25,7 +35,13 @@ curl -fsSL https://raw.githubusercontent.com/yjrhgvbn/skillscene/main/install.sh
 irm https://raw.githubusercontent.com/yjrhgvbn/skillscene/main/install.ps1 | iex
 ```
 
-也可以前往 [GitHub Releases](https://github.com/yjrhgvbn/skillscene/releases/latest) 手动下载对应系统的单文件压缩包，解压后执行 `./skillscene bridge install --with-meta-skill --promote-meta-skill --lang zh-CN`。
+脚本会自动安装 CLI、检测本机已安装的 AI 工具，并将 `skillscene` 管理技能直接部署同步到对应目录。
+
+也可以前往 [GitHub Releases](https://github.com/yjrhgvbn/skillscene/releases/latest) 手动下载对应系统的单文件压缩包，解压后只需执行一行：
+
+```sh
+./skillscene init
+```
 
 <details>
 <summary>开发者：从源码编译（需要 Rust；修改前端时需 Node / pnpm）</summary>
@@ -36,7 +52,7 @@ cd skillscene
 # 如修改了 web-ui/ React 前端，先重新打包嵌入静态产物：
 # (cd web-ui && pnpm install && pnpm build)
 cargo build --release
-./target/release/skillscene bridge install --with-meta-skill --promote-meta-skill --lang zh-CN
+./target/release/skillscene init
 ```
 
 </details>
@@ -63,6 +79,7 @@ skillscene ui
 ## 常用命令
 
 ```bash
+skillscene init                                              # 一键初始化：安装 CLI、探测 AI 工具并直接部署 skillscene 技能
 skillscene ui                                                # 打开本地可视化管理面板
 skillscene upgrade                                           # 检查并升级 SkillScene CLI 到最新版本（--check 仅检查，别名 self-update）
 skillscene lib discover react                                # 搜索 skills.sh 社区技能
