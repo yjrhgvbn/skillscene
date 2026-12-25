@@ -1,5 +1,7 @@
 # SkillScene
 
+**简体中文** | [English](./README.en.md)
+
 把电脑里分散在各个 AI 工具里的技能（`SKILL.md`）统一收进本地库，内置 `skills.sh` 热门技能发现、自动/手动检查更新、场景编排与一键自动同步到所有 AI 工具。
 
 - **57+ AI 工具自动检测与一键自动同步**：内置 Claude Code、Codex、Antigravity、Cursor、Gemini CLI、Windsurf、Kiro 等 57 款常用工具并支持自定义目录；开关即生效，默认自动同步。
