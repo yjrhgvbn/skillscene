@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod inspect;
+pub mod upgrade;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -10,8 +11,8 @@ use serde::Serialize;
 use crate::compiler::planner::CompileScope;
 use crate::error::{AppError, ErrorDetail, JsonEnvelope, Result};
 use crate::schema::{
-    AgentsMdMode, GitStrategy, RiskLevel, SceneMountMode, TierRestriction, ToolCategory,
-    ToolTarget, TriggerMode,
+    AgentsMdMode, GitStrategy, RiskLevel, SceneMountMode, SubdirMode, TierRestriction,
+    ToolCategory, ToolTarget, TriggerMode,
 };
 use crate::store::{resolve_user_home, SkillScenePaths};
 
@@ -99,7 +100,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Central skill library discovery, installation, trust, update, and removal
+    /// Central skill library discovery, installation, update, and removal
     Lib {
         #[command(subcommand)]
         command: LibCommand,
@@ -144,6 +145,9 @@ pub enum Commands {
     },
     /// Launch the embedded local Web UI (binds strictly to 127.0.0.1)
     Ui(UiArgs),
+    /// Check for and install the latest SkillScene CLI release from GitHub Releases
+    #[command(alias = "self-update")]
+    Upgrade(UpgradeArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -211,16 +215,6 @@ pub enum LibCommand {
         #[arg(long)]
         clear: bool,
     },
-    /// Verify live store SHA-256 and mark a scripted skill as reviewed/trusted (hash-bound)
-    Trust {
-        /// Canonical skill ID to trust after reviewing its scripts
-        id: String,
-    },
-    /// Revoke script trust for a skill, reverting risk_level to scripts_unreviewed
-    Untrust {
-        /// Canonical skill ID to untrust
-        id: String,
-    },
     /// Update one skill (or all skills) from recorded upstream source with held-back removal protection
     Update {
         /// Specific skill ID to update (omit to update all library skills)
@@ -236,6 +230,47 @@ pub enum LibCommand {
         /// Also remove references from global scenes.yaml and current project .skillscene.yaml (records snapshot)
         #[arg(long = "prune-refs")]
         prune_refs: bool,
+    },
+    /// Manually create a new skill directly from description and Markdown instructions
+    Create {
+        /// Canonical skill ID (kebab-case)
+        id: String,
+        /// Display name (defaults to id)
+        #[arg(long)]
+        name: Option<String>,
+        /// Short trigger description explaining when AI should use this skill
+        #[arg(long = "description", alias = "desc")]
+        description: String,
+        /// Inline Markdown instructions body
+        #[arg(long)]
+        body: Option<String>,
+        /// Read Markdown instructions body from a file
+        #[arg(long = "body-file")]
+        body_file: Option<PathBuf>,
+        /// Overwrite existing skill with the same ID
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Fast parallel check for upstream updates across all installed skills
+    CheckUpdates,
+    /// Search public skills on skills.sh marketplace
+    Discover {
+        /// Search query (omit or leave empty to show popular skills)
+        #[arg(default_value = "")]
+        query: String,
+        /// Maximum number of results
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Install a skill directly from skills.sh (`<owner/repo>` + `<skill-id>`)
+    InstallRemote {
+        /// Repository slug on skills.sh (e.g. `vercel-labs/agent-skills`)
+        source: String,
+        /// Target skill ID inside the repository
+        skill_id: String,
+        /// Overwrite existing skill if already installed
+        #[arg(long)]
+        overwrite: bool,
     },
 }
 
@@ -299,6 +334,9 @@ pub enum SceneCommand {
         /// Scope to delete from
         #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
         scope: SingleScopeArg,
+        /// Also delete skills that belong ONLY to this scene (keeps skills shared with other scenes or Layer 1)
+        #[arg(long = "with-skills", alias = "delete-exclusive-skills")]
+        with_skills: bool,
     },
     /// Add (or update) a skill inside a Tier 1 scene
     AddSkill {
@@ -360,6 +398,9 @@ pub enum SceneCommand {
         /// Target scene ID when promoting `--to tier1`
         #[arg(long)]
         scene: Option<String>,
+        /// Keep the skill in its existing scenes while also enabling it in Layer 1
+        #[arg(long = "keep-scenes")]
+        keep_scenes: bool,
     },
     /// Demote a skill to Tier 2 library pool (or into a Tier 1 scene)
     Demote {
@@ -414,6 +455,56 @@ pub enum ProjectCommand {
         #[arg(value_enum)]
         strategy: GitStrategyArg,
     },
+    /// Manage project subdirectory skill placement (AI auto-decide vs force subdirectory)
+    Subdir {
+        #[command(subcommand)]
+        command: ProjectSubdirCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectSubdirCommand {
+    /// List detected subdirectories and configured subdirectory placement rules
+    List,
+    /// Set project-level subdirectory mode (`auto` = AI decides, `force` = force subdirectory)
+    SetMode {
+        #[arg(value_enum)]
+        mode: SubdirModeArg,
+    },
+    /// Add or update a subdirectory placement rule binding skills/scenes to `<project>/<path>/`
+    Add {
+        /// Project-relative subdirectory path (e.g. `web-ui` or `packages/app`)
+        path: String,
+        /// Placement mode for this subdirectory
+        #[arg(long, value_enum, default_value_t = SubdirModeArg::Force)]
+        mode: SubdirModeArg,
+        /// Skill IDs to deploy into this subdirectory (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        skills: Vec<String>,
+        /// Scene IDs to deploy into this subdirectory (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        scenes: Vec<String>,
+    },
+    /// Remove a subdirectory placement rule
+    Remove {
+        /// Project-relative subdirectory path to remove
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SubdirModeArg {
+    Auto,
+    Force,
+}
+
+impl From<SubdirModeArg> for SubdirMode {
+    fn from(value: SubdirModeArg) -> Self {
+        match value {
+            SubdirModeArg::Auto => Self::Auto,
+            SubdirModeArg::Force => Self::Force,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -536,6 +627,22 @@ pub struct UiArgs {
     pub no_open: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct UpgradeArgs {
+    /// Check whether a newer SkillScene CLI release is available without installing
+    #[arg(long)]
+    pub check: bool,
+    /// Install a specific release version/tag (e.g. `0.2.0` or `v0.2.0`)
+    #[arg(long)]
+    pub version: Option<String>,
+    /// Reinstall even if the current version already matches the target release
+    #[arg(long)]
+    pub force: bool,
+    /// Skip updating the bundled `manage-skillscene` Meta-Skill after upgrading
+    #[arg(long = "no-meta-skill")]
+    pub no_meta_skill: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum BridgeCommand {
     /// Install/update `~/.skillscene/bin/skillscene` + `.version` (and optionally import manage-skillscene)
@@ -552,6 +659,14 @@ pub enum BridgeCommand {
         /// Overwrite existing `manage-skillscene` in central store
         #[arg(long)]
         overwrite: bool,
+        /// Language for the bundled `manage-skillscene` Meta-Skill (`zh-CN` or `en`)
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    /// Switch the installed `manage-skillscene` Meta-Skill language (`zh-CN` or `en`)
+    SetLang {
+        /// Target language code (`zh-CN` or `en`)
+        lang: String,
     },
     /// Inspect CLI bridge version alignment and manage-skillscene installation status
     Status,
@@ -743,8 +858,6 @@ pub enum RiskLevelArg {
     ElevatedCapabilities,
     #[value(name = "scripts_unreviewed", alias = "scripts-unreviewed")]
     ScriptsUnreviewed,
-    #[value(name = "scripts_reviewed", alias = "scripts-reviewed")]
-    ScriptsReviewed,
     #[value(name = "high_risk", alias = "high-risk")]
     HighRisk,
 }
@@ -755,7 +868,6 @@ impl From<RiskLevelArg> for RiskLevel {
             RiskLevelArg::Clean => Self::Clean,
             RiskLevelArg::ElevatedCapabilities => Self::ElevatedCapabilities,
             RiskLevelArg::ScriptsUnreviewed => Self::ScriptsUnreviewed,
-            RiskLevelArg::ScriptsReviewed => Self::ScriptsReviewed,
             RiskLevelArg::HighRisk => Self::HighRisk,
         }
     }
@@ -944,6 +1056,7 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
         Some(Commands::Bridge { command }) => commands::handle_bridge(&ctx, command)?,
         Some(Commands::Tools { command }) => commands::handle_tools(&ctx, command)?,
         Some(Commands::Ui(args)) => commands::handle_ui(&ctx, args)?,
+        Some(Commands::Upgrade(args)) => upgrade::handle_upgrade(&ctx, args)?,
     };
 
     Ok((json, out))

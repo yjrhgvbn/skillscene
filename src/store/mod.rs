@@ -1,13 +1,20 @@
 pub mod db;
+pub mod discover;
 pub mod hash;
 pub mod library;
 pub mod lock;
 pub mod paths;
 pub mod snapshot;
+pub mod updates;
 
 pub use db::{
-    DeploymentRecord, SharedDirOwner, SkillRecord, SnapshotRow, StateDb, Tier2LoadStat,
-    TrustedScriptRecord,
+    AppSettings, DeploymentRecord, SharedDirOwner, SkillRecord, SkillUpdateStatusRecord,
+    SnapshotRow, StateDb, Tier2LoadStat,
+};
+pub use discover::{
+    fetch_skillssh_popular, fetch_skillssh_preview, install_from_skillssh,
+    resolve_skillssh_repo_url, search_skillssh, RemoteSkillItem, RemoteSkillPreview,
+    RemoteSkillsPage,
 };
 pub use hash::{
     generate_csrf_token, hash_bytes, hash_directory, hash_directory_with_excludes,
@@ -15,12 +22,12 @@ pub use hash::{
 };
 pub use library::{
     add_skill, add_skills_batch, adopt_skill, clear_skill_note, copy_skill_dir_safely,
-    expand_local_path, get_skill_note, inspect_source, is_git_source, is_skill_trusted,
-    list_skills, remove_skill, scan_tools, set_skill_note, trust_skill, trust_skill_verified,
-    untrust_skill, update_skill, AddSkillOptions, BatchAddFailure, BatchAddOptions, BatchAddResult,
-    BatchAddSkipped, InspectSourceReport, InspectedSkill, InstallSkillResult, ListSkillsFilter,
-    SafeCopyReport, ScanReport, ScannedSkill, SkillNoteResult, TrustSkillResult,
-    UntrustSkillResult, UpdateSkillResult,
+    create_manual_skill, edit_skill_content, expand_local_path, get_skill_note, inspect_source,
+    is_git_source, list_skills, remove_skill, scan_tools, set_skill_note, update_skill,
+    AddSkillOptions, BatchAddFailure, BatchAddOptions, BatchAddResult, BatchAddSkipped,
+    CreateManualSkillInput, InspectSourceReport, InspectedSkill, InstallSkillResult,
+    ListSkillsFilter, SafeCopyReport, ScanReport, ScannedSkill, SkillNoteResult,
+    UpdateSkillResult,
 };
 pub use lock::ProcessLock;
 pub use paths::{
@@ -30,4 +37,8 @@ pub use paths::{
 pub use snapshot::{
     create_snapshot, get_snapshot, latest_snapshot, list_snapshots, restore_snapshot,
     CreateSnapshotRequest, KeptCopyRef, RestoreSnapshotResult, SnapshotRecord, SnapshotSummary,
+};
+pub use updates::{
+    apply_skill_updates_batch, check_all_skill_updates, BatchUpdateReport, SkillUpdateInfo,
+    UpdateCheckReport, UpdateFailure,
 };

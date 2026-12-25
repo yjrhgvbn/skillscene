@@ -35,13 +35,13 @@ const INSPECT_SKIP_DIRS: &[&str] = &[
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// RAII temporary directory inside `<home>/store/` that cleans itself up on drop.
-struct StagingDir {
+pub(crate) struct StagingDir {
     path: PathBuf,
     keep: bool,
 }
 
 impl StagingDir {
-    fn create_in(parent: &Path, prefix: &str) -> Result<Self> {
+    pub(crate) fn create_in(parent: &Path, prefix: &str) -> Result<Self> {
         fs::create_dir_all(parent)?;
         let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = parent.join(format!(".{}-{}-{}", prefix, std::process::id(), seq));
@@ -55,11 +55,11 @@ impl StagingDir {
         })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.keep = true;
     }
 }
@@ -213,24 +213,6 @@ pub struct ListSkillsFilter {
     pub capability: Option<SkillCapability>,
 }
 
-/// Result returned by `lib trust`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustSkillResult {
-    pub skill_id: String,
-    pub trusted_sha256: String,
-    pub trusted_at: String,
-    pub previous_risk_level: RiskLevel,
-    pub effective_risk_level: RiskLevel,
-}
-
-/// Result returned by `lib untrust`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UntrustSkillResult {
-    pub skill_id: String,
-    pub was_trusted: bool,
-    pub effective_risk_level: RiskLevel,
-}
-
 /// Result returned by `set_skill_note`, `clear_skill_note`, and `get_skill_note`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillNoteResult {
@@ -350,7 +332,7 @@ pub fn copy_skill_dir_safely(src: &Path, dst: &Path) -> Result<SafeCopyReport> {
     Ok(report)
 }
 
-fn sanitize_suggested_id(raw: &str) -> String {
+pub(crate) fn sanitize_suggested_id(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.trim().chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
@@ -616,7 +598,7 @@ pub fn scan_tools(
     })
 }
 
-fn determine_skill_id(
+pub(crate) fn determine_skill_id(
     source_dir: &Path,
     analysis: &SkillAnalysis,
     custom_id: Option<&str>,
@@ -641,7 +623,7 @@ fn determine_skill_id(
     Ok(sanitized)
 }
 
-fn swap_dir_atomically(staging: &mut StagingDir, target: &Path) -> Result<()> {
+pub(crate) fn swap_dir_atomically(staging: &mut StagingDir, target: &Path) -> Result<()> {
     if target.exists() {
         let backup = target.with_file_name(format!(
             ".replace-backup-{}-{}",
@@ -668,7 +650,7 @@ fn swap_dir_atomically(staging: &mut StagingDir, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn build_body_preview(body: &str, max_chars: usize) -> String {
+pub(crate) fn build_body_preview(body: &str, max_chars: usize) -> String {
     let trimmed = body.trim();
     if trimmed.chars().count() <= max_chars {
         trimmed.to_string()
@@ -677,7 +659,7 @@ fn build_body_preview(body: &str, max_chars: usize) -> String {
     }
 }
 
-fn index_installed_skill(
+pub(crate) fn index_installed_skill(
     db: &StateDb,
     skill_dir: &Path,
     record: &SkillRecord,
@@ -707,16 +689,16 @@ fn index_installed_skill(
     Ok(())
 }
 
-struct LocalInstallSpec<'a> {
-    source_dir: &'a Path,
-    custom_id: Option<&'a str>,
-    source_type: &'a str,
-    source_uri: &'a str,
-    resolved_commit: Option<String>,
-    overwrite: bool,
+pub(crate) struct LocalInstallSpec<'a> {
+    pub(crate) source_dir: &'a Path,
+    pub(crate) custom_id: Option<&'a str>,
+    pub(crate) source_type: &'a str,
+    pub(crate) source_uri: &'a str,
+    pub(crate) resolved_commit: Option<String>,
+    pub(crate) overwrite: bool,
 }
 
-fn install_from_local_dir(
+pub(crate) fn install_from_local_dir(
     paths: &SkillScenePaths,
     db: &mut StateDb,
     spec: LocalInstallSpec<'_>,
@@ -767,13 +749,6 @@ fn install_from_local_dir(
         .map(|r| r.installed_at.clone())
         .unwrap_or_else(|| now.clone());
 
-    // Supply-chain guard: if overwriting with a different content hash, invalidate stale trust
-    if let Some(trust) = db.get_script_trust(&skill_id)? {
-        if trust.trusted_sha256 != content_sha256 {
-            let _ = db.remove_script_trust(&skill_id)?;
-        }
-    }
-
     let body_preview = find_skill_md_file(&target_dir)
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|raw| {
@@ -781,13 +756,6 @@ fn install_from_local_dir(
             build_body_preview(&parsed.body, 512)
         })
         .unwrap_or_default();
-
-    let is_trusted = db.is_skill_trusted(&skill_id, &content_sha256)?;
-    let trusted_at = if is_trusted {
-        db.get_script_trust(&skill_id)?.map(|t| t.trusted_at)
-    } else {
-        None
-    };
 
     let record = SkillRecord {
         id: skill_id,
@@ -805,8 +773,6 @@ fn install_from_local_dir(
         resource_files: analysis.resource_files.clone(),
         installed_at,
         updated_at: now,
-        trusted: is_trusted,
-        trusted_at,
         note: None,
         note_updated_at: None,
     };
@@ -882,7 +848,7 @@ pub fn is_git_source(source: &str) -> bool {
 }
 
 /// Splits `<git-url>#<subpath>` into `(clean_url, Option<subpath>)`.
-fn split_git_source_and_subpath(source: &str, explicit_subpath: Option<&str>) -> Result<(String, Option<String>)> {
+pub(crate) fn split_git_source_and_subpath(source: &str, explicit_subpath: Option<&str>) -> Result<(String, Option<String>)> {
     let stripped = source.trim().strip_prefix("git+").unwrap_or(source.trim());
     let (url, fragment_subpath) = match stripped.split_once('#') {
         Some((u, frag)) if !frag.trim().is_empty() => (u.to_string(), Some(frag.trim().to_string())),
@@ -910,7 +876,7 @@ fn split_git_source_and_subpath(source: &str, explicit_subpath: Option<&str>) ->
     Ok((url, subpath))
 }
 
-fn clone_git_source(
+pub(crate) fn clone_git_source(
     url: &str,
     git_ref: Option<&str>,
     dest: &Path,
@@ -1071,7 +1037,7 @@ fn resolve_safe_subpath(canonical_root: &Path, raw_subpath: &str) -> Result<(Str
 /// - If `canonical_root` itself contains `SKILL.md`/`skill.md`, returns `(true, [(".", canonical_root)])`.
 /// - Otherwise walks up to `max_depth`, skipping VCS/build/hidden/managed directories and pruning
 ///   immediately once a skill directory is matched (preventing false hits inside `references/`).
-fn discover_skills_in_dir(
+pub(crate) fn discover_skills_in_dir(
     canonical_root: &Path,
     max_depth: usize,
 ) -> Result<(bool, Vec<(String, PathBuf)>)> {
@@ -1637,82 +1603,8 @@ pub fn list_skills(db: &StateDb, filter: &ListSkillsFilter) -> Result<Vec<SkillR
     Ok(skills)
 }
 
-/// Marks a skill's current stored `content_sha256` as reviewed/trusted.
-/// Effective `risk_level` upgrades from `ScriptsUnreviewed` to `ScriptsReviewed`
-/// strictly while the content hash matches `trusted_sha256`.
-pub fn trust_skill(db: &StateDb, skill_id: &str) -> Result<TrustSkillResult> {
-    validate_skill_id(skill_id)?;
-    let existing = db.get_skill(skill_id)?.ok_or_else(|| {
-        AppError::not_found(format!("Skill '{}' not found in central library", skill_id))
-    })?;
-    let previous_risk_level = existing.risk_level;
-    let trust = db.set_script_trust(skill_id, &existing.content_sha256)?;
-    let refreshed = db.get_skill(skill_id)?.unwrap_or(existing);
-
-    Ok(TrustSkillResult {
-        skill_id: skill_id.to_string(),
-        trusted_sha256: trust.trusted_sha256,
-        trusted_at: trust.trusted_at,
-        previous_risk_level,
-        effective_risk_level: refreshed.risk_level,
-    })
-}
-
-/// Re-hashes the skill directory on disk before pinning trust, preventing trusting stale DB hashes
-/// if the store directory was modified externally.
-pub fn trust_skill_verified(
-    paths: &SkillScenePaths,
-    db: &StateDb,
-    skill_id: &str,
-) -> Result<TrustSkillResult> {
-    validate_skill_id(skill_id)?;
-    let existing = db.get_skill(skill_id)?.ok_or_else(|| {
-        AppError::not_found(format!("Skill '{}' not found in central library", skill_id))
-    })?;
-    let skill_dir = paths.skill_dir(skill_id);
-    if !skill_dir.is_dir() {
-        return Err(AppError::not_found(format!(
-            "Skill directory missing from store: {}",
-            skill_dir.display()
-        )));
-    }
-    let live_sha256 = hash_directory(&skill_dir)?;
-    if live_sha256 != existing.content_sha256 {
-        return Err(AppError::target_conflict(
-            format!(
-                "Skill '{}' on-disk content hash ({}) differs from indexed hash ({})",
-                skill_id, live_sha256, existing.content_sha256
-            ),
-            "Re-index or inspect local edits in the central store before trusting this skill.",
-        ));
-    }
-    trust_skill(db, skill_id)
-}
-
-/// Revokes script trust for `skill_id`, immediately reverting `ScriptsReviewed` back to `ScriptsUnreviewed`.
-pub fn untrust_skill(db: &StateDb, skill_id: &str) -> Result<UntrustSkillResult> {
-    validate_skill_id(skill_id)?;
-    let existing = db.get_skill(skill_id)?.ok_or_else(|| {
-        AppError::not_found(format!("Skill '{}' not found in central library", skill_id))
-    })?;
-    let was_trusted = db.remove_script_trust(skill_id)?;
-    let refreshed = db.get_skill(skill_id)?.unwrap_or(existing);
-
-    Ok(UntrustSkillResult {
-        skill_id: skill_id.to_string(),
-        was_trusted,
-        effective_risk_level: refreshed.risk_level,
-    })
-}
-
-/// Returns `true` iff `skill_id` has an active trust record matching the exact `current_sha256`.
-pub fn is_skill_trusted(db: &StateDb, skill_id: &str, current_sha256: &str) -> Result<bool> {
-    validate_skill_id(skill_id)?;
-    db.is_skill_trusted(skill_id, current_sha256)
-}
-
-/// Sets or clears a local SQLite-only note for `skill_id` without modifying `SKILL.md`,
-/// `content_sha256`, or script trust state. Blank/whitespace-only input clears the note.
+/// Sets or clears a local SQLite-only note for `skill_id` without modifying `SKILL.md`
+/// or `content_sha256`. Blank/whitespace-only input clears the note.
 pub fn set_skill_note(db: &StateDb, skill_id: &str, note: &str) -> Result<SkillNoteResult> {
     validate_skill_id(skill_id)?;
     if db.get_skill(skill_id)?.is_none() {
@@ -1780,7 +1672,190 @@ pub fn get_skill_note(db: &StateDb, skill_id: &str) -> Result<SkillNoteResult> {
     }
 }
 
-/// Removes a skill from both `<home>/store/<skill-id>` and `state.db` (+ FTS5 index & script trust).
+/// Options for creating a custom skill manually without import/export.
+#[derive(Debug, Clone, Default)]
+pub struct CreateManualSkillInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub raw_skill_md: Option<String>,
+    pub overwrite: bool,
+}
+
+fn render_frontmatter_skill_md(id: &str, name: &str, description: &str, body: &str) -> String {
+    let clean_name = if name.trim().is_empty() { id } else { name.trim() };
+    let clean_desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name_yaml = serde_json::to_string(clean_name).unwrap_or_else(|_| format!("\"{clean_name}\""));
+    let desc_yaml = serde_json::to_string(&clean_desc).unwrap_or_else(|_| format!("\"{clean_desc}\""));
+    let trimmed_body = body.trim();
+    if trimmed_body.is_empty() {
+        format!("---\nname: {name_yaml}\ndescription: {desc_yaml}\n---\n\n# {clean_name}\n")
+    } else {
+        format!("---\nname: {name_yaml}\ndescription: {desc_yaml}\n---\n\n{trimmed_body}\n")
+    }
+}
+
+/// Creates a new skill directly from user-authored fields or raw `SKILL.md` markdown.
+pub fn create_manual_skill(
+    paths: &SkillScenePaths,
+    db: &mut StateDb,
+    input: CreateManualSkillInput,
+) -> Result<InstallSkillResult> {
+    paths.ensure_layout()?;
+
+    let raw_id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            let slug = sanitize_suggested_id(&input.name.to_ascii_lowercase());
+            if slug.is_empty() || slug == "unnamed-skill" {
+                format!("skill-{}", Utc::now().format("%Y%m%d%H%M%S"))
+            } else {
+                slug
+            }
+        });
+    validate_skill_id(&raw_id)?;
+
+    let content = match input.raw_skill_md {
+        Some(raw) if !raw.trim().is_empty() => raw,
+        _ => render_frontmatter_skill_md(&raw_id, &input.name, &input.description, &input.body),
+    };
+
+    let staging_src = StagingDir::create_in(&paths.store_dir(), "manual-create")?;
+    fs::write(staging_src.path().join("SKILL.md"), content)?;
+
+    let uri = format!("manual:{raw_id}");
+    install_from_local_dir(
+        paths,
+        db,
+        LocalInstallSpec {
+            source_dir: staging_src.path(),
+            custom_id: Some(&raw_id),
+            source_type: "manual",
+            source_uri: &uri,
+            resolved_commit: None,
+            overwrite: input.overwrite,
+        },
+    )
+}
+
+/// Edits an existing skill's `SKILL.md` (either from raw markdown or structured name/description/body)
+/// and optionally creates/updates a safe relative resource file inside the skill directory,
+/// re-hashing and re-indexing FTS5 while preserving install history, source metadata, and local notes.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_skill_content(
+    paths: &SkillScenePaths,
+    db: &mut StateDb,
+    skill_id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    body: Option<&str>,
+    raw_skill_md: Option<&str>,
+    resource_edit: Option<(&str, &str)>,
+) -> Result<InstallSkillResult> {
+    validate_skill_id(skill_id)?;
+    let existing = db.get_skill(skill_id)?.ok_or_else(|| {
+        AppError::not_found(format!("Skill '{}' not found in central library", skill_id))
+    })?;
+    let skill_dir = paths.skill_dir(skill_id);
+    if !skill_dir.is_dir() {
+        return Err(AppError::not_found(format!(
+            "Skill directory missing from store: {}",
+            skill_dir.display()
+        )));
+    }
+
+    if let Some((rel_path, res_content)) = resource_edit {
+        let rel = Path::new(rel_path.trim());
+        if rel_path.trim().is_empty()
+            || rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(AppError::invalid_config(format!(
+                "Invalid resource path '{}': must be a safe relative path inside the skill",
+                rel_path
+            )));
+        }
+        let target_file = skill_dir.join(rel);
+        if let Some(parent) = target_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target_file, res_content)?;
+    }
+
+    let skill_md_path = find_skill_md_file(&skill_dir).unwrap_or_else(|| skill_dir.join("SKILL.md"));
+    if let Some(raw) = raw_skill_md {
+        fs::write(&skill_md_path, raw)?;
+    } else if name.is_some() || description.is_some() || body.is_some() {
+        let current_raw = fs::read_to_string(&skill_md_path).unwrap_or_default();
+        let (parsed, _) = parse_skill_md_lenient(&current_raw);
+        let next_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(parsed.frontmatter.name)
+            .unwrap_or_else(|| existing.name.clone());
+        let next_desc = description
+            .map(ToString::to_string)
+            .or(parsed.frontmatter.description)
+            .unwrap_or_else(|| existing.description.clone());
+        let next_body = body
+            .map(ToString::to_string)
+            .unwrap_or(parsed.body);
+        let rendered = render_frontmatter_skill_md(skill_id, &next_name, &next_desc, &next_body);
+        fs::write(&skill_md_path, rendered)?;
+    }
+
+    let analysis = scan_skill_dir(&skill_dir)?;
+    let content_sha256 = hash_directory(&skill_dir)?;
+    let body_preview = fs::read_to_string(&skill_md_path)
+        .ok()
+        .map(|raw| {
+            let (parsed, _) = parse_skill_md_lenient(&raw);
+            build_body_preview(&parsed.body, 512)
+        })
+        .unwrap_or_default();
+
+    let updated = SkillRecord {
+        id: existing.id.clone(),
+        name: analysis.name.clone(),
+        description: analysis.description.clone(),
+        source_type: existing.source_type,
+        source_uri: existing.source_uri,
+        resolved_commit: existing.resolved_commit,
+        content_sha256,
+        capabilities: analysis.capabilities.clone(),
+        risk_level: analysis.risk_level,
+        tier_restriction: analysis.tier_restriction,
+        body_bytes: analysis.body_bytes,
+        body_preview,
+        resource_files: analysis.resource_files.clone(),
+        installed_at: existing.installed_at,
+        updated_at: Utc::now().to_rfc3339(),
+        note: existing.note,
+        note_updated_at: existing.note_updated_at,
+    };
+    index_installed_skill(db, &skill_dir, &updated)?;
+    let record = db.get_skill(skill_id)?.unwrap_or(updated);
+
+    Ok(InstallSkillResult {
+        record,
+        analysis,
+        filtered_symlinks: Vec::new(),
+        warnings: Vec::new(),
+    })
+}
+
+/// Removes a skill from both `<home>/store/<skill-id>` and `state.db` (+ FTS5 index).
 pub fn remove_skill(paths: &SkillScenePaths, db: &mut StateDb, skill_id: &str) -> Result<()> {
     validate_skill_id(skill_id)?;
     let skill_dir = paths.skill_dir(skill_id);
@@ -1898,17 +1973,6 @@ pub fn update_skill(
         let analysis = scan_skill_dir(fetched_staging.path())?;
         swap_dir_atomically(&mut fetched_staging, &current_dir)?;
 
-        // Supply-chain tamper guard: any content hash change automatically invalidates prior script trust
-        if new_sha256 != existing.content_sha256 {
-            let had_trust = db.remove_script_trust(skill_id)?;
-            if had_trust || existing.trusted {
-                warnings.push(format!(
-                    "Content hash changed for '{}'; previous script trust was automatically revoked. Re-review and run `skillscene lib trust {}` to re-approve.",
-                    skill_id, skill_id
-                ));
-            }
-        }
-
         let body_preview = find_skill_md_file(&current_dir)
             .and_then(|p| fs::read_to_string(p).ok())
             .map(|raw| {
@@ -1916,13 +1980,6 @@ pub fn update_skill(
                 build_body_preview(&parsed.body, 512)
             })
             .unwrap_or_default();
-
-        let still_trusted = db.is_skill_trusted(skill_id, &new_sha256)?;
-        let trusted_at = if still_trusted {
-            db.get_script_trust(skill_id)?.map(|t| t.trusted_at)
-        } else {
-            None
-        };
 
         let updated = SkillRecord {
             id: existing.id.clone(),
@@ -1940,8 +1997,6 @@ pub fn update_skill(
             resource_files: analysis.resource_files,
             installed_at: existing.installed_at.clone(),
             updated_at: Utc::now().to_rfc3339(),
-            trusted: still_trusted,
-            trusted_at,
             note: existing.note.clone(),
             note_updated_at: existing.note_updated_at.clone(),
         };
@@ -2188,89 +2243,7 @@ mod tests {
     }
 
     #[test]
-    fn trust_and_untrust_upgrade_risk_and_invalidate_on_update_or_tamper() {
-        let tmp = TempDir::new().unwrap();
-        let ss_home = tmp.path().join("ss-home");
-        let paths = SkillScenePaths::from_home(&ss_home);
-        let mut db = StateDb::open(&paths.state_db()).unwrap();
-
-        let src = tmp.path().join("scripted-skill");
-        write_sample_skill(&src, "scripted-skill", "Has executable script", "# Run");
-        fs::create_dir_all(src.join("scripts")).unwrap();
-        fs::write(src.join("scripts/deploy.sh"), "#!/bin/sh\necho v1\n").unwrap();
-
-        let added = add_skill(
-            &paths,
-            &mut db,
-            AddSkillOptions {
-                source: src.to_string_lossy().into_owned(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(added.record.risk_level, RiskLevel::ScriptsUnreviewed);
-        assert!(!added.record.trusted);
-
-        // Trust upgrades risk_level -> ScriptsReviewed
-        let trust_res = trust_skill_verified(&paths, &db, "scripted-skill").unwrap();
-        assert_eq!(trust_res.previous_risk_level, RiskLevel::ScriptsUnreviewed);
-        assert_eq!(trust_res.effective_risk_level, RiskLevel::ScriptsReviewed);
-        assert!(is_skill_trusted(&db, "scripted-skill", &added.record.content_sha256).unwrap());
-
-        let listed = list_skills(
-            &db,
-            &ListSkillsFilter {
-                risk_level: Some(RiskLevel::ScriptsReviewed),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert!(listed[0].trusted);
-
-        // Explicit untrust reverts risk_level -> ScriptsUnreviewed
-        let untrust_res = untrust_skill(&db, "scripted-skill").unwrap();
-        assert!(untrust_res.was_trusted);
-        assert_eq!(
-            untrust_res.effective_risk_level,
-            RiskLevel::ScriptsUnreviewed
-        );
-        assert!(!is_skill_trusted(&db, "scripted-skill", &added.record.content_sha256).unwrap());
-
-        // Re-trust, then upstream script changes -> lib update automatically revokes trust!
-        trust_skill(&db, "scripted-skill").unwrap();
-        assert!(is_skill_trusted(&db, "scripted-skill", &added.record.content_sha256).unwrap());
-
-        fs::write(src.join("scripts/deploy.sh"), "#!/bin/sh\necho v2-changed\n").unwrap();
-        let upd = update_skill(&paths, &mut db, "scripted-skill", false).unwrap();
-        assert!(upd.changed);
-        assert!(upd
-            .warnings
-            .iter()
-            .any(|w| w.contains("previous script trust was automatically revoked")));
-        assert!(!is_skill_trusted(&db, "scripted-skill", &upd.new_sha256).unwrap());
-        let after_update = db.get_skill("scripted-skill").unwrap().unwrap();
-        assert!(!after_update.trusted);
-        assert_eq!(after_update.risk_level, RiskLevel::ScriptsUnreviewed);
-
-        // Re-trust v2, then tamper directly on disk -> live hash check & trust_skill_verified catch it!
-        trust_skill(&db, "scripted-skill").unwrap();
-        assert!(is_skill_trusted(&db, "scripted-skill", &upd.new_sha256).unwrap());
-
-        fs::write(
-            paths.skill_dir("scripted-skill").join("scripts/deploy.sh"),
-            "#!/bin/sh\necho tampered\n",
-        )
-        .unwrap();
-        let tampered_hash = hash_directory(&paths.skill_dir("scripted-skill")).unwrap();
-        assert_ne!(tampered_hash, upd.new_sha256);
-        assert!(!is_skill_trusted(&db, "scripted-skill", &tampered_hash).unwrap());
-        let err = trust_skill_verified(&paths, &db, "scripted-skill").unwrap_err();
-        assert_eq!(err.code(), ErrorCode::E_TARGET_CONFLICT);
-    }
-
-    #[test]
-    fn skill_notes_do_not_mutate_disk_or_trust_and_survive_update_until_removed() {
+    fn skill_notes_do_not_mutate_disk_and_survive_update_until_removed() {
         let tmp = TempDir::new().unwrap();
         let ss_home = tmp.path().join("ss-home");
         let paths = SkillScenePaths::from_home(&ss_home);
@@ -2292,7 +2265,7 @@ mod tests {
             ErrorCode::E_NOT_FOUND
         );
 
-        // Install a scripted skill and trust it
+        // Install a scripted skill
         let src = tmp.path().join("deploy-helper");
         write_sample_skill(&src, "deploy-helper", "Deploy automation", "# v1");
         fs::create_dir_all(src.join("scripts")).unwrap();
@@ -2307,14 +2280,13 @@ mod tests {
             },
         )
         .unwrap();
-        trust_skill_verified(&paths, &db, "deploy-helper").unwrap();
 
         let skill_md_path = paths.skill_dir("deploy-helper").join("SKILL.md");
         let raw_before = fs::read_to_string(&skill_md_path).unwrap();
         let hash_before = hash_directory(&paths.skill_dir("deploy-helper")).unwrap();
         assert_eq!(hash_before, installed.record.content_sha256);
 
-        // Set note: must not touch SKILL.md, hash, or script trust
+        // Set note: must not touch SKILL.md or content hash
         let set_res =
             set_skill_note(&db, "deploy-helper", "  Always run against staging first  ").unwrap();
         assert!(!set_res.cleared);
@@ -2329,11 +2301,8 @@ mod tests {
             hash_directory(&paths.skill_dir("deploy-helper")).unwrap(),
             hash_before
         );
-        assert!(is_skill_trusted(&db, "deploy-helper", &hash_before).unwrap());
 
         let rec = db.get_skill("deploy-helper").unwrap().unwrap();
-        assert!(rec.trusted);
-        assert_eq!(rec.risk_level, RiskLevel::ScriptsReviewed);
         assert_eq!(
             rec.note.as_deref(),
             Some("Always run against staging first")

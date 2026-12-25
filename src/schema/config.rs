@@ -426,6 +426,116 @@ pub enum AgentsMdMode {
     ManagedBlock,
 }
 
+/// Subdirectory placement mode controlling whether AI decides placement automatically
+/// or SkillScene forcefully compiles chosen skills/scenes into a workspace subdirectory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubdirMode {
+    /// Let AI / workspace auto-detection decide placement (default).
+    #[default]
+    Auto,
+    /// Force placement into the specified subdirectory (`<project>/<subdir>/<tool_skills_dir>/`).
+    Force,
+}
+
+impl SubdirMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Force => "force",
+        }
+    }
+
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+impl fmt::Display for SubdirMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SubdirMode {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "force" => Ok(Self::Force),
+            other => Err(AppError::invalid_config(format!(
+                "Unknown subdir_mode '{}'. Valid values: auto, force",
+                other
+            ))),
+        }
+    }
+}
+
+/// Validates and normalizes a workspace subdirectory path (safe relative POSIX path, no `..`, not `.`).
+pub fn validate_subdir_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed.trim_start_matches("./").trim_matches('/');
+    if stripped.is_empty() || stripped == "." {
+        return Err(AppError::invalid_config(
+            "Subdirectory path must point to a nested folder inside the project (e.g. 'web-ui' or 'packages/app')",
+        ));
+    }
+    if stripped.starts_with('~') || stripped.contains('\0') {
+        return Err(AppError::invalid_config(format!(
+            "Subdirectory path '{}' must be a project-relative path",
+            raw
+        )));
+    }
+    let path = Path::new(stripped);
+    if path.is_absolute() {
+        return Err(AppError::invalid_config(format!(
+            "Subdirectory path '{}' must be relative to the project root",
+            raw
+        )));
+    }
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() {
+                    continue;
+                }
+                parts.push(s.into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::invalid_config(format!(
+                    "Subdirectory path '{}' must not traverse outside the project root",
+                    raw
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(AppError::invalid_config(format!(
+            "Subdirectory path '{}' is empty",
+            raw
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Rule binding a workspace subdirectory (`<project>/<path>/`) to specific skills and/or scenes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubdirPlacementRule {
+    /// Project-relative subdirectory path (e.g. `web-ui`, `packages/frontend`).
+    pub path: String,
+    #[serde(default)]
+    pub mode: SubdirMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<String>,
+}
+
 /// Controls how a member skill inside a Tier 1 scene is compiled and mounted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -665,6 +775,10 @@ impl Default for GlobalConfig {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GlobalDefaults {
@@ -674,6 +788,8 @@ pub struct GlobalDefaults {
     pub sync_mode: SyncMode,
     #[serde(default)]
     pub strict_sandbox: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_scene_subdir: bool,
     #[serde(default)]
     pub budget_guard: BudgetGuard,
 }
@@ -684,6 +800,7 @@ impl Default for GlobalDefaults {
             targets: default_targets(),
             sync_mode: SyncMode::Auto,
             strict_sandbox: false,
+            force_scene_subdir: false,
             budget_guard: BudgetGuard::default(),
         }
     }
@@ -740,9 +857,17 @@ pub struct DirectSkillEntry {
     pub reason: Option<String>,
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneConfig {
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_subdir: Option<bool>,
     pub trigger: SceneTrigger,
     #[serde(default)]
     pub skills: Vec<SceneSkillEntry>,
@@ -752,7 +877,7 @@ pub struct SceneConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneTrigger {
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub mode: TriggerMode,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -763,6 +888,10 @@ pub struct SceneTrigger {
 #[serde(deny_unknown_fields)]
 pub struct SceneSkillEntry {
     pub id: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_subdir: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -956,6 +1085,10 @@ pub struct ProjectConfig {
     pub direct: ProjectDirectPatch,
     #[serde(default)]
     pub scenes: BTreeMap<String, ProjectScenePatch>,
+    #[serde(default, skip_serializing_if = "SubdirMode::is_default")]
+    pub subdir_mode: SubdirMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subdirectories: Vec<SubdirPlacementRule>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1004,6 +1137,10 @@ pub struct ProjectLocalConfig {
     pub direct: ProjectDirectPatch,
     #[serde(default)]
     pub scenes: BTreeMap<String, ProjectScenePatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdir_mode: Option<SubdirMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subdirectories: Vec<SubdirPlacementRule>,
 }
 
 /// Result of loading `.skillscene.yaml` optionally merged with `.skillscene.local.yaml`.
@@ -1137,6 +1274,17 @@ impl ProjectConfig {
             entry.remove = removes.into_iter().collect();
         }
 
+        if let Some(sm) = local.subdir_mode {
+            merged.subdir_mode = sm;
+        }
+        for rule in &local.subdirectories {
+            if let Some(existing) = merged.subdirectories.iter_mut().find(|r| r.path == rule.path) {
+                *existing = rule.clone();
+            } else {
+                merged.subdirectories.push(rule.clone());
+            }
+        }
+
         merged.validate()?;
         Ok(merged)
     }
@@ -1227,6 +1375,23 @@ impl ProjectConfig {
             }
             for rem in &patch.remove {
                 validate_skill_id(rem)?;
+            }
+        }
+
+        let mut seen_subdirs = BTreeSet::new();
+        for rule in &self.subdirectories {
+            let norm = validate_subdir_path(&rule.path)?;
+            if !seen_subdirs.insert(norm.clone()) {
+                return Err(AppError::invalid_config(format!(
+                    "Duplicate subdirectory placement rule for '{}'",
+                    norm
+                )));
+            }
+            for skill_id in &rule.skills {
+                validate_project_skill_ref(skill_id)?;
+            }
+            for scene_id in &rule.scenes {
+                validate_scene_id(scene_id)?;
             }
         }
 
@@ -1382,6 +1547,8 @@ tier2:
         cfg.scenes.insert(
             "too-long".to_string(),
             SceneConfig {
+                enabled: true,
+                force_subdir: None,
                 trigger: SceneTrigger {
                     mode: TriggerMode::Explicit,
                     description: "x".repeat(1025),
@@ -1491,33 +1658,49 @@ scenes:
     }
 
     #[test]
-    fn parses_docs_example_configs_when_present() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let scenes_example = manifest_dir.join("docs/examples/scenes.yaml");
-        if scenes_example.is_file() {
-            let cfg = GlobalConfig::load(&scenes_example).unwrap();
-            assert_eq!(cfg.version, 1);
-            assert!(cfg.scenes.contains_key("frontend-craft"));
-            assert_eq!(
-                cfg.defaults.budget_guard.tier1_capability_policy,
-                Tier1CapabilityPolicy::Stub
-            );
-            assert_eq!(
-                cfg.defaults.budget_guard.max_stub_entries_warn,
-                DEFAULT_MAX_STUB_ENTRIES_WARN
-            );
-            assert_eq!(
-                cfg.scenes["frontend-craft"].skills[0].mount,
-                SceneMountMode::Auto
-            );
-        }
-        let project_example = manifest_dir.join("docs/examples/.skillscene.yaml");
-        if project_example.is_file() {
-            let cfg = ProjectConfig::load(&project_example).unwrap();
-            assert_eq!(cfg.version, 1);
-            assert_eq!(cfg.git_strategy, GitStrategy::LocalExclude);
-            assert_eq!(cfg.agents_md, AgentsMdMode::Off);
-        }
+    fn parses_global_and_project_yaml_configs() {
+        let global_yaml = r#"
+version: 1
+defaults:
+  targets: [claude-code, codex, antigravity]
+  force_scene_subdir: true
+scenes:
+  frontend-craft:
+    force_subdir: false
+    trigger:
+      description: "Frontend React and CSS guidelines."
+    skills:
+      - id: react-best-practices
+        mount: auto
+"#;
+        let cfg: GlobalConfig = serde_yaml::from_str(global_yaml).unwrap();
+        assert_eq!(cfg.version, 1);
+        assert!(cfg.defaults.force_scene_subdir);
+        assert_eq!(cfg.scenes["frontend-craft"].force_subdir, Some(false));
+        assert_eq!(
+            cfg.defaults.budget_guard.tier1_capability_policy,
+            Tier1CapabilityPolicy::Stub
+        );
+        assert_eq!(
+            cfg.defaults.budget_guard.max_stub_entries_warn,
+            DEFAULT_MAX_STUB_ENTRIES_WARN
+        );
+        assert_eq!(
+            cfg.scenes["frontend-craft"].skills[0].mount,
+            SceneMountMode::Auto
+        );
+
+        let project_yaml = r#"
+version: 1
+project: demo-web
+git_strategy: local-exclude
+agents_md: off
+targets: [claude-code, codex]
+"#;
+        let pcfg: ProjectConfig = serde_yaml::from_str(project_yaml).unwrap();
+        assert_eq!(pcfg.version, 1);
+        assert_eq!(pcfg.git_strategy, GitStrategy::LocalExclude);
+        assert_eq!(pcfg.agents_md, AgentsMdMode::Off);
     }
 
     #[test]

@@ -1,6 +1,10 @@
 # Rust build artifacts
 /target
 
+# Frontend node_modules & build caches (built ui/dist is committed for zero-Node Rust builds)
+/web-ui/node_modules
+*.tsbuildinfo
+
 # Editor / OS junk
 .DS_Store
 *.swp

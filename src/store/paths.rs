@@ -170,6 +170,13 @@ impl SkillScenePaths {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
         }
+        #[cfg(windows)]
+        if target.exists() {
+            // NTFS permits renaming a running executable even when overwriting in place fails.
+            let backup = self.bin_dir().join("skillscene.exe.old");
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&target, &backup);
+        }
         fs::rename(&staging, &target)?;
 
         let ver_staging = self

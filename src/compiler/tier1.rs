@@ -10,9 +10,7 @@ use crate::compiler::planner::{
     PlannedScene, PlannedSceneMember, PlannedTier0Stub, ResolvedMountMode,
 };
 use crate::error::{AppError, Result};
-use crate::schema::{
-    find_skill_md_file, parse_skill_md_lenient, BudgetGuard, TriggerMode,
-};
+use crate::schema::{find_skill_md_file, parse_skill_md_lenient, BudgetGuard};
 use crate::store::copy_skill_dir_safely;
 use crate::store::hash::hash_directory_with_excludes;
 
@@ -798,12 +796,6 @@ pub fn render_scene_entry_skill_md(
     body.push_str("> The routing table below is an index ONLY. NEVER answer, edit code, or apply rules from the one-line summary alone.\n");
     body.push_str("> When a sub-skill matches the task, you MUST read its full `guide.md` file before acting.\n\n");
 
-    let mode_label = match scene.trigger.mode {
-        TriggerMode::Explicit => "explicit",
-        TriggerMode::Implicit => "implicit",
-        TriggerMode::AgentsMd => "agents_md",
-    };
-    body.push_str(&format!("- **Trigger Mode**: `{mode_label}`\n"));
     if let Some(ref not_for) = scene.trigger.not_for {
         let trimmed = not_for.trim();
         if !trimmed.is_empty() {
@@ -987,6 +979,7 @@ pub fn materialize_scene_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::TriggerMode;
     use crate::error::ErrorCode;
     use crate::schema::{scan_skill_dir, SceneTrigger};
     use crate::store::hash_directory;
@@ -1050,7 +1043,6 @@ See [Hooks](./references/hooks.md) and edit `./src/App.tsx`.
             content_sha256: hash_directory(&src).unwrap(),
             requested_mount: crate::schema::SceneMountMode::Auto,
             resolved_mount: ResolvedMountMode::Inline,
-            trusted: false,
             role: Some("core".to_string()),
             use_when: Some("Writing React components".to_string()),
             note: Some("Use React 19 patterns".to_string()),
@@ -1150,7 +1142,6 @@ See [Hooks](./references/hooks.md) and edit `./src/App.tsx`.
                 content_sha256: hash.clone(),
                 requested_mount: crate::schema::SceneMountMode::Auto,
                 resolved_mount: ResolvedMountMode::Inline,
-                trusted: false,
                 role: Some("core".to_string()),
                 use_when: Some("A".repeat(2000)),
                 note: None,
@@ -1233,7 +1224,6 @@ Run `scripts/deploy.sh` carefully!
             source_dir: src.clone(),
             analysis,
             content_sha256: src_hash,
-            trusted: false,
             referenced_by_scenes: vec!["ops".to_string(), "release".to_string()],
             stub_description: "Via scene-ops, scene-release".to_string(),
         };

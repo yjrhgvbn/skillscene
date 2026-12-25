@@ -33,8 +33,8 @@ use crate::compiler::tier1::{
 };
 use crate::error::{AppError, Result};
 use crate::schema::{
-    GitStrategy, Lockfile, ProjectConfig, RiskLevel, SceneMountMode, SkillCapability, ToolTarget,
-    TriggerMode,
+    GitStrategy, Lockfile, ProjectConfig, RiskLevel, SceneMountMode, SkillCapability, SyncMode,
+    ToolTarget, TriggerMode,
 };
 use crate::store::{
     create_snapshot, hash_directory, CreateSnapshotRequest, DeploymentRecord, KeptCopyRef,
@@ -176,7 +176,6 @@ pub struct ScenePreviewMember {
     pub resolved_mount: ResolvedMountMode,
     pub capabilities: Vec<SkillCapability>,
     pub risk_level: RiskLevel,
-    pub trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,11 +274,7 @@ fn find_recorded_deployment<'a>(
     let target_dir_str = resolved.skills_dir.to_string_lossy();
     existing.iter().find(|d| {
         d.artifact_name == artifact_name
-            && (d.target_dir == target_dir_str.as_ref()
-                || resolved
-                    .owner_tools
-                    .iter()
-                    .any(|t| t.as_str() == d.target_tool))
+            && d.target_dir == target_dir_str.as_ref()
     })
 }
 
@@ -302,33 +297,48 @@ fn build_replace_policy(
     }
 }
 
-fn prepare_scope_writes<'a>(
-    scope_plan: &'a ScopePlan,
+fn rewrite_target_cache_key(rt: &PathRewriteTarget) -> String {
+    match rt {
+        PathRewriteTarget::ClaudeSkillDir => "claude".to_string(),
+        PathRewriteTarget::ProjectRelative {
+            rel_skills_dir,
+            artifact_name,
+        } => format!("proj:{rel_skills_dir}/{artifact_name}"),
+        PathRewriteTarget::GlobalRelative { abs_scene_dir } => {
+            format!("global:{}", abs_scene_dir.display())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_artifact_set_writes<'a>(
+    scope: DeployScope,
+    project_root_str: &str,
+    sync_mode: SyncMode,
+    git_strategy: GitStrategy,
+    strict_sandbox: bool,
+    budget_guard: &crate::schema::BudgetGuard,
+    targets: &'a [ResolvedTargetDir],
+    direct_skills: &'a [PlannedDirectSkill],
+    tier0_stubs: &'a [PlannedTier0Stub],
+    scenes: &'a [PlannedScene],
     registry: &ToolRegistry,
     existing_deployments: &[DeploymentRecord],
-    opts: &CompileOptions,
+    effective_force: bool,
     preview_root: &Path,
+    stub_hash_cache: &mut BTreeMap<String, String>,
+    scene_hash_cache: &mut BTreeMap<(String, String), String>,
+    planned_keys: &mut BTreeSet<(String, String, String)>,
+    writes: &mut Vec<PreparedWrite<'a>>,
     warnings: &mut Vec<String>,
-) -> Result<(Vec<PreparedWrite<'a>>, Vec<PreparedStaleRemoval>)> {
-    let effective_force = opts.force || opts.takeover;
-    let project_root_str = scope_plan
-        .project_root
-        .as_deref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+) -> Result<()> {
+    for resolved in targets {
+        let target_dir_str = resolved.skills_dir.to_string_lossy().into_owned();
 
-    let mut writes = Vec::new();
-    let mut planned_keys: BTreeSet<(String, String)> = BTreeSet::new(); // (tool_key, artifact_name)
-
-    for resolved in &scope_plan.targets {
         // Tier 0 direct skills
-        for direct in &scope_plan.direct_skills {
+        for direct in direct_skills {
             let source_dir = direct.source.dir();
             let escaping = has_escaping_symlinks(source_dir)?;
-            // Evaluate sync mode across EVERY owner tool sharing this target directory:
-            // if ANY owner requires physical Copy (e.g. Antigravity sharing `.agents/skills`
-            // alongside Codex, or Gemini CLI / MiMo Code / `--no-symlink` custom tool),
-            // the entire directory MUST use Copy (#653).
             let effective_mode = if resolved.owner_tools.iter().any(|owner_tool| {
                 let supports_symlink = registry
                     .get(owner_tool)
@@ -337,10 +347,10 @@ fn prepare_scope_writes<'a>(
                 decide_sync_mode(&SyncModeContext {
                     tier: ArtifactTier::Tier0,
                     target: owner_tool.clone(),
-                    scope: scope_plan.scope,
-                    configured_mode: scope_plan.sync_mode,
-                    git_strategy: scope_plan.git_strategy,
-                    strict_sandbox: scope_plan.strict_sandbox,
+                    scope,
+                    configured_mode: sync_mode,
+                    git_strategy,
+                    strict_sandbox,
                     has_escaping_internal_symlinks: escaping,
                     is_windows: cfg!(windows),
                     supports_symlink,
@@ -359,12 +369,16 @@ fn prepare_scope_writes<'a>(
             let policy = build_replace_policy(recorded, effective_force);
 
             for tool in &resolved.owner_tools {
-                planned_keys.insert((tool.as_str().to_string(), direct.artifact_name.clone()));
+                planned_keys.insert((
+                    tool.as_str().to_string(),
+                    target_dir_str.clone(),
+                    direct.artifact_name.clone(),
+                ));
             }
 
             writes.push(PreparedWrite {
-                scope: scope_plan.scope,
-                project_root_str: project_root_str.clone(),
+                scope,
+                project_root_str: project_root_str.to_string(),
                 resolved,
                 artifact_name: direct.artifact_name.clone(),
                 target_path,
@@ -379,38 +393,44 @@ fn prepare_scope_writes<'a>(
                 tier0_stub: None,
                 scene: None,
                 rewrite_target: None,
-                budget_guard: scope_plan.budget_guard.clone(),
+                budget_guard: budget_guard.clone(),
             });
         }
 
-        // Tier 0-Stub silent native skills (ALWAYS physically materialized copy; preview first)
-        for stub in &scope_plan.tier0_stubs {
+        // Tier 0-Stub silent native skills (hash cached across tools: 1 materialization instead of N!)
+        for stub in tier0_stubs {
             let target_path = resolved.skills_dir.join(&stub.artifact_name);
             ensure_dst_not_inside_src(&stub.source_dir, &target_path)?;
 
-            let preview_target = preview_root
-                .join("stub")
-                .join(resolved.primary_tool.as_str())
-                .join(&stub.artifact_name);
-            let staging = SamePartitionStaging::create_beside(&preview_target, "stub-preview")?;
-            let materialized = materialize_tier0_stub_into(staging.path(), stub)?;
-            drop(staging);
-
-            if !materialized.filtered_symlinks.is_empty() {
-                warnings.push(format!(
-                    "Filtered {} escaping symlink(s) while materializing Tier 0-Stub '{}'",
-                    materialized.filtered_symlinks.len(),
-                    stub.skill_id
-                ));
-            }
+            let stub_cache_key = format!("{}::{}", stub.skill_id, stub.stub_description);
+            let expected_hash = if let Some(cached) = stub_hash_cache.get(&stub_cache_key) {
+                cached.clone()
+            } else {
+                let preview_target = preview_root
+                    .join("stub")
+                    .join(resolved.primary_tool.as_str())
+                    .join(&stub.artifact_name);
+                let staging = SamePartitionStaging::create_beside(&preview_target, "stub-preview")?;
+                let materialized = materialize_tier0_stub_into(staging.path(), stub)?;
+                drop(staging);
+                if !materialized.filtered_symlinks.is_empty() {
+                    warnings.push(format!(
+                        "Filtered {} escaping symlink(s) while materializing Tier 0-Stub '{}'",
+                        materialized.filtered_symlinks.len(),
+                        stub.skill_id
+                    ));
+                }
+                stub_hash_cache.insert(stub_cache_key, materialized.full_dir_hash.clone());
+                materialized.full_dir_hash
+            };
 
             let effective_mode = decide_sync_mode(&SyncModeContext {
                 tier: ArtifactTier::Tier0Stub,
                 target: resolved.primary_tool.clone(),
-                scope: scope_plan.scope,
-                configured_mode: scope_plan.sync_mode,
-                git_strategy: scope_plan.git_strategy,
-                strict_sandbox: scope_plan.strict_sandbox,
+                scope,
+                configured_mode: sync_mode,
+                git_strategy,
+                strict_sandbox,
                 has_escaping_internal_symlinks: false,
                 is_windows: cfg!(windows),
                 supports_symlink: false,
@@ -421,12 +441,16 @@ fn prepare_scope_writes<'a>(
             let policy = build_replace_policy(recorded, effective_force);
 
             for tool in &resolved.owner_tools {
-                planned_keys.insert((tool.as_str().to_string(), stub.artifact_name.clone()));
+                planned_keys.insert((
+                    tool.as_str().to_string(),
+                    target_dir_str.clone(),
+                    stub.artifact_name.clone(),
+                ));
             }
 
             writes.push(PreparedWrite {
-                scope: scope_plan.scope,
-                project_root_str: project_root_str.clone(),
+                scope,
+                project_root_str: project_root_str.to_string(),
                 resolved,
                 artifact_name: stub.artifact_name.clone(),
                 target_path,
@@ -436,57 +460,61 @@ fn prepare_scope_writes<'a>(
                 source_skill_id: Some(stub.skill_id.clone()),
                 scene_id: Some(stub.referenced_by_scenes.join(",")),
                 expected_source: None,
-                expected_hash: materialized.full_dir_hash,
+                expected_hash,
                 direct_skill: None,
                 tier0_stub: Some(stub),
                 scene: None,
                 rewrite_target: None,
-                budget_guard: scope_plan.budget_guard.clone(),
+                budget_guard: budget_guard.clone(),
             });
         }
 
-        // Tier 1 materialized scene packages (always preview in ephemeral preview_root first
-        // so pre-flight errors NEVER create target directories on disk)
-        for scene in &scope_plan.scenes {
+        // Tier 1 materialized scene packages (deduplicated per unique rewrite_target!)
+        for scene in scenes {
             let target_path = resolved.skills_dir.join(&scene.artifact_name);
-            let rewrite_target = PathRewriteTarget::from_resolved(
-                scope_plan.scope,
-                resolved,
-                &scene.artifact_name,
+            let rewrite_target =
+                PathRewriteTarget::from_resolved(scope, resolved, &scene.artifact_name);
+            let scene_cache_key = (
+                scene.scene_id.clone(),
+                rewrite_target_cache_key(&rewrite_target),
             );
 
-            let preview_target = preview_root
-                .join(resolved.primary_tool.as_str())
-                .join(&scene.artifact_name);
-            let staging = SamePartitionStaging::create_beside(&preview_target, "preview")?;
-
-            let materialized = materialize_scene_into(
-                staging.path(),
-                scene,
-                &rewrite_target,
-                &scope_plan.budget_guard,
-            )?;
-            drop(staging);
-
-            if !materialized.filtered_symlinks.is_empty() {
-                warnings.push(format!(
-                    "Filtered {} escaping symlink(s) while materializing scene '{}'",
-                    materialized.filtered_symlinks.len(),
-                    scene.scene_id
-                ));
-            }
+            let expected_hash = if let Some(cached) = scene_hash_cache.get(&scene_cache_key) {
+                cached.clone()
+            } else {
+                let preview_target = preview_root
+                    .join(resolved.primary_tool.as_str())
+                    .join(&scene.artifact_name);
+                let staging = SamePartitionStaging::create_beside(&preview_target, "preview")?;
+                let materialized =
+                    materialize_scene_into(staging.path(), scene, &rewrite_target, budget_guard)?;
+                drop(staging);
+                if !materialized.filtered_symlinks.is_empty() {
+                    warnings.push(format!(
+                        "Filtered {} escaping symlink(s) while materializing scene '{}'",
+                        materialized.filtered_symlinks.len(),
+                        scene.scene_id
+                    ));
+                }
+                scene_hash_cache.insert(scene_cache_key, materialized.full_dir_hash.clone());
+                materialized.full_dir_hash
+            };
 
             let recorded =
                 find_recorded_deployment(existing_deployments, resolved, &scene.artifact_name);
             let policy = build_replace_policy(recorded, effective_force);
 
             for tool in &resolved.owner_tools {
-                planned_keys.insert((tool.as_str().to_string(), scene.artifact_name.clone()));
+                planned_keys.insert((
+                    tool.as_str().to_string(),
+                    target_dir_str.clone(),
+                    scene.artifact_name.clone(),
+                ));
             }
 
             writes.push(PreparedWrite {
-                scope: scope_plan.scope,
-                project_root_str: project_root_str.clone(),
+                scope,
+                project_root_str: project_root_str.to_string(),
                 resolved,
                 artifact_name: scene.artifact_name.clone(),
                 target_path,
@@ -496,14 +524,85 @@ fn prepare_scope_writes<'a>(
                 source_skill_id: None,
                 scene_id: Some(scene.scene_id.clone()),
                 expected_source: None,
-                expected_hash: materialized.full_dir_hash,
+                expected_hash,
                 direct_skill: None,
                 tier0_stub: None,
                 scene: Some(scene),
                 rewrite_target: Some(rewrite_target),
-                budget_guard: scope_plan.budget_guard.clone(),
+                budget_guard: budget_guard.clone(),
             });
         }
+    }
+    Ok(())
+}
+
+fn prepare_scope_writes<'a>(
+    scope_plan: &'a ScopePlan,
+    registry: &ToolRegistry,
+    existing_deployments: &[DeploymentRecord],
+    opts: &CompileOptions,
+    preview_root: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<PreparedWrite<'a>>, Vec<PreparedStaleRemoval>)> {
+    let effective_force = opts.force || opts.takeover;
+    let project_root_str = scope_plan
+        .project_root
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut writes = Vec::new();
+    let mut planned_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut stub_hash_cache = BTreeMap::new();
+    let mut scene_hash_cache = BTreeMap::new();
+
+    prepare_artifact_set_writes(
+        scope_plan.scope,
+        &project_root_str,
+        scope_plan.sync_mode,
+        scope_plan.git_strategy,
+        scope_plan.strict_sandbox,
+        &scope_plan.budget_guard,
+        &scope_plan.targets,
+        &scope_plan.direct_skills,
+        &scope_plan.tier0_stubs,
+        &scope_plan.scenes,
+        registry,
+        existing_deployments,
+        effective_force,
+        preview_root,
+        &mut stub_hash_cache,
+        &mut scene_hash_cache,
+        &mut planned_keys,
+        &mut writes,
+        warnings,
+    )?;
+
+    // Subdirectory-scoped placements (`<project>/<subdir>/<tool_skills_dir>/`)
+    for sub in &scope_plan.subdir_plans {
+        let sub_preview = preview_root.join("subdir").join(sub.rel_path.replace('/', "_"));
+        let sub_root_str = sub.subdir_root.to_string_lossy().into_owned();
+        prepare_artifact_set_writes(
+            scope_plan.scope,
+            &sub_root_str,
+            scope_plan.sync_mode,
+            scope_plan.git_strategy,
+            scope_plan.strict_sandbox,
+            &scope_plan.budget_guard,
+            &sub.targets,
+            &sub.direct_skills,
+            &sub.tier0_stubs,
+            &sub.scenes,
+            registry,
+            existing_deployments,
+            effective_force,
+            &sub_preview,
+            &mut stub_hash_cache,
+            &mut scene_hash_cache,
+            &mut planned_keys,
+            &mut writes,
+            warnings,
+        )?;
     }
 
     // Identify stale deployments belonging to active effective tools that are no longer in the plan
@@ -517,7 +616,11 @@ fn prepare_scope_writes<'a>(
         if !active_tool_keys.contains(dep.target_tool.as_str()) {
             continue;
         }
-        if planned_keys.contains(&(dep.target_tool.clone(), dep.artifact_name.clone())) {
+        if planned_keys.contains(&(
+            dep.target_tool.clone(),
+            dep.target_dir.clone(),
+            dep.artifact_name.clone(),
+        )) {
             continue;
         }
         let Ok(tool) = dep.target_tool.parse::<ToolTarget>() else {
@@ -528,7 +631,7 @@ fn prepare_scope_writes<'a>(
         let policy = build_replace_policy(Some(dep), effective_force);
         stale.push(PreparedStaleRemoval {
             scope: scope_plan.scope,
-            project_root_str: project_root_str.clone(),
+            project_root_str: dep.project_root.clone(),
             record: dep.clone(),
             target_path,
             skills_dir,
@@ -808,6 +911,22 @@ fn collect_project_exclude_entries(
             entries.push(format!("{rel_dir}/{}", scene.artifact_name));
         }
     }
+    for sub in &scope_plan.subdir_plans {
+        for resolved in &sub.targets {
+            let Some(ref rel_dir) = resolved.rel_skills_dir else {
+                continue;
+            };
+            for direct in &sub.direct_skills {
+                entries.push(format!("{rel_dir}/{}", direct.artifact_name));
+            }
+            for stub in &sub.tier0_stubs {
+                entries.push(format!("{rel_dir}/{}", stub.artifact_name));
+            }
+            for scene in &sub.scenes {
+                entries.push(format!("{rel_dir}/{}", scene.artifact_name));
+            }
+        }
+    }
     if scope_plan.has_local_override {
         entries.push(".skillscene.local.yaml".to_string());
     }
@@ -889,7 +1008,12 @@ pub fn compile(
             .as_deref()
             .map(|r| r.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let existing = db.list_deployments(Some("project"), Some(&proj_str))?;
+        let proj_prefix = format!("{}/", proj_str.trim_end_matches('/'));
+        let existing: Vec<DeploymentRecord> = db
+            .list_deployments(Some("project"), None)?
+            .into_iter()
+            .filter(|d| d.project_root == proj_str || d.project_root.starts_with(&proj_prefix))
+            .collect();
         let (w, s) = prepare_scope_writes(
             p,
             &registry,
@@ -1891,16 +2015,12 @@ pub fn preview_scene(
             ResolvedMountMode::Stub => stub_count += 1,
             ResolvedMountMode::DirectReference => direct_ref_count += 1,
         }
-        let effective_risk = db
-            .effective_risk_level(&m.skill_id, m.analysis.risk_level, &m.content_sha256)
-            .unwrap_or(m.analysis.risk_level);
         members.push(ScenePreviewMember {
             skill_id: m.skill_id.clone(),
             requested_mount: m.requested_mount,
             resolved_mount: m.resolved_mount,
             capabilities: m.analysis.capabilities.clone(),
-            risk_level: effective_risk,
-            trusted: m.trusted,
+            risk_level: m.analysis.risk_level,
             role: m.role.clone(),
             use_when: m.use_when.clone(),
             note: m.note.clone(),

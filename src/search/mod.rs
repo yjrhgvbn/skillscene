@@ -237,8 +237,6 @@ pub fn index_skill(db: &StateDb, skill_id: &str, skill_dir: &Path) -> Result<boo
             .map(|r| r.installed_at.clone())
             .unwrap_or_else(|| now.clone()),
         updated_at: now,
-        trusted: false,
-        trusted_at: None,
         note: existing.as_ref().and_then(|r| r.note.clone()),
         note_updated_at: existing.as_ref().and_then(|r| r.note_updated_at.clone()),
     };
@@ -768,6 +766,8 @@ mod tests {
         cfg.scenes.insert(
             "frontend-craft".to_string(),
             SceneConfig {
+                enabled: true,
+                force_subdir: None,
                 trigger: SceneTrigger {
                     mode: TriggerMode::Explicit,
                     description: "Frontend craft".to_string(),
@@ -775,6 +775,8 @@ mod tests {
                 },
                 skills: vec![SceneSkillEntry {
                     id: "nextjs-app-router".to_string(),
+                    enabled: true,
+                    force_subdir: false,
                     role: None,
                     use_when: None,
                     note: None,

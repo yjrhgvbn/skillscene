@@ -1,10 +1,11 @@
 # SkillScene
 
-把你电脑里分散在各个 AI 工具里的技能（`SKILL.md`）收进同一个本地库，按场景整理后一键同步到所有 AI 工具。
+把电脑里分散在各个 AI 工具里的技能（`SKILL.md`）统一收进本地库，内置 `skills.sh` 热门技能发现、自动/手动检查更新、场景编排与一键自动同步到所有 AI 工具。
 
-- **57+ AI 工具统一同步**：内置 Claude Code、Codex、Antigravity、Cursor、Gemini CLI、Windsurf、Kiro 等 57 款常用工具，也支持自定义目录。
-- **按场景打包，不爆上下文**：常用技能常驻开启，同主题技能按场景分组，不常用的暂存备查，避免技能装多后被 AI 工具截断。
-- **可视化面板 + AI 对话双入口**：运行 `skillscene ui` 打开本地网页操作，也可以直接用自然语言让 AI 帮你整理和同步。
+- **57+ AI 工具自动检测与一键自动同步**：内置 Claude Code、Codex、Antigravity、Cursor、Gemini CLI、Windsurf、Kiro 等 57 款常用工具并支持自定义目录；开关即生效，默认自动同步。
+- **工作台同级管理 + 独立场景详情页**：技能与场景在工作台平级展示、自由启停；支持多选批量创建场景/更新/启停/删除、AI 提示词一键辅助建场景，以及删除场景时一键清理该场景独占的测试技能。
+- **内置 `skills.sh` 发现、自动更新与 IDE 双栏文件浏览**：直接搜索浏览 `skills.sh` 热门技能并实时预览文档、一键安装；支持自动/手动检查与批量更新；支持手动新建与编辑 `SKILL.md` 及附属文件（Markdown、代码、图片与字体实时预览）。
+- **带脚本技能三层子目录控制 + 项目子目录放置 + 中英双语**：支持全局 / 单场景 / 单技能三层控制是否将带脚本技能强制收进场景子目录（`scene-xxx/references/<技能>/`）；支持 Monorepo 项目子目录自动或强制同步；支持简体中文 / English 界面与内置 AI 管理技能（`manage-skillscene`）独立切换。
 
 ---
 
@@ -22,25 +23,25 @@ curl -fsSL https://raw.githubusercontent.com/yjrhgvbn/skillscene/main/install.sh
 irm https://raw.githubusercontent.com/yjrhgvbn/skillscene/main/install.ps1 | iex
 ```
 
-也可以前往 [GitHub Releases](https://github.com/yjrhgvbn/skillscene/releases/latest) 手动下载对应系统的单文件压缩包，解压后执行 `./skillscene bridge install --with-meta-skill --promote-meta-skill`。
-
-> 安装完成后，按终端提示将 `~/.skillscene/bin` 加入 `PATH` 即可直接使用 `skillscene`（或直接运行 `~/.skillscene/bin/skillscene ui`）。
+也可以前往 [GitHub Releases](https://github.com/yjrhgvbn/skillscene/releases/latest) 手动下载对应系统的单文件压缩包，解压后执行 `./skillscene bridge install --with-meta-skill --promote-meta-skill --lang zh-CN`。
 
 <details>
-<summary>开发者：从源码编译（需要 Rust）</summary>
+<summary>开发者：从源码编译（需要 Rust；修改前端时需 Node / pnpm）</summary>
 
 ```bash
 git clone https://github.com/yjrhgvbn/skillscene.git
 cd skillscene
+# 如修改了 web-ui/ React 前端，先重新打包嵌入静态产物：
+# (cd web-ui && pnpm install && pnpm build)
 cargo build --release
-./target/release/skillscene bridge install --with-meta-skill --promote-meta-skill
+./target/release/skillscene bridge install --with-meta-skill --promote-meta-skill --lang zh-CN
 ```
 
 </details>
 
 ---
 
-## 怎么用（3 步走）
+## 快速开始
 
 在终端运行：
 
@@ -48,41 +49,37 @@ cargo build --release
 skillscene ui
 ```
 
-浏览器打开本地面板后，按顺序操作即可：
+浏览器打开内置 React + Base UI 本地管理面板（单文件打包，零外部运行时依赖）：
 
-1. **导入技能**：点「扫描本机技能」收编电脑里已有的技能，或点「添加技能」选择本地文件夹 / 粘贴 Git 仓库地址一键批量导入（已入库的会自动隐藏，不刷屏）。
-2. **整理分类**：给技能安排位置——**常驻开启**（随时直接用）、**放进场景**（按工作主题打包）或**暂存未常驻**（需要时再查）；也可以随手写本机备注。
-3. **选工具一键同步**：勾选你要同步的 AI 工具，先预览变更清单，确认后一键同步；不满意随时点「撤销回滚」。
-
-**也可以直接跟 AI 说**（安装时已自动配好管理技能）：
-
-> - “帮我扫描电脑上现有的 skills，按常驻和场景做个精简方案，先给我看别直接覆盖。”
-> - “把 `~/Downloads/my-skills` 里的新技能批量导入，并把前端相关的放进同一个场景。”
-> - “帮我体检一下现在的技能有没有超限、冲突或者没审阅过的脚本。”
+1. **工作台**：同级展示全部场景与独立技能，随时开关启停、多选批量操作，点击场景卡片进入独立详情页管理成员与脚本存放方式。
+2. **全部技能**：完整本地技能目录（卡片网格 / 紧凑列表），支持检查与一键更新、新建/导入技能、多场景分配与 IDE 双栏文件编辑预览。
+3. **发现技能**：直接搜索浏览 `skills.sh` 社区热门技能，实时预览 `SKILL.md` 后一键安装并自动同步。
+4. **设置与工具**：开关同步目标 AI 工具、配置自动同步/自动更新、设置场景内带脚本技能存放策略与项目工作区子目录规则，以及切换界面与管理技能语言（简体中文 / English）。
 
 ---
 
 ## 常用命令
 
 ```bash
-skillscene ui                                 # 打开本地可视化管理面板
-skillscene lib scan                           # 扫描本机 AI 工具里已有的技能
-skillscene lib add ~/my-skills-folder --batch # 批量导入本地文件夹或 Git 仓库里的技能
-skillscene tools detect                       # 查看本机已安装了哪些 AI 工具
-skillscene compile --scope all --dry-run      # 预览将同步到各 AI 工具的文件变更
-skillscene compile --scope all                # 执行同步
-skillscene doctor                             # 一键体检超长描述、冲突与未审阅脚本
-skillscene undo                               # 一键撤销回滚到上一次快照
+skillscene ui                                                # 打开本地可视化管理面板
+skillscene upgrade                                           # 检查并升级 SkillScene CLI 到最新版本（--check 仅检查，别名 self-update）
+skillscene lib discover react                                # 搜索 skills.sh 社区技能
+skillscene lib install-remote vercel-labs/skills find-skills # 一键安装 skills.sh 技能
+skillscene lib create my-rule --description "..."            # 手动创建技能
+skillscene lib check-updates                                 # 检查全部技能是否有远端更新
+skillscene lib update                                        # 一键更新全部技能（指定 <id> 可更新单个）
+skillscene scene delete my-scene --with-skills               # 删除场景并一并清理独占技能
+skillscene project subdir set-mode force                     # 切换项目工作区子目录强制模式
+skillscene bridge set-lang en                                # 切换管理技能语言（zh-CN / en）
+skillscene compile --scope all                               # 同步到所有启用的 AI 工具
+skillscene undo                                              # 一键撤销回滚到上一次快照
 ```
 
 ---
 
-## 安全与更多
+## 本地优先与安全
 
-- **纯本地运行**：面板仅监听本机 `127.0.0.1` 并带访问校验，不上传任何技能或隐私数据，关掉即退出、无后台常驻。
-- **不误删原有文件**：遇到未托管或你手改过的目录会先停步提示，覆盖前自动备份到 `~/.skillscene/kept-copies/`，永不触碰 `.system` 等系统目录。
-- **脚本防篡改**：含可执行脚本的技能需你确认信任；文件一旦发生变动，信任会自动失效并重新提醒。
-
-想了解底层架构、跨工具适配细节与完整设计，见 [docs/architecture.md](./docs/architecture.md)。
+- **单文件极速运行**：React 19 + Base UI + Tailwind CSS v4 前端打包内嵌在单个 Rust 二进制中，多线程 HTTP 服务与内存缓存实现毫秒级启动；仅监听本机 `127.0.0.1` 并带 Host / Origin / CSRF 保护。
+- **自动快照可随时回滚**：每次变更前自动生成本地快照，随时可一键撤销恢复。
 
 开源协议：[MIT License](./LICENSE)

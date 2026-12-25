@@ -375,7 +375,7 @@ fn playbook_2_git_repo_local_exclude_and_tracked_agents_md_guard() {
     assert!(!h.project.join("AGENTS.override.md").exists());
 }
 
-/// Playbook 3: Tier 0-Stub auto-mount + `lib trust`/`untrust` hash-bound verification & tamper invalidation
+/// Playbook 3: Tier 0-Stub auto-mount + upstream `lib update`
 /// + explicit `--mount inline` capability gate (`E_CAPABILITY_VIOLATION`) -> `scene promote --to tier0`
 /// + hand-edit conflict (`E_TARGET_CONFLICT`) -> `--force` backup in `kept-copies/`
 /// + `compile --check` drift detection -> `undo` atomic rollback -> `scene delete`.
@@ -448,11 +448,6 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
     ]);
     assert_eq!(code, 0);
     assert_eq!(add_stub["data"]["mount"], "auto");
-    assert!(add_stub["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|w| w.as_str().unwrap_or("").contains("lib trust")));
 
     // 2b. `scene show` renders live preview with resolved_mount (`inline` vs `stub`)
     let (code, shown, _) = h.run_json(&["scene", "show", "frontend-dev"]);
@@ -464,17 +459,11 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
         .unwrap();
     assert_eq!(pw_member["requested_mount"], "auto");
     assert_eq!(pw_member["resolved_mount"], "stub");
-    assert_eq!(pw_member["trusted"], false);
 
     // 2c. Compile under default Stub policy -> succeeds as Tier 0-Stub (native top-level copy + Via scene-...)
     let (code, stub_comp, _) = h.run_json(&["compile", "--scope", "global", "--target", "claude-code"]);
     assert_eq!(code, 0);
     assert_eq!(stub_comp["ok"], true);
-    assert!(stub_comp["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|w| w.as_str().unwrap_or("").contains("lib trust")));
 
     let claude_scene_dir = h.user_home.join(".claude/skills/scene-frontend-dev");
     let claude_scene_md = claude_scene_dir.join("SKILL.md");
@@ -514,102 +503,34 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
     assert!(claude_scene_dir.join("references/pure-css/guide.md").is_file());
     assert!(!claude_scene_dir.join("references/playwright-runner").exists());
 
-    // 2d. `status`, `doctor`, and `audit` accurately report `tier0_stub` & `trusted == false`
-    let (code, st_untrusted, _) = h.run_json(&["status", "--scope", "global"]);
+    // 2d. `status`, `doctor`, and `audit` accurately report `tier0_stub` without trust warnings
+    let (code, st, _) = h.run_json(&["status", "--scope", "global"]);
     assert_eq!(code, 0);
-    assert_eq!(st_untrusted["data"]["global"]["tier0_stub_count"], 1);
+    assert_eq!(st["data"]["global"]["tier0_stub_count"], 1);
     assert_eq!(
-        st_untrusted["data"]["global"]["declared_stubs"][0]["trusted"],
-        false
-    );
-    assert_eq!(
-        st_untrusted["data"]["global"]["host_budgets"][0]["tier0_stub_count"],
+        st["data"]["global"]["host_budgets"][0]["tier0_stub_count"],
         1
     );
 
-    let (code, doc_untrusted, _) = h.run_json(&["doctor"]);
+    let (code, doc, _) = h.run_json(&["doctor"]);
     assert_eq!(code, 0);
-    let doc_findings = doc_untrusted["data"]["findings"].as_array().unwrap();
-    assert!(doc_findings
-        .iter()
-        .any(|f| f["category"] == "unreviewed_script_stub" && f["severity"] == "warning"));
+    let doc_findings = doc["data"]["findings"].as_array().unwrap();
     assert!(!doc_findings
         .iter()
         .any(|f| f["code"] == "E_CAPABILITY_VIOLATION"));
 
-    let (code, aud_untrusted, _) = h.run_json(&["audit", "--days", "30"]);
+    let (code, aud, _) = h.run_json(&["audit", "--days", "30"]);
     assert_eq!(code, 0);
-    assert_eq!(aud_untrusted["data"]["tier0_tier1_static"]["tier0_stub_count"], 1);
-    assert_eq!(
-        aud_untrusted["data"]["tier0_tier1_static"]["unreviewed_stub_script_count"],
-        1
-    );
-    let stub_audit_item = aud_untrusted["data"]["tier0_tier1_static"]["items"]
+    assert_eq!(aud["data"]["tier0_tier1_static"]["tier0_stub_count"], 1);
+    let stub_audit_item = aud["data"]["tier0_tier1_static"]["items"]
         .as_array()
         .unwrap()
         .iter()
         .find(|i| i["tier"] == "tier0_stub" && i["id"] == "playwright-runner")
         .expect("tier0_stub item in audit");
-    assert_eq!(stub_audit_item["trusted"], false);
+    assert_eq!(stub_audit_item["id"], "playwright-runner");
 
-    // 2e. `lib trust playwright-runner` clears unreviewed warning; script modification invalidates trust!
-    let (code, trusted_res, _) = h.run_json(&["lib", "trust", "playwright-runner"]);
-    assert_eq!(code, 0);
-    assert_eq!(trusted_res["data"]["effective_risk_level"], "scripts_reviewed");
-
-    let (code, doc_trusted, _) = h.run_json(&["doctor"]);
-    assert_eq!(code, 0);
-    assert!(!doc_trusted["data"]["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|f| f["category"] == "unreviewed_script_stub"));
-
-    let (code, aud_trusted, _) = h.run_json(&["audit", "--days", "30"]);
-    assert_eq!(code, 0);
-    assert_eq!(
-        aud_trusted["data"]["tier0_tier1_static"]["unreviewed_stub_script_count"],
-        0
-    );
-    let stub_trusted_item = aud_trusted["data"]["tier0_tier1_static"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["tier"] == "tier0_stub" && i["id"] == "playwright-runner")
-        .unwrap();
-    assert_eq!(stub_trusted_item["trusted"], true);
-
-    // Direct on-disk tampering inside central store MUST immediately invalidate trust in `lib list` (P0 guard)
-    let (code, trusted_before_tamper, _) = h.run_json(&["lib", "list", "--risk", "scripts_reviewed"]);
-    assert_eq!(code, 0);
-    assert!(trusted_before_tamper["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["id"] == "playwright-runner" && s["trusted"] == true));
-    let trusted_sha = trusted_res["data"]["trusted_sha256"].as_str().unwrap().to_string();
-
-    let store_script_path = h.ss_home.join("store/playwright-runner/scripts/run.sh");
-    let orig_store_script = fs::read_to_string(&store_script_path).unwrap();
-    fs::write(&store_script_path, format!("{orig_store_script}# tampered\n")).unwrap();
-
-    let (code, after_tamper_list, _) = h.run_json(&["lib", "list", "--risk", "scripts_unreviewed"]);
-    assert_eq!(code, 0);
-    let tampered_rec = after_tamper_list["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "playwright-runner")
-        .expect("tampered skill must appear under --risk scripts_unreviewed");
-    assert_eq!(tampered_rec["trusted"], false);
-    assert!(tampered_rec["trusted_at"].is_null());
-    assert_eq!(tampered_rec["risk_level"], "scripts_unreviewed");
-    assert_ne!(tampered_rec["content_sha256"].as_str().unwrap(), trusted_sha);
-
-    // Restore original store script before testing upstream `lib update` revocation
-    fs::write(&store_script_path, orig_store_script).unwrap();
-
-    // Modify upstream script and run `lib update` -> trust MUST automatically revoke
+    // 2e. Modify upstream script and run `lib update` -> updates store hash cleanly
     fs::write(
         script_src.join("scripts/run.sh"),
         "#!/bin/sh\necho playwright-v2\n",
@@ -626,15 +547,7 @@ fn playbook_3_capability_gate_promote_conflict_force_check_and_undo() {
         .iter()
         .find(|s| s["id"] == "playwright-runner")
         .unwrap();
-    assert_eq!(pw_rec["trusted"], false);
     assert_eq!(pw_rec["risk_level"], "scripts_unreviewed");
-
-    // Re-trust then explicitly `lib untrust`
-    assert_eq!(h.run_json(&["lib", "trust", "playwright-runner"]).0, 0);
-    let (code, untrusted, _) = h.run_json(&["lib", "untrust", "playwright-runner"]);
-    assert_eq!(code, 0);
-    assert_eq!(untrusted["data"]["was_trusted"], true);
-    assert_eq!(untrusted["data"]["effective_risk_level"], "scripts_unreviewed");
 
     // 2f. Explicit `--mount inline` on a scripted skill STILL hard-blocks with `E_CAPABILITY_VIOLATION`
     assert_eq!(

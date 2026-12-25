@@ -32,8 +32,8 @@ jobs:
       - name: Run Clippy with warnings denied
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Validate embedded frontend JavaScript syntax
-        run: node --check ui/app.js
+      - name: Validate embedded frontend bundle exists & parses
+        run: node --check ui/dist/assets/app.js
 
       - name: Validate POSIX installer script syntax
         run: sh -n install.sh

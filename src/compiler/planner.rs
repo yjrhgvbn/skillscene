@@ -8,9 +8,10 @@ use crate::adapters::{DeployScope, ResolvedTargetDir, ToolRegistry};
 use crate::error::{AppError, ErrorCode, Result};
 use crate::schema::{
     is_claude_reserved_name, scan_skill_dir, validate_extends_entry, validate_skill_id,
-    AgentsMdMode, BudgetGuard, CustomToolConfig, GitStrategy, GlobalConfig, LockedSkill, Lockfile,
-    ProjectConfig, SceneConfig, SceneMountMode, SceneTrigger, SkillAnalysis, SkillCapability,
-    SyncMode, Tier1CapabilityPolicy, ToolTarget, TriggerMode, CLAUDE_COMBINED_DESC_LIMIT_CHARS,
+    validate_subdir_path, AgentsMdMode, BudgetGuard, CustomToolConfig, GitStrategy, GlobalConfig,
+    LockedSkill, Lockfile, ProjectConfig, SceneConfig, SceneMountMode, SceneTrigger, SkillAnalysis,
+    SkillCapability, SubdirMode, SyncMode, Tier1CapabilityPolicy, ToolTarget, TriggerMode,
+    CLAUDE_COMBINED_DESC_LIMIT_CHARS,
 };
 use crate::store::{hash_directory, SkillRecord, SkillScenePaths, StateDb};
 
@@ -133,7 +134,6 @@ pub struct PlannedTier0Stub {
     pub source_dir: PathBuf,
     pub analysis: SkillAnalysis,
     pub content_sha256: String,
-    pub trusted: bool,
     /// Sorted, deduplicated scene IDs referencing this stub.
     pub referenced_by_scenes: Vec<String>,
     /// Deterministic placeholder description written into the stub copy's frontmatter.
@@ -150,8 +150,6 @@ pub struct PlannedSceneMember {
     #[serde(default)]
     pub requested_mount: SceneMountMode,
     pub resolved_mount: ResolvedMountMode,
-    #[serde(default)]
-    pub trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +167,19 @@ pub struct PlannedScene {
     pub artifact_name: String,
     pub trigger: SceneTrigger,
     pub members: Vec<PlannedSceneMember>,
+}
+
+/// Resolved subdirectory-scoped deployment plan (`<project>/<rel_path>/<tool_skills_dir>/`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlannedSubdirScope {
+    pub rel_path: String,
+    pub mode: SubdirMode,
+    pub subdir_root: PathBuf,
+    pub targets: Vec<ResolvedTargetDir>,
+    pub direct_skills: Vec<PlannedDirectSkill>,
+    #[serde(default)]
+    pub tier0_stubs: Vec<PlannedTier0Stub>,
+    pub scenes: Vec<PlannedScene>,
 }
 
 /// Complete compilation plan for one scope (global or project).
@@ -190,6 +201,8 @@ pub struct ScopePlan {
     pub tier0_stubs: Vec<PlannedTier0Stub>,
     pub scenes: Vec<PlannedScene>,
     pub tier2_pool_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subdir_plans: Vec<PlannedSubdirScope>,
 }
 
 /// Combined compilation plan spanning global and/or project scopes.
@@ -411,13 +424,13 @@ struct SceneResolveCtx<'a> {
     effective_tools: &'a [ToolTarget],
     direct_ids: &'a BTreeSet<String>,
     allow_downgrade: bool,
+    global_force_scene_subdir: bool,
 }
 
 struct StubAccumulator {
     source_dir: PathBuf,
     analysis: SkillAnalysis,
     content_sha256: String,
-    trusted: bool,
     referenced_by_scenes: BTreeSet<String>,
 }
 
@@ -446,7 +459,6 @@ fn finalize_tier0_stubs(
                 source_dir: item.source_dir,
                 analysis: item.analysis,
                 content_sha256: item.content_sha256,
-                trusted: item.trusted,
                 referenced_by_scenes,
                 stub_description,
             }
@@ -468,41 +480,24 @@ fn finalize_tier0_stubs(
     stubs
 }
 
-fn warn_if_untrusted_script_stub(
-    skill_id: &str,
-    analysis: &SkillAnalysis,
-    trusted: bool,
-    warned_untrusted: &mut BTreeSet<String>,
-    warnings: &mut Vec<String>,
-) {
-    if analysis.capabilities.contains(&SkillCapability::HasScripts)
-        && !trusted
-        && warned_untrusted.insert(skill_id.to_string())
-    {
-        warnings.push(format!(
-            "Tier 0-Stub skill '{}' contains executable script(s) ({}) and is not yet trusted; review scripts and run `skillscene lib trust {}` to mark reviewed",
-            skill_id,
-            analysis.script_files.join(", "),
-            skill_id
-        ));
-    }
-}
-
 fn resolve_scene_members(
     ctx: &SceneResolveCtx<'_>,
     scene_id: &str,
     scene: &SceneConfig,
     stub_acc: &mut BTreeMap<String, StubAccumulator>,
-    warned_untrusted: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
     lock_entries: &mut BTreeMap<String, LockedSkill>,
 ) -> Result<Vec<PlannedSceneMember>> {
     let mut members = Vec::with_capacity(scene.skills.len());
+    let scene_force_subdir = scene.force_subdir.unwrap_or(ctx.global_force_scene_subdir);
 
     for entry in &scene.skills {
+        if !entry.enabled {
+            continue;
+        }
+        let member_force_subdir = entry.force_subdir || scene_force_subdir;
         let (dir, record, analysis, content_sha256) =
             resolve_central_skill(ctx.paths, ctx.db, &entry.id)?;
-        let trusted = ctx.db.is_skill_trusted(&entry.id, &content_sha256)?;
 
         let blocking_caps: Vec<SkillCapability> = analysis
             .capabilities
@@ -519,20 +514,12 @@ fn resolve_scene_members(
             match entry.mount {
                 SceneMountMode::Stub => {
                     check_claude_reserved_direct(&entry.id, ctx.effective_tools)?;
-                    warn_if_untrusted_script_stub(
-                        &entry.id,
-                        &analysis,
-                        trusted,
-                        warned_untrusted,
-                        warnings,
-                    );
                     let item = stub_acc
                         .entry(entry.id.clone())
                         .or_insert_with(|| StubAccumulator {
                             source_dir: dir.clone(),
                             analysis: analysis.clone(),
                             content_sha256: content_sha256.clone(),
-                            trusted,
                             referenced_by_scenes: BTreeSet::new(),
                         });
                     item.referenced_by_scenes.insert(scene_id.to_string());
@@ -540,6 +527,7 @@ fn resolve_scene_members(
                 }
                 SceneMountMode::Inline => {
                     if !blocking_caps.is_empty()
+                        && !member_force_subdir
                         && ctx.budget_guard.effective_tier1_policy().is_some()
                     {
                         let cap_names: Vec<&str> =
@@ -578,25 +566,17 @@ fn resolve_scene_members(
                     ResolvedMountMode::Inline
                 }
                 SceneMountMode::Auto => {
-                    if blocking_caps.is_empty() {
+                    if blocking_caps.is_empty() || member_force_subdir {
                         ResolvedMountMode::Inline
                     } else {
                         match ctx.budget_guard.effective_tier1_policy() {
                             Some(Tier1CapabilityPolicy::Stub) => {
                                 check_claude_reserved_direct(&entry.id, ctx.effective_tools)?;
-                                warn_if_untrusted_script_stub(
-                                    &entry.id,
-                                    &analysis,
-                                    trusted,
-                                    warned_untrusted,
-                                    warnings,
-                                );
                                 let item = stub_acc.entry(entry.id.clone()).or_insert_with(|| {
                                     StubAccumulator {
                                         source_dir: dir.clone(),
                                         analysis: analysis.clone(),
                                         content_sha256: content_sha256.clone(),
-                                        trusted,
                                         referenced_by_scenes: BTreeSet::new(),
                                     }
                                 });
@@ -656,7 +636,7 @@ fn resolve_scene_members(
         };
 
         lock_entries.entry(entry.id.clone()).or_insert_with(|| {
-            build_locked_skill(ctx.db, &entry.id, &record, &dir, &content_sha256, &analysis)
+            build_locked_skill(&record, &dir, &content_sha256, &analysis)
         });
 
         members.push(PlannedSceneMember {
@@ -666,7 +646,6 @@ fn resolve_scene_members(
             content_sha256,
             requested_mount: entry.mount,
             resolved_mount,
-            trusted,
             role: entry.role.clone(),
             use_when: entry.use_when.clone(),
             note: entry.note.clone(),
@@ -678,8 +657,6 @@ fn resolve_scene_members(
 }
 
 fn build_locked_skill(
-    db: &StateDb,
-    skill_id: &str,
     record: &Option<SkillRecord>,
     dir: &Path,
     content_sha256: &str,
@@ -696,15 +673,12 @@ fn build_locked_skill(
         ),
         None => (format!("local:{}", dir.display()), None),
     };
-    let effective_risk = db
-        .effective_risk_level(skill_id, analysis.risk_level, content_sha256)
-        .unwrap_or(analysis.risk_level);
     LockedSkill {
         source,
         resolved_commit,
         content_sha256: content_sha256.to_string(),
         capabilities: analysis.capabilities.clone(),
-        risk_level: effective_risk,
+        risk_level: analysis.risk_level,
         tier_restriction: analysis.tier_restriction,
     }
 }
@@ -807,7 +781,6 @@ pub fn build_compile_plan(
         let mut scenes = Vec::new();
         let mut global_locks = BTreeMap::new();
         let mut global_stubs = BTreeMap::new();
-        let mut warned_untrusted = BTreeSet::new();
         let resolve_ctx = SceneResolveCtx {
             paths,
             db,
@@ -815,8 +788,12 @@ pub fn build_compile_plan(
             effective_tools: &effective_tools,
             direct_ids: &direct_ids,
             allow_downgrade: req.allow_downgrade,
+            global_force_scene_subdir: global_cfg.defaults.force_scene_subdir,
         };
         for (scene_id, scene_cfg) in &global_cfg.scenes {
+            if !scene_cfg.enabled {
+                continue;
+            }
             check_scene_budgets(
                 scene_id,
                 &scene_cfg.trigger,
@@ -830,7 +807,6 @@ pub fn build_compile_plan(
                 scene_id,
                 scene_cfg,
                 &mut global_stubs,
-                &mut warned_untrusted,
                 &mut warnings,
                 &mut global_locks,
             )?;
@@ -866,6 +842,7 @@ pub fn build_compile_plan(
             tier0_stubs,
             scenes,
             tier2_pool_ids,
+            subdir_plans: Vec::new(),
         })
     } else {
         None
@@ -949,6 +926,8 @@ pub fn build_compile_plan(
                         effective_scenes.insert(
                             scene_id.clone(),
                             SceneConfig {
+                                enabled: true,
+                                force_subdir: None,
                                 trigger,
                                 skills: Vec::new(),
                             },
@@ -1025,7 +1004,7 @@ pub fn build_compile_plan(
                         resolve_central_skill(paths, db, &entry.id)?;
                     lockfile_entries.insert(
                         entry.id.clone(),
-                        build_locked_skill(db, &entry.id, &record, &dir, &content_sha256, &analysis),
+                        build_locked_skill(&record, &dir, &content_sha256, &analysis),
                     );
                     PlannedDirectSkill {
                         artifact_name: entry.id.clone(),
@@ -1067,7 +1046,6 @@ pub fn build_compile_plan(
                 .collect();
             let mut scenes = Vec::new();
             let mut project_stubs = BTreeMap::new();
-            let mut warned_untrusted = BTreeSet::new();
             let resolve_ctx = SceneResolveCtx {
                 paths,
                 db,
@@ -1075,8 +1053,12 @@ pub fn build_compile_plan(
                 effective_tools: &effective_tools,
                 direct_ids: &direct_ids,
                 allow_downgrade: req.allow_downgrade,
+                global_force_scene_subdir: global_cfg.defaults.force_scene_subdir,
             };
             for (scene_id, scene_cfg) in &effective_scenes {
+                if !scene_cfg.enabled {
+                    continue;
+                }
                 check_scene_budgets(
                     scene_id,
                     &scene_cfg.trigger,
@@ -1090,7 +1072,6 @@ pub fn build_compile_plan(
                     scene_id,
                     scene_cfg,
                     &mut project_stubs,
-                    &mut warned_untrusted,
                     &mut warnings,
                     &mut lockfile_entries,
                 )?;
@@ -1114,8 +1095,6 @@ pub fn build_compile_plan(
                 lockfile_entries.entry(stub.skill_id.clone()).or_insert_with(|| {
                     let record = db.get_skill(&stub.skill_id).ok().flatten();
                     build_locked_skill(
-                        db,
-                        &stub.skill_id,
                         &record,
                         &stub.source_dir,
                         &stub.content_sha256,
@@ -1125,6 +1104,133 @@ pub fn build_compile_plan(
             }
 
             let tier2_pool_ids = compute_tier2_pool(db, &global_cfg, &direct_skills, &scenes)?;
+
+            // 6. Resolve subdirectory-scoped placement rules (`<project>/<subdir>/<tool_skills_dir>/`)
+            let mut subdir_plans = Vec::new();
+            for rule in &proj_cfg.subdirectories {
+                if rule.skills.is_empty() && rule.scenes.is_empty() {
+                    continue;
+                }
+                let norm_rel = validate_subdir_path(&rule.path)?;
+                let subdir_root = project_root.join(&norm_rel);
+                let mut sub_targets =
+                    registry.resolve_project_write_targets(&subdir_root, &effective_tools)?;
+                for t in &mut sub_targets {
+                    if let Some(ref rel) = t.rel_skills_dir {
+                        t.rel_skills_dir = Some(format!("{norm_rel}/{rel}"));
+                    }
+                }
+
+                let mut sub_direct = Vec::new();
+                let mut sub_seen = BTreeSet::new();
+                for skill_ref in &rule.skills {
+                    let planned = if skill_ref.starts_with("./") {
+                        let (artifact_name, dir, analysis, content_sha256) =
+                            resolve_project_local_skill(&project_root, skill_ref)?;
+                        PlannedDirectSkill {
+                            artifact_name,
+                            source: PlannedSkillSource::ProjectLocal {
+                                ref_id: skill_ref.clone(),
+                                dir,
+                            },
+                            analysis,
+                            content_sha256,
+                            reason: Some(format!("subdir:{norm_rel}")),
+                        }
+                    } else {
+                        let (dir, record, analysis, content_sha256) =
+                            resolve_central_skill(paths, db, skill_ref)?;
+                        lockfile_entries.entry(skill_ref.clone()).or_insert_with(|| {
+                            build_locked_skill(&record, &dir, &content_sha256, &analysis)
+                        });
+                        PlannedDirectSkill {
+                            artifact_name: skill_ref.clone(),
+                            source: PlannedSkillSource::CentralStore {
+                                skill_id: skill_ref.clone(),
+                                dir,
+                                source_uri: record.as_ref().map(|r| r.source_uri.clone()),
+                                resolved_commit: record
+                                    .as_ref()
+                                    .and_then(|r| r.resolved_commit.clone()),
+                            },
+                            analysis,
+                            content_sha256,
+                            reason: Some(format!("subdir:{norm_rel}")),
+                        }
+                    };
+                    if sub_seen.insert(planned.artifact_name.clone()) {
+                        check_direct_budgets(&planned, &effective_tools, &budget_guard, &mut warnings)?;
+                        sub_direct.push(planned);
+                    }
+                }
+
+                let sub_direct_ids: BTreeSet<String> = sub_direct
+                    .iter()
+                    .map(|d| d.artifact_name.clone())
+                    .collect();
+                let mut sub_scenes = Vec::new();
+                let mut sub_stubs_acc = BTreeMap::new();
+                let sub_resolve_ctx = SceneResolveCtx {
+                    paths,
+                    db,
+                    budget_guard: &budget_guard,
+                    effective_tools: &effective_tools,
+                    direct_ids: &sub_direct_ids,
+                    allow_downgrade: req.allow_downgrade,
+                    global_force_scene_subdir: global_cfg.defaults.force_scene_subdir,
+                };
+                for scene_id in &rule.scenes {
+                    let Some(scene_cfg) = effective_scenes
+                        .get(scene_id)
+                        .or_else(|| global_cfg.scenes.get(scene_id))
+                    else {
+                        warnings.push(format!(
+                            "Subdirectory rule '{}' references unknown scene '{}'",
+                            norm_rel, scene_id
+                        ));
+                        continue;
+                    };
+                    check_scene_budgets(
+                        scene_id,
+                        &scene_cfg.trigger,
+                        scene_cfg.skills.len(),
+                        &effective_tools,
+                        &budget_guard,
+                        &mut warnings,
+                    )?;
+                    let members = resolve_scene_members(
+                        &sub_resolve_ctx,
+                        scene_id,
+                        scene_cfg,
+                        &mut sub_stubs_acc,
+                        &mut warnings,
+                        &mut lockfile_entries,
+                    )?;
+                    sub_scenes.push(PlannedScene {
+                        scene_id: scene_id.clone(),
+                        artifact_name: format!("scene-{scene_id}"),
+                        trigger: scene_cfg.trigger.clone(),
+                        members,
+                    });
+                }
+                let sub_stubs = finalize_tier0_stubs(
+                    sub_stubs_acc,
+                    &format!("Subdir({norm_rel})"),
+                    sub_direct.len(),
+                    &budget_guard,
+                    &mut warnings,
+                );
+
+                subdir_plans.push(PlannedSubdirScope {
+                    rel_path: norm_rel,
+                    mode: rule.mode,
+                    subdir_root,
+                    targets: sub_targets,
+                    direct_skills: sub_direct,
+                    tier0_stubs: sub_stubs,
+                    scenes: sub_scenes,
+                });
+            }
 
             if proj_cfg.git_strategy == GitStrategy::LocalExclude
                 && proj_cfg.agents_md == AgentsMdMode::ManagedBlock
@@ -1151,6 +1257,7 @@ pub fn build_compile_plan(
                 tier0_stubs,
                 scenes,
                 tier2_pool_ids,
+                subdir_plans,
             })
         } else {
             None
@@ -1240,10 +1347,7 @@ scenes:
         assert_eq!(global.tier0_stubs.len(), 1);
         assert_eq!(global.tier0_stubs[0].skill_id, "e2e-runner");
         assert_eq!(global.tier0_stubs[0].stub_description, "Via scene-qa");
-        assert!(stub_plan
-            .warnings
-            .iter()
-            .any(|w| w.contains("skillscene lib trust e2e-runner")));
+        assert!(stub_plan.warnings.is_empty());
 
         // 2. Explicit `mount: inline` on Tier0Only -> MUST hard-block with E_CAPABILITY_VIOLATION
         let inline_yaml = r#"
@@ -1344,10 +1448,6 @@ scenes:
         write_store_skill(&paths, "direct-skill", "context: fork", true);
         write_store_skill(&paths, "extra-stub", "allowed-tools: Read", false);
 
-        // Trust shared-script so no untrusted warning is emitted for it
-        let shared_hash = hash_directory(&paths.skill_dir("shared-script")).unwrap();
-        db.set_script_trust("shared-script", &shared_hash).unwrap();
-
         let yaml = r#"
 version: 1
 defaults:
@@ -1409,12 +1509,6 @@ scenes:
             .unwrap();
         assert_eq!(shared_stub.referenced_by_scenes, vec!["alpha", "beta"]);
         assert_eq!(shared_stub.stub_description, "Via scene-alpha, scene-beta");
-        assert!(shared_stub.trusted);
-        // No untrusted warning for trusted shared-script
-        assert!(!plan
-            .warnings
-            .iter()
-            .any(|w| w.contains("lib trust shared-script")));
 
         // 1 direct + 2 stubs = 3 > max_stub_entries_warn (2) -> floor budget warning emitted
         assert!(plan
