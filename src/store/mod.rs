@@ -23,8 +23,8 @@ pub use hash::{
 pub use library::{
     add_skill, add_skills_batch, adopt_skill, clear_skill_note, copy_skill_dir_safely,
     create_manual_skill, edit_skill_content, expand_local_path, get_skill_note, inspect_source,
-    is_git_source, list_skills, remove_skill, scan_tools, set_skill_note, update_skill,
-    AddSkillOptions, BatchAddFailure, BatchAddOptions, BatchAddResult, BatchAddSkipped,
+    install_bundled_skill, is_git_source, is_non_updatable_source, list_skills, remove_skill,
+    scan_tools, set_skill_note, update_skill, AddSkillOptions, BatchAddFailure, BatchAddOptions, BatchAddResult, BatchAddSkipped,
     CreateManualSkillInput, InspectSourceReport, InspectedSkill, InstallSkillResult,
     ListSkillsFilter, SafeCopyReport, ScanReport, ScannedSkill, SkillNoteResult,
     UpdateSkillResult,
@@ -39,6 +39,7 @@ pub use snapshot::{
     CreateSnapshotRequest, KeptCopyRef, RestoreSnapshotResult, SnapshotRecord, SnapshotSummary,
 };
 pub use updates::{
-    apply_skill_updates_batch, check_all_skill_updates, BatchUpdateReport, SkillUpdateInfo,
-    UpdateCheckReport, UpdateFailure,
+    apply_skill_updates_batch, apply_skill_updates_batch_with_progress, check_all_skill_updates,
+    check_all_skill_updates_with_progress, short_repo_label, BatchUpdateReport, SkillUpdateInfo,
+    UpdateCheckReport, UpdateFailure, UpdateProgressEvent,
 };

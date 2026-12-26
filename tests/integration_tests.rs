@@ -1681,6 +1681,25 @@ fn playbook_9_init_auto_detects_deploys_skillscene_and_migrates_legacy() {
     let deployed_body = fs::read_to_string(&claude_deployed).unwrap();
     assert!(deployed_body.contains("简体中文"));
 
+    // Verify bundled `skillscene` is recorded as `source_type = "bundled"` and `lib update` produces ZERO warnings
+    let (code, listed, _) = h.run_json(&["lib", "list"]);
+    assert_eq!(code, 0);
+    let ss_rec = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "skillscene")
+        .expect("skillscene record listed");
+    assert_eq!(ss_rec["source_type"], "bundled");
+
+    let (code, upd_all, upd_stderr) = h.run_json(&["lib", "update"]);
+    assert_eq!(code, 0, "lib update failed: {upd_stderr}");
+    assert!(
+        upd_all["warnings"].as_array().unwrap().is_empty(),
+        "bundled skillscene must not trigger E_NOT_FOUND warning during lib update: {:?}",
+        upd_all["warnings"]
+    );
+
     // 2. Legacy `manage-skillscene` migration: simulate an older installation and re-run `init`
     let h2 = Harness::new();
     fs::create_dir_all(h2.user_home.join(".claude")).unwrap();

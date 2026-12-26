@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -27,13 +28,14 @@ use crate::schema::{
 };
 use crate::search::{find, load, sync_index, LoadSkillResult};
 use crate::store::{
-    add_skill, add_skills_batch, adopt_skill, check_all_skill_updates, clear_skill_note,
-    create_manual_skill, create_snapshot, fetch_skillssh_popular, get_skill_note, get_snapshot,
-    hash_directory, inspect_source, install_from_skillssh, is_git_source, latest_snapshot,
-    list_skills, list_snapshots, remove_skill, scan_tools, search_skillssh, set_skill_note,
-    tool_roots_for_home, update_skill, AddSkillOptions,
-    BatchAddOptions, BridgeStatus, CreateManualSkillInput, CreateSnapshotRequest, KeptCopyRef,
-    ListSkillsFilter, ProcessLock, SnapshotRecord, StateDb,
+    add_skill, add_skills_batch, adopt_skill, apply_skill_updates_batch_with_progress,
+    check_all_skill_updates_with_progress, clear_skill_note, create_manual_skill, create_snapshot,
+    fetch_skillssh_popular, get_skill_note, get_snapshot, hash_directory, inspect_source,
+    install_bundled_skill, install_from_skillssh, is_git_source, latest_snapshot, list_skills,
+    list_snapshots, remove_skill, scan_tools, search_skillssh, set_skill_note,
+    tool_roots_for_home, update_skill, AddSkillOptions, BatchAddOptions, BridgeStatus,
+    CreateManualSkillInput, CreateSnapshotRequest, KeptCopyRef, ListSkillsFilter, ProcessLock,
+    SnapshotRecord, StateDb, UpdateProgressEvent,
 };
 
 /// Canonical ID of the bundled management skill deployed by `skillscene init` / `bridge install`.
@@ -43,6 +45,197 @@ pub const LEGACY_META_SKILL_ID: &str = "manage-skillscene";
 
 const BUNDLED_META_SKILL_EN: &str = include_str!("../../meta-skill/skillscene/SKILL.en.md");
 const BUNDLED_META_SKILL_ZH_CN: &str = include_str!("../../meta-skill/skillscene/SKILL.zh-CN.md");
+
+/// Renders crisp, zero-dependency real-time progress on `stderr` for `lib check-updates` & `lib update`.
+/// Strictly suppressed in `--json` mode; degrades cleanly to plain newline logs when `stderr` is not a TTY.
+struct CliUpdateProgress {
+    enabled: bool,
+    is_tty: bool,
+    zh: bool,
+    has_transient: bool,
+}
+
+impl CliUpdateProgress {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            is_tty: io::stderr().is_terminal(),
+            zh: detect_system_meta_lang() == "zh-CN",
+            has_transient: false,
+        }
+    }
+
+    fn render_bar(done: usize, total: usize) -> String {
+        let width = 12usize;
+        let filled = ((done.min(total) * width) + total / 2)
+            .checked_div(total)
+            .unwrap_or(width);
+        let mut s = String::with_capacity(width * 3 + 2);
+        s.push('[');
+        for i in 0..width {
+            s.push(if i < filled { '█' } else { '░' });
+        }
+        s.push(']');
+        s
+    }
+
+    fn clear_transient(&mut self) {
+        if self.enabled && self.is_tty && self.has_transient {
+            let mut err = io::stderr().lock();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+            self.has_transient = false;
+        }
+    }
+
+    fn write_transient(&mut self, msg: &str) {
+        if !self.enabled {
+            return;
+        }
+        let mut err = io::stderr().lock();
+        if self.is_tty {
+            let _ = write!(err, "\r\x1b[2K{msg}");
+            let _ = err.flush();
+            self.has_transient = true;
+        } else {
+            let _ = writeln!(err, "{msg}");
+            let _ = err.flush();
+        }
+    }
+
+    fn write_permanent(&mut self, msg: &str) {
+        if !self.enabled {
+            return;
+        }
+        self.clear_transient();
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{msg}");
+        let _ = err.flush();
+    }
+
+    fn show_single_updating(&mut self, skill_id: &str) {
+        let msg = if self.zh {
+            format!("正在更新 '{skill_id}'…")
+        } else {
+            format!("Updating '{skill_id}'...")
+        };
+        self.write_transient(&msg);
+    }
+
+    fn on_event(&mut self, event: UpdateProgressEvent) {
+        if !self.enabled {
+            return;
+        }
+        match event {
+            UpdateProgressEvent::CheckStarted {
+                total_skills,
+                total_repos,
+            } => {
+                if total_repos > 0 {
+                    let msg = if self.zh {
+                        format!(
+                            "正在检查 {total_skills} 个技能（{total_repos} 个仓库）…"
+                        )
+                    } else {
+                        format!(
+                            "Checking {total_skills} skill(s) across {total_repos} repo(s)..."
+                        )
+                    };
+                    self.write_transient(&msg);
+                }
+            }
+            UpdateProgressEvent::RepoChecked {
+                completed,
+                total,
+                repo_label,
+                ..
+            } => {
+                if self.is_tty {
+                    let bar = Self::render_bar(completed, total);
+                    let msg = if self.zh {
+                        format!("检查更新 {bar} {completed}/{total}  {repo_label}")
+                    } else {
+                        format!("Checking {bar} {completed}/{total}  {repo_label}")
+                    };
+                    self.write_transient(&msg);
+                }
+            }
+            UpdateProgressEvent::CheckFinished {
+                total_skills,
+                total_repos,
+                outdated_repos,
+                outdated_skills,
+                up_to_date_skills,
+            } => {
+                if total_repos > 0 && outdated_repos > 0 {
+                    let msg = if self.zh {
+                        format!(
+                            "检查完成：{total_skills} 个技能（{total_repos} 个仓库），待拉取 {outdated_repos} 个仓库（约 {outdated_skills} 个技能），{up_to_date_skills} 个已是最新"
+                        )
+                    } else {
+                        format!(
+                            "Checked {total_skills} skill(s) ({total_repos} repos): {outdated_repos} repo(s) to pull (~{outdated_skills} skills), {up_to_date_skills} already up to date"
+                        )
+                    };
+                    self.write_permanent(&msg);
+                } else {
+                    self.clear_transient();
+                }
+            }
+            UpdateProgressEvent::RepoCloning {
+                index,
+                total,
+                repo_label,
+                skill_count,
+            } => {
+                let msg = if self.zh {
+                    format!(
+                        "更新中 [{index}/{total}] 正在拉取 {repo_label}（{skill_count} 个技能）…"
+                    )
+                } else {
+                    format!(
+                        "Updating [{index}/{total}] cloning {repo_label} ({skill_count} skill(s))..."
+                    )
+                };
+                self.write_transient(&msg);
+            }
+            UpdateProgressEvent::LocalChecking {
+                index,
+                total,
+                skill_id,
+            } => {
+                if self.is_tty {
+                    let msg = if self.zh {
+                        format!("检查本地技能 [{index}/{total}] {skill_id}…")
+                    } else {
+                        format!("Checking local [{index}/{total}] {skill_id}...")
+                    };
+                    self.write_transient(&msg);
+                }
+            }
+            UpdateProgressEvent::SkillUpdated {
+                skill_id,
+                changed,
+                added,
+                modified,
+                removed,
+            } => {
+                if changed {
+                    let msg = if self.zh {
+                        format!("  ✓ {skill_id}（已更新：+{added} ~{modified} -{removed}）")
+                    } else {
+                        format!("  ✓ {skill_id} (updated: +{added} ~{modified} -{removed})")
+                    };
+                    self.write_permanent(&msg);
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.clear_transient();
+    }
+}
 
 /// Detects preferred default language (`zh-CN` or `en`) from system locale environment variables.
 pub fn detect_system_meta_lang() -> &'static str {
@@ -1309,29 +1502,7 @@ pub fn set_meta_skill_lang_impl(
     {
         let _lock = acquire_write_lock(ctx)?;
         let mut db = open_db(ctx)?;
-        let tmp_dir = ctx
-            .paths
-            .home()
-            .join(format!(".meta-skill-lang-{}", std::process::id()));
-        if tmp_dir.exists() {
-            let _ = fs::remove_dir_all(&tmp_dir);
-        }
-        fs::create_dir_all(&tmp_dir)?;
-        fs::write(tmp_dir.join("SKILL.md"), content)?;
-        let res = add_skill(
-            &ctx.paths,
-            &mut db,
-            AddSkillOptions {
-                source: tmp_dir.to_string_lossy().into_owned(),
-                skill_id: Some(META_SKILL_ID.to_string()),
-                subpath: None,
-                git_ref: None,
-                overwrite: true,
-                user_home: Some(ctx.user_home.clone()),
-            },
-        );
-        let _ = fs::remove_dir_all(&tmp_dir);
-        res?;
+        install_bundled_skill(&ctx.paths, &mut db, META_SKILL_ID, content, norm_lang, true)?;
         let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
         if migrate_legacy_meta_skill(ctx, &db, &mut cfg) {
             let _ = cfg.save(&ctx.paths.scenes_yaml());
@@ -2327,16 +2498,32 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
         LibCommand::Update { id, allow_removals } => {
             let _lock = acquire_write_lock(ctx)?;
             let mut db = open_db(ctx)?;
+            let mut progress = CliUpdateProgress::new(!ctx.json);
             if let Some(skill_id) = id {
-                let res = update_skill(&ctx.paths, &mut db, &skill_id, allow_removals)?;
+                progress.show_single_updating(&skill_id);
+                let res = update_skill(&ctx.paths, &mut db, &skill_id, allow_removals);
+                progress.finish();
+                let res = res?;
                 let human = if res.changed {
-                    format!(
-                        "Updated '{}': +{} ~{} -{} file(s)",
-                        res.skill_id,
-                        res.added_files.len(),
-                        res.modified_files.len(),
-                        res.removed_files.len()
-                    )
+                    if progress.zh {
+                        format!(
+                            "已更新 '{}'：+{} ~{} -{} 个文件",
+                            res.skill_id,
+                            res.added_files.len(),
+                            res.modified_files.len(),
+                            res.removed_files.len()
+                        )
+                    } else {
+                        format!(
+                            "Updated '{}': +{} ~{} -{} file(s)",
+                            res.skill_id,
+                            res.added_files.len(),
+                            res.modified_files.len(),
+                            res.removed_files.len()
+                        )
+                    }
+                } else if progress.zh {
+                    format!("技能 '{}' 已是最新版本。", res.skill_id)
                 } else {
                     format!("Skill '{}' is already up to date.", res.skill_id)
                 };
@@ -2344,35 +2531,49 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                 Ok(CommandOutput::ok(&res, human)?
                     .with_warnings(warnings)
                     .with_next_actions(if res.changed {
-                        vec!["skillscene compile --dry-run".to_string()]
+                        vec!["skillscene compile --scope all".to_string()]
                     } else {
                         Vec::new()
                     }))
             } else {
-                let all = list_skills(&db, &ListSkillsFilter::default())?;
-                let mut results = Vec::new();
-                let mut warnings = Vec::new();
-                for s in all {
-                    match update_skill(&ctx.paths, &mut db, &s.id, allow_removals) {
-                        Ok(r) => {
-                            warnings.extend(r.warnings.clone());
-                            results.push(r);
-                        }
-                        Err(err) if err.code() == ErrorCode::E_HELD_BACK_REMOVALS => {
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            warnings.push(format!("Skipped '{}': {}", s.id, err));
-                        }
-                    }
-                }
-                let changed_count = results.iter().filter(|r| r.changed).count();
-                let human = format!(
-                    "Checked {} skill(s); {} updated.",
-                    results.len(),
-                    changed_count
+                let report = apply_skill_updates_batch_with_progress(
+                    &ctx.paths,
+                    &mut db,
+                    None,
+                    allow_removals,
+                    |ev| progress.on_event(ev),
                 );
-                Ok(CommandOutput::ok(&results, human)?.with_warnings(warnings))
+                progress.finish();
+                let report = report?;
+                let mut warnings = report.warnings.clone();
+                for fail in &report.failed {
+                    warnings.push(format!("Skipped '{}': {}", fail.skill_id, fail.error));
+                }
+                let checked_count =
+                    report.updated.len() + report.up_to_date.len() + report.failed.len();
+                let updated_count = report.updated.len();
+                let human = if progress.zh {
+                    format!(
+                        "共检查 {} 个技能：{} 个已更新，{} 个已是最新。",
+                        checked_count,
+                        updated_count,
+                        report.up_to_date.len()
+                    )
+                } else {
+                    format!(
+                        "Checked {} skill(s): {} updated, {} already up to date.",
+                        checked_count,
+                        updated_count,
+                        report.up_to_date.len()
+                    )
+                };
+                Ok(CommandOutput::ok(&report, human)?
+                    .with_warnings(warnings)
+                    .with_next_actions(if updated_count > 0 {
+                        vec!["skillscene compile --scope all".to_string()]
+                    } else {
+                        Vec::new()
+                    }))
             }
         }
         LibCommand::Remove { id, prune_refs } => {
@@ -2425,15 +2626,31 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
         }
         LibCommand::CheckUpdates => {
             let db = open_db(ctx)?;
-            let report = check_all_skill_updates(&ctx.paths, &db)?;
-            let human = format!(
-                "Checked {} skill(s): {} update(s) available, {} up to date, {} local-only, {} error(s).",
-                report.total,
-                report.outdated_count,
-                report.up_to_date_count,
-                report.local_only_count,
-                report.error_count
-            );
+            let mut progress = CliUpdateProgress::new(!ctx.json);
+            let report = check_all_skill_updates_with_progress(&ctx.paths, &db, |ev| {
+                progress.on_event(ev);
+            });
+            progress.finish();
+            let report = report?;
+            let human = if progress.zh {
+                format!(
+                    "共检查 {} 个技能：{} 个可更新，{} 个已是最新，{} 个仅本地，{} 个检查失败。",
+                    report.total,
+                    report.outdated_count,
+                    report.up_to_date_count,
+                    report.local_only_count,
+                    report.error_count
+                )
+            } else {
+                format!(
+                    "Checked {} skill(s): {} update(s) available, {} up to date, {} local-only, {} error(s).",
+                    report.total,
+                    report.outdated_count,
+                    report.up_to_date_count,
+                    report.local_only_count,
+                    report.error_count
+                )
+            };
             CommandOutput::ok(&report, human)
         }
         LibCommand::Discover { query, limit } => {
@@ -3660,31 +3877,7 @@ fn install_bundled_meta_skill(
                 .unwrap_or_else(detect_system_meta_lang)
         });
     let (norm_lang, content) = bundled_meta_skill_for_lang(chosen_lang);
-
-    let tmp_dir = ctx
-        .paths
-        .home()
-        .join(format!(".meta-skill-stage-{}", std::process::id()));
-    if tmp_dir.exists() {
-        let _ = fs::remove_dir_all(&tmp_dir);
-    }
-    fs::create_dir_all(&tmp_dir)?;
-    fs::write(tmp_dir.join("SKILL.md"), content)?;
-
-    let res = add_skill(
-        &ctx.paths,
-        db,
-        AddSkillOptions {
-            source: tmp_dir.to_string_lossy().into_owned(),
-            skill_id: Some(META_SKILL_ID.to_string()),
-            subpath: None,
-            git_ref: None,
-            overwrite,
-            user_home: Some(ctx.user_home.clone()),
-        },
-    );
-    let _ = fs::remove_dir_all(&tmp_dir);
-    res?;
+    install_bundled_skill(&ctx.paths, db, META_SKILL_ID, content, norm_lang, overwrite)?;
     let _ = db.set_app_setting("meta_skill_lang", norm_lang);
     Ok(norm_lang)
 }

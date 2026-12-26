@@ -1696,6 +1696,46 @@ fn render_frontmatter_skill_md(id: &str, name: &str, description: &str, body: &s
     }
 }
 
+/// Returns `true` for skills that do not pull updates from an external upstream path/repo
+/// (built-in bundled skills, user-authored manual skills, or legacy temp-staged meta-skill records).
+pub fn is_non_updatable_source(source_type: &str, source_uri: &str) -> bool {
+    matches!(source_type, "bundled" | "manual")
+        || source_uri.trim().is_empty()
+        || source_uri.contains(".meta-skill-stage-")
+        || source_uri.contains(".meta-skill-lang-")
+}
+
+/// Installs or refreshes an embedded bundled skill (e.g., `skillscene`) into the central store
+/// with `source_type = "bundled"` so `lib update` never mistakes a deleted temp dir for a local upstream.
+pub fn install_bundled_skill(
+    paths: &SkillScenePaths,
+    db: &mut StateDb,
+    skill_id: &str,
+    content: &str,
+    lang: &str,
+    overwrite: bool,
+) -> Result<InstallSkillResult> {
+    paths.ensure_layout()?;
+    validate_skill_id(skill_id)?;
+
+    let staging_src = StagingDir::create_in(&paths.store_dir(), "bundled-skill")?;
+    fs::write(staging_src.path().join("SKILL.md"), content)?;
+
+    let uri = format!("bundled:{skill_id}:{lang}");
+    install_from_local_dir(
+        paths,
+        db,
+        LocalInstallSpec {
+            source_dir: staging_src.path(),
+            custom_id: Some(skill_id),
+            source_type: "bundled",
+            source_uri: &uri,
+            resolved_commit: None,
+            overwrite,
+        },
+    )
+}
+
 /// Creates a new skill directly from user-authored fields or raw `SKILL.md` markdown.
 pub fn create_manual_skill(
     paths: &SkillScenePaths,
@@ -1894,6 +1934,32 @@ pub fn update_skill(
             "Skill directory missing from store: {}",
             current_dir.display()
         )));
+    }
+
+    if is_non_updatable_source(&existing.source_type, &existing.source_uri) {
+        let mut warnings = Vec::new();
+        if existing.source_type == "bundled"
+            || existing.source_uri.contains(".meta-skill-stage-")
+            || existing.source_uri.contains(".meta-skill-lang-")
+        {
+            warnings.push(format!(
+                "Skill '{}' is bundled with SkillScene; run `skillscene upgrade` or `skillscene init` to refresh it.",
+                skill_id
+            ));
+        }
+        return Ok(UpdateSkillResult {
+            skill_id: skill_id.to_string(),
+            changed: false,
+            previous_sha256: existing.content_sha256.clone(),
+            new_sha256: existing.content_sha256,
+            previous_commit: existing.resolved_commit.clone(),
+            new_commit: existing.resolved_commit,
+            added_files: Vec::new(),
+            modified_files: Vec::new(),
+            removed_files: Vec::new(),
+            filtered_symlinks: Vec::new(),
+            warnings,
+        });
     }
 
     // Fetch upstream into temporary staging

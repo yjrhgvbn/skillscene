@@ -242,8 +242,10 @@ export function SkillsView({
 
   function sourceLabel(sk: LibrarySkill): string {
     if (sk.source_type === 'git') return t('skillsSourceGit');
+    if (sk.source_type === 'bundled') return t('skillsSourceBundled');
     if (sk.source_type === 'manual') return t('skillsSourceManual');
-    if (sk.source_type === 'adopt') return t('skillsSourceAdopt');
+    if (sk.source_type === 'adopt' || sk.source_type === 'adopted')
+      return t('skillsSourceAdopt');
     return t('skillsSourceLocal');
   }
 

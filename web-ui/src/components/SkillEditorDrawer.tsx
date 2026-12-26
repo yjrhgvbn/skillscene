@@ -762,11 +762,14 @@ export function SkillEditorDrawer({
                         <span className="rounded-md bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-ink-muted">
                           {cachedSkill.source_type === 'git'
                             ? t('skillsSourceGit')
-                            : cachedSkill.source_type === 'manual'
-                              ? t('skillsSourceManual')
-                              : cachedSkill.source_type === 'adopt'
-                                ? t('skillsSourceAdopt')
-                                : t('skillsSourceLocal')}
+                            : cachedSkill.source_type === 'bundled'
+                              ? t('skillsSourceBundled')
+                              : cachedSkill.source_type === 'manual'
+                                ? t('skillsSourceManual')
+                                : cachedSkill.source_type === 'adopt' ||
+                                    cachedSkill.source_type === 'adopted'
+                                  ? t('skillsSourceAdopt')
+                                  : t('skillsSourceLocal')}
                         </span>
                       )}
                       {cachedSkill && (
