@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { AlertTriangle, Loader2, X } from 'lucide-react';
 import type { SceneDeleteInfo } from '../types/api';
-import { apiRequest } from '../lib/api';
+import { apiRequest, getSyncError, type SyncResultFields } from '../lib/api';
 import { useI18n } from '../i18n/translations';
 import { useToast } from './ui/ToastProvider';
 
@@ -57,16 +57,21 @@ export function DeleteSceneModal({
     setDeleting(true);
     const exclusiveCount = deleteInfo?.exclusive_skills.length ?? 0;
     try {
-      await apiRequest(
+      const res = await apiRequest<SyncResultFields>(
         `/api/scenes/${encodeURIComponent(sceneId)}?scope=global&delete_exclusive_skills=${deleteExclusive ? 'true' : 'false'}&auto_sync=${autoSync ? 'true' : 'false'}`,
         { method: 'DELETE' },
       );
-      notify(
-        deleteExclusive && exclusiveCount > 0
-          ? t('scenesDeletedWithSkillsToast', { scene: sceneId, n: exclusiveCount })
-          : t('scenesDeletedToast', { scene: sceneId }),
-        'success',
-      );
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(
+          deleteExclusive && exclusiveCount > 0
+            ? t('scenesDeletedWithSkillsToast', { scene: sceneId, n: exclusiveCount })
+            : t('scenesDeletedToast', { scene: sceneId }),
+          'success',
+        );
+      }
       const id = sceneId;
       onClose();
       await onDeleted(id);

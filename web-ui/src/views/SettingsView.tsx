@@ -31,7 +31,12 @@ import type {
   SubdirMode,
   SubdirPlacementRule,
 } from '../types/api';
-import { apiRequest } from '../lib/api';
+import {
+  apiRequest,
+  getSyncError,
+  triggerAutoSync,
+  type SyncResultFields,
+} from '../lib/api';
 import { formatShortDate } from '../lib/markdown';
 import { useI18n } from '../i18n/translations';
 import { useToast } from '../components/ui/ToastProvider';
@@ -197,10 +202,12 @@ export function SettingsView({
         method: 'PUT',
         body: { scope: 'global', targets: Array.from(next) },
       });
-      if (data.settings.auto_sync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(data.settings.auto_sync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('settingsToolsUpdatedToast'), 'success');
       }
-      notify(t('settingsToolsUpdatedToast'), 'success');
       await onMutated();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
@@ -252,14 +259,19 @@ export function SettingsView({
   async function handleToggleGlobalForceSceneSubdir(next: boolean) {
     setSavingSceneSubdir(true);
     try {
-      await apiRequest('/api/config/scene-subdir-policy', {
+      const res = await apiRequest<SyncResultFields>('/api/config/scene-subdir-policy', {
         method: 'PUT',
         body: {
           force_scene_subdir: next,
           auto_sync: data.settings.auto_sync,
         },
       });
-      notify(t('settingsSceneSubdirSavedToast'), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('settingsSceneSubdirSavedToast'), 'success');
+      }
       await onMutated();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
@@ -271,7 +283,7 @@ export function SettingsView({
   async function handleSaveSubdirs() {
     setSavingSubdirs(true);
     try {
-      const res = await apiRequest<{ subdirs: ProjectSubdirsInfo }>(
+      const res = await apiRequest<{ subdirs: ProjectSubdirsInfo } & SyncResultFields>(
         '/api/project/subdirs',
         {
           method: 'PUT',
@@ -285,7 +297,12 @@ export function SettingsView({
       if (res.data?.subdirs) {
         setSubdirsInfo(res.data.subdirs);
       }
-      notify(t('settingsSubdirSavedToast'), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('settingsSubdirSavedToast'), 'success');
+      }
       await onMutated();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
@@ -297,14 +314,19 @@ export function SettingsView({
   async function handleSyncMetaLanguage() {
     setSyncingMetaLang(true);
     try {
-      await apiRequest('/api/meta-skill/sync-language', {
+      const res = await apiRequest<SyncResultFields>('/api/meta-skill/sync-language', {
         method: 'POST',
         body: { lang: metaLangDraft, auto_sync: data.settings.auto_sync },
       });
       const label =
         data.supported_langs.find((l) => l.code === metaLangDraft)?.label ||
         metaLangDraft;
-      notify(t('settingsMetaSyncedToast', { lang: label }), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('settingsMetaSyncedToast', { lang: label }), 'success');
+      }
       await onMutated();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');

@@ -21,7 +21,7 @@ import type {
   NavView,
   SyncStatusData,
 } from './types/api';
-import { apiRequest } from './lib/api';
+import { apiRequest, getSyncError, type SyncResultFields } from './lib/api';
 import { I18nProvider, normalizeLang, useI18n } from './i18n/translations';
 import { ToastProvider, useToast } from './components/ui/ToastProvider';
 import { SkillEditorDrawer, type SkillDrawerState } from './components/SkillEditorDrawer';
@@ -515,32 +515,47 @@ function AppController() {
     });
   }, [fetchBootstrap, fetchSyncStatus]);
 
+  const formatSyncFailure = useCallback(
+    (err: string) =>
+      lang === 'en'
+        ? `Saved, but auto-sync failed: ${err}`
+        : `操作已保存，但自动同步失败：${err}`,
+    [lang],
+  );
+
   useEffect(() => {
     if (!data || didAutoCheckRef.current) return;
     didAutoCheckRef.current = true;
     if (!data.settings.auto_check_updates || data.library.length === 0) return;
 
     const timer = window.setTimeout(() => {
-      apiRequest<{
-        report: { outdated_count: number };
-        auto_applied?: { updated: unknown[] } | null;
-      }>('/api/updates/check', {
+      apiRequest<
+        {
+          report: { outdated_count: number };
+          auto_applied?: { updated: unknown[] } | null;
+        } & SyncResultFields
+      >('/api/updates/check', {
         method: 'POST',
         body: { auto_apply_if_enabled: true },
       })
         .then((res) => {
+          const syncError = getSyncError(res);
+          if (syncError) {
+            notify(formatSyncFailure(syncError), 'error');
+          }
           if (
             (res.data?.report?.outdated_count ?? 0) > 0 ||
-            (res.data?.auto_applied?.updated?.length ?? 0) > 0
+            (res.data?.auto_applied?.updated?.length ?? 0) > 0 ||
+            Boolean(syncError)
           ) {
-            fetchBootstrap();
+            refreshAll();
           }
         })
         .catch(() => {});
     }, 800);
 
     return () => window.clearTimeout(timer);
-  }, [data, fetchBootstrap]);
+  }, [data, formatSyncFailure, notify, refreshAll]);
 
   const handleSyncNow = useCallback(async () => {
     setSyncing(true);
@@ -590,7 +605,7 @@ function AppController() {
   const handleUpdateAll = useCallback(async () => {
     setUpdatingAll(true);
     try {
-      const res = await apiRequest<{ result: { updated: unknown[] } }>(
+      const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
         '/api/updates/apply',
         {
           method: 'POST',
@@ -601,43 +616,71 @@ function AppController() {
         },
       );
       const count = res.data?.result?.updated?.length ?? 0;
-      notify(
-        lang === 'en'
-          ? `Updated ${count} skills and synced`
-          : `已更新 ${count} 个技能并同步`,
-        'success',
-      );
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(formatSyncFailure(syncError), 'error');
+      } else if (count === 0) {
+        notify(
+          lang === 'en' ? 'All skills are up to date' : '全部技能已是最新版本',
+          'info',
+        );
+      } else {
+        const synced = Boolean(res.data?.synced);
+        notify(
+          lang === 'en'
+            ? synced
+              ? `Updated ${count} skills and synced`
+              : `Updated ${count} skills`
+            : synced
+              ? `已更新 ${count} 个技能并同步`
+              : `已更新 ${count} 个技能`,
+          'success',
+        );
+      }
       await refreshAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setUpdatingAll(false);
     }
-  }, [data?.settings.auto_sync, lang, notify, refreshAll]);
+  }, [data?.settings.auto_sync, formatSyncFailure, lang, notify, refreshAll]);
 
   const handleUpdateSingle = useCallback(
     async (skillId: string) => {
       try {
-        await apiRequest('/api/updates/apply', {
-          method: 'POST',
-          body: {
-            skill_ids: [skillId],
-            allow_removals: true,
-            auto_sync: data?.settings.auto_sync ?? true,
+        const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
+          '/api/updates/apply',
+          {
+            method: 'POST',
+            body: {
+              skill_ids: [skillId],
+              allow_removals: true,
+              auto_sync: data?.settings.auto_sync ?? true,
+            },
           },
-        });
-        notify(
-          lang === 'en'
-            ? `Updated "${skillId}" and synced`
-            : `已更新「${skillId}」并同步`,
-          'success',
         );
+        const syncError = getSyncError(res);
+        if (syncError) {
+          notify(formatSyncFailure(syncError), 'error');
+        } else {
+          const synced = Boolean(res.data?.synced);
+          notify(
+            lang === 'en'
+              ? synced
+                ? `Updated "${skillId}" and synced`
+                : `Updated "${skillId}"`
+              : synced
+                ? `已更新「${skillId}」并同步`
+                : `已更新「${skillId}」`,
+            'success',
+          );
+        }
         await refreshAll();
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, lang, notify, refreshAll],
+    [data?.settings.auto_sync, formatSyncFailure, lang, notify, refreshAll],
   );
 
   // Batch update all outdated (or all remote) skills inside a scene in 1 click!
@@ -657,7 +700,7 @@ function AppController() {
         return;
       }
       try {
-        const res = await apiRequest<{ result: { updated: unknown[] } }>(
+        const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
           '/api/updates/apply',
           {
             method: 'POST',
@@ -669,11 +712,19 @@ function AppController() {
           },
         );
         const count = res.data?.result?.updated?.length ?? 0;
-        if (count > 0) {
+        const syncError = getSyncError(res);
+        if (syncError) {
+          notify(formatSyncFailure(syncError), 'error');
+        } else if (count > 0) {
+          const synced = Boolean(res.data?.synced);
           notify(
             lang === 'en'
-              ? `Updated ${count} skills in "${scene.scene_id}" and synced`
-              : `已更新场景「${scene.scene_id}」内的 ${count} 个技能并同步`,
+              ? synced
+                ? `Updated ${count} skills in "${scene.scene_id}" and synced`
+                : `Updated ${count} skills in "${scene.scene_id}"`
+              : synced
+                ? `已更新场景「${scene.scene_id}」内的 ${count} 个技能并同步`
+                : `已更新场景「${scene.scene_id}」内的 ${count} 个技能`,
             'success',
           );
         } else {
@@ -689,51 +740,61 @@ function AppController() {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, lang, notify, refreshAll],
+    [data?.settings.auto_sync, formatSyncFailure, lang, notify, refreshAll],
   );
 
   const handleToggleDirect = useCallback(
     async (skillId: string, next: boolean) => {
       try {
-        await apiRequest(`/api/library/${encodeURIComponent(skillId)}/placement`, {
-          method: 'PUT',
-          body: {
-            direct: next,
-            scope: 'global',
-            auto_sync: data?.settings.auto_sync ?? true,
+        const res = await apiRequest<SyncResultFields>(
+          `/api/library/${encodeURIComponent(skillId)}/placement`,
+          {
+            method: 'PUT',
+            body: {
+              direct: next,
+              scope: 'global',
+              auto_sync: data?.settings.auto_sync ?? true,
+            },
           },
-        });
+        );
+        const syncError = getSyncError(res);
+        if (syncError) notify(formatSyncFailure(syncError), 'error');
         await refreshAll();
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, notify, refreshAll],
+    [data?.settings.auto_sync, formatSyncFailure, notify, refreshAll],
   );
 
   const handleToggleSceneEnabled = useCallback(
     async (sceneId: string, next: boolean) => {
       try {
-        await apiRequest(`/api/scenes/${encodeURIComponent(sceneId)}/enabled`, {
-          method: 'PUT',
-          body: {
-            enabled: next,
-            scope: 'global',
-            auto_sync: data?.settings.auto_sync ?? true,
+        const res = await apiRequest<SyncResultFields>(
+          `/api/scenes/${encodeURIComponent(sceneId)}/enabled`,
+          {
+            method: 'PUT',
+            body: {
+              enabled: next,
+              scope: 'global',
+              auto_sync: data?.settings.auto_sync ?? true,
+            },
           },
-        });
+        );
+        const syncError = getSyncError(res);
+        if (syncError) notify(formatSyncFailure(syncError), 'error');
         await refreshAll();
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, notify, refreshAll],
+    [data?.settings.auto_sync, formatSyncFailure, notify, refreshAll],
   );
 
   const handleToggleMemberEnabled = useCallback(
     async (sceneId: string, skillId: string, next: boolean) => {
       try {
-        await apiRequest(
+        const res = await apiRequest<SyncResultFields>(
           `/api/scenes/${encodeURIComponent(sceneId)}/skills/${encodeURIComponent(skillId)}/enabled`,
           {
             method: 'PUT',
@@ -744,35 +805,45 @@ function AppController() {
             },
           },
         );
+        const syncError = getSyncError(res);
+        if (syncError) notify(formatSyncFailure(syncError), 'error');
         await refreshAll();
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, notify, refreshAll],
+    [data?.settings.auto_sync, formatSyncFailure, notify, refreshAll],
   );
 
   const handleSaveSkillScenes = useCallback(
     async (skillId: string, nextScenes: string[]) => {
       try {
-        await apiRequest(`/api/library/${encodeURIComponent(skillId)}/placement`, {
-          method: 'PUT',
-          body: {
-            scenes: nextScenes,
-            scope: 'global',
-            auto_sync: data?.settings.auto_sync ?? true,
+        const res = await apiRequest<SyncResultFields>(
+          `/api/library/${encodeURIComponent(skillId)}/placement`,
+          {
+            method: 'PUT',
+            body: {
+              scenes: nextScenes,
+              scope: 'global',
+              auto_sync: data?.settings.auto_sync ?? true,
+            },
           },
-        });
-        notify(
-          lang === 'en' ? 'Updated scenes and synced' : '已更新所属场景并同步',
-          'success',
         );
+        const syncError = getSyncError(res);
+        if (syncError) {
+          notify(formatSyncFailure(syncError), 'error');
+        } else {
+          notify(
+            lang === 'en' ? 'Updated scenes and synced' : '已更新所属场景并同步',
+            'success',
+          );
+        }
         await refreshAll();
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, lang, notify, refreshAll],
+    [data?.settings.auto_sync, formatSyncFailure, lang, notify, refreshAll],
   );
 
   const handleQuickCreateScene = useCallback(async (sceneId: string) => {

@@ -3,7 +3,7 @@ import { Dialog } from '@base-ui/react/dialog';
 import { Tabs } from '@base-ui/react/tabs';
 import { Check, FolderOpen, GitBranch, Loader2, Radar, X } from 'lucide-react';
 import type { InspectedSkill, ScannedSkill } from '../types/api';
-import { apiRequest } from '../lib/api';
+import { apiRequest, triggerAutoSync } from '../lib/api';
 import { useI18n } from '../i18n/translations';
 import { useToast } from './ui/ToastProvider';
 
@@ -63,10 +63,12 @@ export function ImportLocalModal({
         body: { targets: Array.from(selectedAdopt), overwrite: false },
       });
       const count = res.data?.adopted?.length ?? selectedAdopt.size;
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('importAdoptedToast', { n: count }), 'success');
       }
-      notify(t('importAdoptedToast', { n: count }), 'success');
       await onMutated();
       onClose();
     } catch (err) {
@@ -129,10 +131,12 @@ export function ImportLocalModal({
         },
       });
       const count = res.data?.installed?.length ?? selectedImport.size;
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('importImportedToast', { n: count }), 'success');
       }
-      notify(t('importImportedToast', { n: count }), 'success');
       await onMutated();
       onClose();
     } catch (err) {

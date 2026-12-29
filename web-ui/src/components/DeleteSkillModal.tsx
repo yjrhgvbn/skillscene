@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { AlertTriangle, Loader2, X } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, getSyncError, type SyncResultFields } from '../lib/api';
 import { useI18n } from '../i18n/translations';
 import { useToast } from './ui/ToastProvider';
 
@@ -26,11 +26,16 @@ export function DeleteSkillModal({
     if (!target) return;
     setDeleting(true);
     try {
-      await apiRequest(
+      const res = await apiRequest<SyncResultFields>(
         `/api/library/${encodeURIComponent(target.id)}?prune_refs=true&auto_sync=${autoSync ? 'true' : 'false'}`,
         { method: 'DELETE' },
       );
-      notify(t('drawerDeletedToast', { name: target.name || target.id }), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('drawerDeletedToast', { name: target.name || target.id }), 'success');
+      }
       onClose();
       await onDeleted();
     } catch (err) {

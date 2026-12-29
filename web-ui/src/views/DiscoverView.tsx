@@ -21,7 +21,7 @@ import type {
   RemoteSkillPreview,
   RemoteSkillsPage,
 } from '../types/api';
-import { apiRequest } from '../lib/api';
+import { apiRequest, getSyncError, type SyncResultFields } from '../lib/api';
 import { formatInstalls } from '../lib/markdown';
 import { useI18n, type TranslationKey } from '../i18n/translations';
 import { useToast } from '../components/ui/ToastProvider';
@@ -142,7 +142,7 @@ export function DiscoverView({
     const key = `${item.source}::${item.skill_id}`;
     setInstallingKeys((prev) => new Set(prev).add(key));
     try {
-      await apiRequest('/api/discover/install', {
+      const res = await apiRequest<SyncResultFields>('/api/discover/install', {
         method: 'POST',
         body: {
           source: item.source,
@@ -160,7 +160,12 @@ export function DiscoverView({
             : x,
         ),
       );
-      notify(t('discoverInstalledToast', { name: item.name || item.skill_id }), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('discoverInstalledToast', { name: item.name || item.skill_id }), 'success');
+      }
       await onMutated();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');

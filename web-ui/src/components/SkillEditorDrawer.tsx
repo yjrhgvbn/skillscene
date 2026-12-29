@@ -29,7 +29,7 @@ import type {
   SkillDetailData,
   SkillFileEntry,
 } from '../types/api';
-import { apiRequest } from '../lib/api';
+import { apiRequest, getSyncError, type SyncResultFields } from '../lib/api';
 import { formatBytes, slugifyId } from '../lib/markdown';
 import { useI18n } from '../i18n/translations';
 import { useToast } from './ui/ToastProvider';
@@ -337,14 +337,22 @@ export function SkillEditorDrawer({
               auto_sync: autoSync,
             };
 
-      const res = await apiRequest<{ record: LibrarySkill }>('/api/library/create', {
-        method: 'POST',
-        body: bodyPayload,
-      });
-      notify(
-        t('drawerCreatedToast', { name: res.data?.record.name || cName || 'Skill' }),
-        'success',
+      const res = await apiRequest<{ record: LibrarySkill } & SyncResultFields>(
+        '/api/library/create',
+        {
+          method: 'POST',
+          body: bodyPayload,
+        },
       );
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(
+          t('drawerCreatedToast', { name: res.data?.record.name || cName || 'Skill' }),
+          'success',
+        );
+      }
       await onMutated();
       onClose();
     } catch (err) {
@@ -363,11 +371,19 @@ export function SkillEditorDrawer({
           ? { raw_skill_md: eRaw, auto_sync: autoSync }
           : { name: eName.trim(), description: eDesc.trim(), body: eBody, auto_sync: autoSync };
 
-      await apiRequest(`/api/library/${encodeURIComponent(editSkillId)}/content`, {
-        method: 'PUT',
-        body: bodyPayload,
-      });
-      notify(t('drawerSavedToast'), 'success');
+      const res = await apiRequest<SyncResultFields>(
+        `/api/library/${encodeURIComponent(editSkillId)}/content`,
+        {
+          method: 'PUT',
+          body: bodyPayload,
+        },
+      );
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('drawerSavedToast'), 'success');
+      }
       const fresh = await apiRequest<SkillDetailData>(
         `/api/library/${encodeURIComponent(editSkillId)}`,
       );
@@ -393,15 +409,23 @@ export function SkillEditorDrawer({
     if (!targetPath) return;
     setSaving(true);
     try {
-      await apiRequest(`/api/library/${encodeURIComponent(editSkillId)}/content`, {
-        method: 'PUT',
-        body: {
-          resource_path: targetPath,
-          resource_content: fileContent,
-          auto_sync: autoSync,
+      const res = await apiRequest<SyncResultFields>(
+        `/api/library/${encodeURIComponent(editSkillId)}/content`,
+        {
+          method: 'PUT',
+          body: {
+            resource_path: targetPath,
+            resource_content: fileContent,
+            auto_sync: autoSync,
+          },
         },
-      });
-      notify(t('drawerFileSaved'), 'success');
+      );
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('drawerFileSaved'), 'success');
+      }
       const fresh = await apiRequest<SkillDetailData>(
         `/api/library/${encodeURIComponent(editSkillId)}`,
       );
@@ -440,10 +464,15 @@ export function SkillEditorDrawer({
   async function handleToggleDirect(next: boolean) {
     if (!editSkillId) return;
     try {
-      await apiRequest(`/api/library/${encodeURIComponent(editSkillId)}/placement`, {
-        method: 'PUT',
-        body: { direct: next, auto_sync: autoSync },
-      });
+      const res = await apiRequest<SyncResultFields>(
+        `/api/library/${encodeURIComponent(editSkillId)}/placement`,
+        {
+          method: 'PUT',
+          body: { direct: next, auto_sync: autoSync },
+        },
+      );
+      const syncError = getSyncError(res);
+      if (syncError) notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       await onMutated();
       const fresh = await apiRequest<SkillDetailData>(
         `/api/library/${encodeURIComponent(editSkillId)}`,
@@ -457,11 +486,19 @@ export function SkillEditorDrawer({
   async function handleSaveScenes(nextScenes: string[]) {
     if (!editSkillId) return;
     try {
-      await apiRequest(`/api/library/${encodeURIComponent(editSkillId)}/placement`, {
-        method: 'PUT',
-        body: { scenes: nextScenes, auto_sync: autoSync },
-      });
-      notify(t('scenePickerUpdated'), 'success');
+      const res = await apiRequest<SyncResultFields>(
+        `/api/library/${encodeURIComponent(editSkillId)}/placement`,
+        {
+          method: 'PUT',
+          body: { scenes: nextScenes, auto_sync: autoSync },
+        },
+      );
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('scenePickerUpdated'), 'success');
+      }
       await onMutated();
       const fresh = await apiRequest<SkillDetailData>(
         `/api/library/${encodeURIComponent(editSkillId)}`,
@@ -477,11 +514,16 @@ export function SkillEditorDrawer({
     setSaving(true);
     try {
       const name = detail?.record.name || cachedSkill?.name || editSkillId;
-      await apiRequest(
+      const res = await apiRequest<SyncResultFields>(
         `/api/library/${encodeURIComponent(editSkillId)}?prune_refs=true&auto_sync=${autoSync ? 'true' : 'false'}`,
         { method: 'DELETE' },
       );
-      notify(t('drawerDeletedToast', { name }), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('drawerDeletedToast', { name }), 'success');
+      }
       await onMutated();
       onClose();
     } catch (err) {

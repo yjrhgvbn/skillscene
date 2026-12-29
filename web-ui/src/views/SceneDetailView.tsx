@@ -26,7 +26,12 @@ import type {
   SceneMemberPlacementMode,
   ScenePreviewData,
 } from '../types/api';
-import { apiRequest } from '../lib/api';
+import {
+  apiRequest,
+  getSyncError,
+  triggerAutoSync,
+  type SyncResultFields,
+} from '../lib/api';
 import { useI18n } from '../i18n/translations';
 import { useToast } from '../components/ui/ToastProvider';
 import { ToggleSwitch } from '../components/ui/ToggleSwitch';
@@ -142,10 +147,12 @@ export function SceneDetailView({
           clear_not_for: notForDraft.trim().length === 0,
         },
       });
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('scenesSavedToast'), 'success');
       }
-      notify(t('scenesSavedToast'), 'success');
       await onMutated();
       if (advancedOpen) loadPreview();
     } catch (err) {
@@ -158,7 +165,7 @@ export function SceneDetailView({
   async function handleSetSceneForceSubdir(next: boolean | null) {
     setBusyForceSubdir(true);
     try {
-      await apiRequest(
+      const res = await apiRequest<SyncResultFields>(
         `/api/scenes/${encodeURIComponent(scene.scene_id)}/force-subdir`,
         {
           method: 'PUT',
@@ -169,7 +176,12 @@ export function SceneDetailView({
           },
         },
       );
-      notify(t('sceneSubdirPolicySavedToast'), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('sceneSubdirPolicySavedToast'), 'success');
+      }
       await onMutated();
       if (advancedOpen) loadPreview();
     } catch (err) {
@@ -185,7 +197,7 @@ export function SceneDetailView({
   ) {
     setBusyMemberPlacements((prev) => new Set(prev).add(skillId));
     try {
-      await apiRequest(
+      const res = await apiRequest<SyncResultFields>(
         `/api/scenes/${encodeURIComponent(scene.scene_id)}/skills/${encodeURIComponent(skillId)}/placement`,
         {
           method: 'PUT',
@@ -196,7 +208,12 @@ export function SceneDetailView({
           },
         },
       );
-      notify(t('sceneMemberPlacementSavedToast'), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('sceneMemberPlacementSavedToast'), 'success');
+      }
       await onMutated();
       if (advancedOpen) loadPreview();
     } catch (err) {
@@ -216,10 +233,12 @@ export function SceneDetailView({
         `/api/scenes/${encodeURIComponent(scene.scene_id)}/skills/${encodeURIComponent(skillId)}?scope=global`,
         { method: 'DELETE' },
       );
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('scenesRemovedMemberToast'), 'success');
       }
-      notify(t('scenesRemovedMemberToast'), 'success');
       await onMutated();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
@@ -240,10 +259,12 @@ export function SceneDetailView({
           },
         );
       }
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('scenesAddedMembersToast', { n: ids.length }), 'success');
       }
-      notify(t('scenesAddedMembersToast', { n: ids.length }), 'success');
       setAddOpen(false);
       setSelectedToAdd(new Set());
       setAddSearch('');

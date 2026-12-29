@@ -29,6 +29,7 @@ const zhCN = {
   syncNow: '立即同步',
   syncAutoOn: '自动同步已开启',
   syncDoneToast: '已同步到所有启用的 AI 工具',
+  syncAutoFailedToast: '操作已保存，但自动同步失败：{error}',
 
   // Common Actions
   save: '保存',
@@ -346,7 +347,7 @@ const zhCN = {
 
   settingsAutoTitle: '同步与自动更新',
   settingsAutoSyncLabel: '修改后自动同步到所有 AI 工具',
-  settingsAutoSyncDesc: '开启后，安装、新建、编辑技能或调整开关都会自动生效，无需再点手动应用。',
+  settingsAutoSyncDesc: '开启后，在界面或 CLI 中安装、更新、编辑技能与调整开关都会自动生效，无需再手动应用。',
   settingsAutoCheckLabel: '启动时自动检查技能更新',
   settingsAutoCheckDesc: '后台快速比对 Git / skills.sh 远端版本，有更新时自动提醒。',
   settingsAutoUpdateLabel: '检测到新版本后自动更新',
@@ -417,6 +418,7 @@ const en: Dict = {
   syncNow: 'Sync now',
   syncAutoOn: 'Auto-sync active',
   syncDoneToast: 'Synced to all enabled AI tools',
+  syncAutoFailedToast: 'Saved, but auto-sync failed: {error}',
 
   save: 'Save',
   saving: 'Saving…',
@@ -724,7 +726,7 @@ const en: Dict = {
 
   settingsAutoTitle: 'Sync & Automatic Updates',
   settingsAutoSyncLabel: 'Auto-sync changes to AI tools',
-  settingsAutoSyncDesc: 'Instantly syncs whenever you install, edit, or toggle skills without extra confirmation steps.',
+  settingsAutoSyncDesc: 'Instantly syncs whenever you install, update, edit, or toggle skills in the Web UI or CLI without extra confirmation steps.',
   settingsAutoCheckLabel: 'Check for skill updates automatically',
   settingsAutoCheckDesc: 'Checks upstream Git and skills.sh repositories in the background on startup.',
   settingsAutoUpdateLabel: 'Automatically apply available updates',

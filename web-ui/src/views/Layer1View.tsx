@@ -21,7 +21,12 @@ import {
   Zap,
 } from 'lucide-react';
 import type { BootstrapData, Layer1Scene, LibrarySkill, NavView } from '../types/api';
-import { apiRequest } from '../lib/api';
+import {
+  apiRequest,
+  getSyncError,
+  triggerAutoSync,
+  type SyncResultFields,
+} from '../lib/api';
 import { useI18n } from '../i18n/translations';
 import { useToast } from '../components/ui/ToastProvider';
 import { ToggleSwitch } from '../components/ui/ToggleSwitch';
@@ -261,10 +266,12 @@ export function Layer1View({
           );
         }
       }
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('batchToggledToast', { n: selectedEntries.length }), 'success');
       }
-      notify(t('batchToggledToast', { n: selectedEntries.length }), 'success');
       clearSelection();
       await onMutated();
     } catch (err) {
@@ -292,7 +299,7 @@ export function Layer1View({
     }
     setBatchBusy('update');
     try {
-      const res = await apiRequest<{ result: { updated: unknown[] } }>(
+      const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
         '/api/updates/apply',
         {
           method: 'POST',
@@ -300,7 +307,9 @@ export function Layer1View({
         },
       );
       const n = res.data?.result?.updated?.length ?? 0;
-      if (n > 0) notify(t('batchUpdatedToast', { n }), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      else if (n > 0) notify(t('batchUpdatedToast', { n }), 'success');
       else notify(t('batchUpToDateToast'), 'info');
       clearSelection();
       await onMutated();
@@ -328,10 +337,12 @@ export function Layer1View({
           );
         }
       }
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('batchDeletedToast', { n: selectedEntries.length }), 'success');
       }
-      notify(t('batchDeletedToast', { n: selectedEntries.length }), 'success');
       setBatchDeleteOpen(false);
       clearSelection();
       await onMutated();

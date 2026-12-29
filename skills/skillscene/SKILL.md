@@ -53,6 +53,7 @@ Append `--json` whenever you need structured output.
   - `project init` | `project sync` | `project diff` | `project set-strategy <local-exclude|repo-committed>`
   - `project subdir list` | `project subdir set-mode <auto|force>` | `project subdir add <rel-path> [--mode auto|force] [--skills a,b] [--scenes s1]`
 - **Tools, Sync & Diagnostics:**
+  - `settings [--auto-sync true|false] [--auto-check-updates true|false] [--auto-update true|false]` (when `auto_sync` is enabled, mutating CLI commands sync immediately; pass global `--no-sync` or `SKILLSCENE_NO_SYNC=1` to defer sync during chained edits)
   - `tools list [--detected]` | `tools detect` | `tools set-targets <tools...>` | `tools add-custom`
   - `compile [--scope global|project|all] [--force] [--shared] [--dry-run] [--check]` | `clean`
   - `find "<query>" [--limit 5]` | `load <id> [--resource <rel>]` | `status` | `doctor` | `snapshots` | `undo [snap_id]`

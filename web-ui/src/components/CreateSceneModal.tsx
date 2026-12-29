@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { Check, Copy, Loader2, Sparkles, X } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, triggerAutoSync } from '../lib/api';
 import { slugifyId } from '../lib/markdown';
 import { useI18n } from '../i18n/translations';
 import { useToast } from './ui/ToastProvider';
@@ -74,10 +74,12 @@ export function CreateSceneModal({
           body: { skill_id: skillId, scope: 'global', mount: 'auto' },
         });
       }
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('scenesCreatedToast', { scene: id }), 'success');
       }
-      notify(t('scenesCreatedToast', { scene: id }), 'success');
       onClose();
       await onCreated(id);
     } catch (err) {

@@ -21,7 +21,12 @@ import {
   X,
 } from 'lucide-react';
 import type { BootstrapData, LibrarySkill, NavView } from '../types/api';
-import { apiRequest } from '../lib/api';
+import {
+  apiRequest,
+  getSyncError,
+  triggerAutoSync,
+  type SyncResultFields,
+} from '../lib/api';
 import { useI18n } from '../i18n/translations';
 import { useToast } from '../components/ui/ToastProvider';
 import { ScenePickerPopover } from '../components/ui/ScenePickerPopover';
@@ -166,7 +171,7 @@ export function SkillsView({
     if (selectedArray.length === 0) return;
     setBatchBusy('update');
     try {
-      const res = await apiRequest<{ result: { updated: unknown[] } }>(
+      const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
         '/api/updates/apply',
         {
           method: 'POST',
@@ -178,7 +183,9 @@ export function SkillsView({
         },
       );
       const n = res.data?.result?.updated?.length ?? 0;
-      if (n > 0) notify(t('batchUpdatedToast', { n }), 'success');
+      const syncError = getSyncError(res);
+      if (syncError) notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      else if (n > 0) notify(t('batchUpdatedToast', { n }), 'success');
       else notify(t('batchUpToDateToast'), 'info');
       await onMutated();
       clearSelection();
@@ -200,13 +207,15 @@ export function SkillsView({
           body: { skill_id: skillId, scope: 'global', mount: 'auto' },
         });
       }
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(
+          t('batchAddedToSceneToast', { n: selectedArray.length, scene: sceneId }),
+          'success',
+        );
       }
-      notify(
-        t('batchAddedToSceneToast', { n: selectedArray.length, scene: sceneId }),
-        'success',
-      );
       await onMutated();
       clearSelection();
     } catch (err) {
@@ -226,10 +235,12 @@ export function SkillsView({
           { method: 'DELETE' },
         );
       }
-      if (autoSync) {
-        await apiRequest('/api/sync', { method: 'POST' }).catch(() => {});
+      const syncError = await triggerAutoSync(autoSync);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('batchDeletedToast', { n: selectedArray.length }), 'success');
       }
-      notify(t('batchDeletedToast', { n: selectedArray.length }), 'success');
       setBatchDeleteOpen(false);
       clearSelection();
       await onMutated();

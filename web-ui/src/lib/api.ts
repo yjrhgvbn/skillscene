@@ -6,6 +6,31 @@ export interface ApiEnvelope<T> {
   next_actions: string[];
 }
 
+export interface SyncResultFields {
+  synced?: boolean;
+  sync_error?: string | null;
+}
+
+export function getSyncError(
+  res: ApiEnvelope<SyncResultFields | undefined>,
+): string | null {
+  const err = res.data?.sync_error;
+  return typeof err === 'string' && err.trim().length > 0 ? err.trim() : null;
+}
+
+export async function triggerAutoSync(enabled: boolean): Promise<string | null> {
+  if (!enabled) return null;
+  try {
+    await apiRequest('/api/sync', { method: 'POST' });
+    return null;
+  } catch (err) {
+    if (err instanceof ApiError && err.hint) {
+      return `${err.message} (${err.hint})`;
+    }
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 export class ApiError extends Error {
   code: string;
   hint?: string;
