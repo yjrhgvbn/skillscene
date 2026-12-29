@@ -4,6 +4,8 @@
 
 Manage all your AI agent skills (`SKILL.md`) across coding tools and assistants from a single local library — with built-in `skills.sh` discovery, automatic/manual updates, topic-based scene bundling, and one-click auto-sync.
 
+![SkillScene Overview](./docs/overview-en.jpg)
+
 - **57+ AI Tools Auto-Detected & One-Click Sync**: Built-in support for Claude Code, Codex, Antigravity, Cursor, Gemini CLI, Windsurf, Kiro, and 50+ more tools plus custom directories. Toggle any tool to sync automatically.
 - **Workbench Peer Management + Dedicated Scene Detail**: Manage standalone skills and scenes side-by-side with per-item switches, multi-select batch actions (create scene, update, toggle, delete), AI-assisted scene creation prompts, and one-click cleanup of exclusive test skills when deleting a scene.
 - **Built-in `skills.sh` Discovery, Auto-Updates & IDE File Explorer**: Search and preview popular `skills.sh` community skills and install in one click; check/apply updates individually or in batch; create and edit `SKILL.md` and bundled assets (Markdown preview/edit, code, images, and live font specimens).
