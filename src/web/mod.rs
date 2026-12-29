@@ -148,8 +148,11 @@ impl ServerState {
     }
 }
 /// Starts the embedded multi-threaded Web UI server (strictly bound to `127.0.0.1`).
-pub fn start_server(ctx: CliContext, port: u16) -> Result<RunningWebServer> {
+pub fn start_server(mut ctx: CliContext, port: u16) -> Result<RunningWebServer> {
     ctx.paths.ensure_layout()?;
+    // Web API routes control auto-sync explicitly via request `auto_sync` + `run_web_auto_sync`
+    // so delegating to CLI handlers like `handle_lib` never double-syncs.
+    ctx.no_sync = true;
     let server = Server::http(("127.0.0.1", port)).map_err(|e| {
         AppError::io_msg(format!(
             "Failed to bind local Web UI server on 127.0.0.1:{}: {}",
@@ -213,8 +216,10 @@ pub fn serve(ctx: &CliContext, opts: ServeOptions) -> Result<u16> {
     }
     let server = Arc::new(server);
     let shutdown = Arc::new(AtomicBool::new(false));
+    let mut web_ctx = ctx.clone();
+    web_ctx.no_sync = true;
     let state = ServerState {
-        ctx: ctx.clone(),
+        ctx: web_ctx,
         port: actual_port,
         csrf_token,
         mutation_gen: Arc::new(AtomicU64::new(0)),
@@ -267,6 +272,45 @@ fn serve_worker(server: &Server, state: &ServerState, shutdown: &AtomicBool) {
 // ============================================================================
 // HTTP Response, Security Guardrails & URL Helpers
 // ============================================================================
+
+/// Runs Web UI post-mutation auto-sync and captures any failure message instead of swallowing it.
+fn run_web_auto_sync(ctx: &CliContext, enabled: bool) -> (bool, Option<String>) {
+    if !enabled {
+        return (false, None);
+    }
+    match seamless_sync_impl(ctx) {
+        Ok(_) => (true, None),
+        Err(err) => {
+            let msg = match err.hint() {
+                Some(hint) => format!("{err} ({hint})"),
+                None => err.to_string(),
+            };
+            (false, Some(msg))
+        }
+    }
+}
+
+/// Attaches `synced` and optional `sync_error` onto a JSON payload object and appends
+/// an `"Auto-sync failed: ..."` warning whenever auto-sync encountered an error.
+fn attach_web_sync_fields(
+    payload: &mut serde_json::Value,
+    warnings: &mut Vec<String>,
+    synced: bool,
+    sync_error: Option<String>,
+) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("synced".to_string(), serde_json::Value::Bool(synced));
+        if let Some(ref err) = sync_error {
+            obj.insert(
+                "sync_error".to_string(),
+                serde_json::Value::String(err.clone()),
+            );
+        }
+    }
+    if let Some(err) = sync_error {
+        warnings.push(format!("Auto-sync failed: {err}"));
+    }
+}
 
 struct HttpPayload {
     status: u16,
@@ -730,16 +774,15 @@ fn dispatch(
             let auto_sync = query
                 .get("auto_sync")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let out = handle_lib(
+            let mut out = handle_lib(
                 ctx,
                 LibCommand::Remove {
                     id: (*skill_id).to_string(),
                     prune_refs,
                 },
             )?;
-            if auto_sync {
-                let _ = seamless_sync_impl(ctx);
-            }
+            let (synced, sync_error) = run_web_auto_sync(ctx, auto_sync);
+            attach_web_sync_fields(&mut out.json_data, &mut out.warnings, synced, sync_error);
             Ok(HttpPayload::from_command_output(out))
         }
         // 3. Config & Direct Tier 0
@@ -787,11 +830,11 @@ fn dispatch(
             let auto_sync = query
                 .get("auto_sync")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let (res, warnings) = delete_scene_impl(ctx, scene_id, scope, delete_exclusive)?;
-            if auto_sync {
-                let _ = seamless_sync_impl(ctx);
-            }
-            Ok(HttpPayload::ok_with_meta(res, warnings, Vec::new()))
+            let (res, mut warnings) = delete_scene_impl(ctx, scene_id, scope, delete_exclusive)?;
+            let (synced, sync_error) = run_web_auto_sync(ctx, auto_sync);
+            let mut payload = serde_json::to_value(&res)?;
+            attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+            Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
         }
         (Method::Post, ["api", "scenes", scene_id, "skills"]) => {
             let body: AddSceneSkillBody = read_json_body(request)?;
@@ -2268,16 +2311,14 @@ fn api_library_create_manual(ctx: &CliContext, body: CreateManualSkillBody) -> R
             SingleScopeArg::Global,
         )?;
     }
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-
-    Ok(HttpPayload::ok(serde_json::json!({
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut warnings = Vec::new();
+    let mut payload = serde_json::json!({
         "record": installed.record,
-        "synced": synced,
-    })))
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_library_edit_content(
     ctx: &CliContext,
@@ -2307,16 +2348,14 @@ fn api_library_edit_content(
         )?
     };
 
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-
-    Ok(HttpPayload::ok(serde_json::json!({
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut warnings = Vec::new();
+    let mut payload = serde_json::json!({
         "record": updated.record,
-        "synced": synced,
-    })))
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_library_set_placement(
     ctx: &CliContext,
@@ -2325,19 +2364,13 @@ fn api_library_set_placement(
 ) -> Result<HttpPayload> {
     let scope = parse_single_scope(body.scope.as_deref())?;
     let res = set_skill_placement_impl(ctx, skill_id, body.direct, body.scenes, scope)?;
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-    Ok(HttpPayload::ok_with_meta(
-        serde_json::json!({
-            "placement": res,
-            "synced": synced,
-        }),
-        res.warnings,
-        Vec::new(),
-    ))
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut warnings = res.warnings.clone();
+    let mut payload = serde_json::json!({
+        "placement": res,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_library_detail(ctx: &CliContext, skill_id: &str) -> Result<HttpPayload> {
     validate_skill_id(skill_id)?;
@@ -2778,16 +2811,14 @@ fn api_discover_install(ctx: &CliContext, body: DiscoverInstallBody) -> Result<H
             SingleScopeArg::Global,
         )?;
     }
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-
-    Ok(HttpPayload::ok(serde_json::json!({
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut warnings = Vec::new();
+    let mut payload = serde_json::json!({
         "record": installed.record,
-        "synced": synced,
-    })))
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_updates_status(ctx: &CliContext) -> Result<HttpPayload> {
     ctx.paths.ensure_layout()?;
@@ -2810,6 +2841,7 @@ fn api_updates_check(ctx: &CliContext, body: CheckUpdatesBody) -> Result<HttpPay
 
     let mut auto_applied = None;
     let mut synced = false;
+    let mut sync_error = None;
     if body.auto_apply_if_enabled && settings.auto_update && report.outdated_count > 0 {
         let outdated_ids: Vec<String> = report
             .skills
@@ -2823,15 +2855,19 @@ fn api_updates_check(ctx: &CliContext, body: CheckUpdatesBody) -> Result<HttpPay
             apply_skill_updates_batch(&ctx.paths, &mut wdb, Some(&outdated_ids), true)?
         };
         if !batch.updated.is_empty() && settings.auto_sync {
-            synced = seamless_sync_impl(ctx).is_ok();
+            let (ok, err) = run_web_auto_sync(ctx, true);
+            synced = ok;
+            sync_error = err;
         }
         auto_applied = Some(batch);
     }
-    Ok(HttpPayload::ok(serde_json::json!({
+    let mut warnings = Vec::new();
+    let mut payload = serde_json::json!({
         "report": report,
         "auto_applied": auto_applied,
-        "synced": synced,
-    })))
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_updates_apply(ctx: &CliContext, body: ApplyUpdatesBody) -> Result<HttpPayload> {
     ctx.paths.ensure_layout()?;
@@ -2845,15 +2881,13 @@ fn api_updates_apply(ctx: &CliContext, body: ApplyUpdatesBody) -> Result<HttpPay
             body.allow_removals,
         )?
     };
-    let synced = if body.auto_sync && !batch.updated.is_empty() {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-    Ok(HttpPayload::ok(serde_json::json!({
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync && !batch.updated.is_empty());
+    let mut warnings = batch.warnings.clone();
+    let mut payload = serde_json::json!({
         "result": batch,
-        "synced": synced,
-    })))
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_settings_get(ctx: &CliContext) -> Result<HttpPayload> {
     ctx.paths.ensure_layout()?;
@@ -2895,31 +2929,26 @@ fn api_meta_skill_preview(query: &BTreeMap<String, String>) -> Result<HttpPayloa
     })))
 }
 fn api_meta_skill_sync_lang(ctx: &CliContext, body: SyncMetaLangBody) -> Result<HttpPayload> {
-    let (norm_lang, synced) = set_meta_skill_lang_impl(ctx, &body.lang, body.auto_sync)?;
-    Ok(HttpPayload::ok(serde_json::json!({
+    let (norm_lang, synced, sync_error) = set_meta_skill_lang_impl(ctx, &body.lang, body.auto_sync)?;
+    let mut warnings = Vec::new();
+    let mut payload = serde_json::json!({
         "lang": norm_lang,
-        "synced": synced,
-    })))
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_project_subdirs_get(ctx: &CliContext) -> Result<HttpPayload> {
     let info = discover_project_subdirs_impl(ctx)?;
     Ok(HttpPayload::ok(info))
 }
 fn api_project_subdirs_put(ctx: &CliContext, body: SetProjectSubdirsBody) -> Result<HttpPayload> {
-    let (info, warnings) = set_project_subdirs_impl(ctx, body.subdir_mode, body.rules)?;
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-    Ok(HttpPayload::ok_with_meta(
-        serde_json::json!({
-            "subdirs": info,
-            "synced": synced,
-        }),
-        warnings,
-        Vec::new(),
-    ))
+    let (info, mut warnings) = set_project_subdirs_impl(ctx, body.subdir_mode, body.rules)?;
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut payload = serde_json::json!({
+        "subdirs": info,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_tools_set_targets(ctx: &CliContext, body: SetTargetsBody) -> Result<HttpPayload> {
     let scope = parse_single_scope(body.scope.as_deref())?;
@@ -3050,23 +3079,16 @@ fn api_scene_set_enabled(
     body: ToggleEnabledBody,
 ) -> Result<HttpPayload> {
     let scope = parse_single_scope(body.scope.as_deref())?;
-    let (snapshot_id, warnings) = set_scene_enabled_impl(ctx, scene_id, body.enabled, scope)?;
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-    Ok(HttpPayload::ok_with_meta(
-        serde_json::json!({
-            "scope": scope.as_str(),
-            "scene_id": scene_id,
-            "enabled": body.enabled,
-            "snapshot_id": snapshot_id,
-            "synced": synced,
-        }),
-        warnings,
-        Vec::new(),
-    ))
+    let (snapshot_id, mut warnings) = set_scene_enabled_impl(ctx, scene_id, body.enabled, scope)?;
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut payload = serde_json::json!({
+        "scope": scope.as_str(),
+        "scene_id": scene_id,
+        "enabled": body.enabled,
+        "snapshot_id": snapshot_id,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_scene_member_set_enabled(
     ctx: &CliContext,
@@ -3075,46 +3097,32 @@ fn api_scene_member_set_enabled(
     body: ToggleEnabledBody,
 ) -> Result<HttpPayload> {
     let scope = parse_single_scope(body.scope.as_deref())?;
-    let (snapshot_id, warnings) =
+    let (snapshot_id, mut warnings) =
         set_scene_member_enabled_impl(ctx, scene_id, skill_id, body.enabled, scope)?;
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-    Ok(HttpPayload::ok_with_meta(
-        serde_json::json!({
-            "scope": scope.as_str(),
-            "scene_id": scene_id,
-            "skill_id": skill_id,
-            "enabled": body.enabled,
-            "snapshot_id": snapshot_id,
-            "synced": synced,
-        }),
-        warnings,
-        Vec::new(),
-    ))
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut payload = serde_json::json!({
+        "scope": scope.as_str(),
+        "scene_id": scene_id,
+        "skill_id": skill_id,
+        "enabled": body.enabled,
+        "snapshot_id": snapshot_id,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_config_set_scene_subdir_policy(
     ctx: &CliContext,
     body: SetGlobalForceSceneSubdirBody,
 ) -> Result<HttpPayload> {
-    let (snapshot_id, warnings) =
+    let (snapshot_id, mut warnings) =
         set_global_force_scene_subdir_impl(ctx, body.force_scene_subdir)?;
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-    Ok(HttpPayload::ok_with_meta(
-        serde_json::json!({
-            "force_scene_subdir": body.force_scene_subdir,
-            "snapshot_id": snapshot_id,
-            "synced": synced,
-        }),
-        warnings,
-        Vec::new(),
-    ))
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut payload = serde_json::json!({
+        "force_scene_subdir": body.force_scene_subdir,
+        "snapshot_id": snapshot_id,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_scene_set_force_subdir(
     ctx: &CliContext,
@@ -3122,24 +3130,17 @@ fn api_scene_set_force_subdir(
     body: SetSceneForceSubdirBody,
 ) -> Result<HttpPayload> {
     let scope = parse_single_scope(body.scope.as_deref())?;
-    let (snapshot_id, warnings) =
+    let (snapshot_id, mut warnings) =
         set_scene_force_subdir_impl(ctx, scene_id, body.force_subdir, scope)?;
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-    Ok(HttpPayload::ok_with_meta(
-        serde_json::json!({
-            "scope": scope.as_str(),
-            "scene_id": scene_id,
-            "force_subdir": body.force_subdir,
-            "snapshot_id": snapshot_id,
-            "synced": synced,
-        }),
-        warnings,
-        Vec::new(),
-    ))
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut payload = serde_json::json!({
+        "scope": scope.as_str(),
+        "scene_id": scene_id,
+        "force_subdir": body.force_subdir,
+        "snapshot_id": snapshot_id,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_scene_member_set_placement(
     ctx: &CliContext,
@@ -3148,25 +3149,18 @@ fn api_scene_member_set_placement(
     body: SetSceneMemberPlacementBody,
 ) -> Result<HttpPayload> {
     let scope = parse_single_scope(body.scope.as_deref())?;
-    let (snapshot_id, warnings) =
+    let (snapshot_id, mut warnings) =
         set_scene_member_placement_impl(ctx, scene_id, skill_id, &body.mode, scope)?;
-    let synced = if body.auto_sync {
-        seamless_sync_impl(ctx).is_ok()
-    } else {
-        false
-    };
-    Ok(HttpPayload::ok_with_meta(
-        serde_json::json!({
-            "scope": scope.as_str(),
-            "scene_id": scene_id,
-            "skill_id": skill_id,
-            "mode": body.mode,
-            "snapshot_id": snapshot_id,
-            "synced": synced,
-        }),
-        warnings,
-        Vec::new(),
-    ))
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut payload = serde_json::json!({
+        "scope": scope.as_str(),
+        "scene_id": scene_id,
+        "skill_id": skill_id,
+        "mode": body.mode,
+        "snapshot_id": snapshot_id,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_scene_add_skill(
     ctx: &CliContext,
@@ -3452,6 +3446,7 @@ mod tests {
             user_home,
             project_root,
             json: true,
+            no_sync: true,
         }
     }
     #[test]
@@ -5392,6 +5387,159 @@ mod tests {
         assert_eq!(mem_force.status, 200, "mem_force: {}", mem_force.body);
         assert!(!claude_skills.join("scripted-qa").exists());
         assert!(inlined_script.is_file());
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_auto_sync_surfaces_sync_error_and_warning_instead_of_swallowing() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let user_home = ctx.user_home.clone();
+        let sources = tmp.path().join("sources");
+
+        let server = start_server(ctx.clone(), 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // Configure claude-code target
+        let _ = http_request(
+            port,
+            "PUT",
+            "/api/tools/targets",
+            &auth,
+            Some(r#"{"scope":"global","targets":["claude-code"]}"#),
+        );
+
+        // Seed a scripted skill and add it to a scene with explicit `mount: inline` (triggers E_CAPABILITY_VIOLATION)
+        let script_src = sources.join("broken-inline-skill");
+        create_test_skill(
+            &script_src,
+            "broken-inline-skill",
+            "description: Scripted skill forced inline to trigger compile error.",
+            "Run scripts/run.sh.",
+        );
+        fs::create_dir_all(script_src.join("scripts")).unwrap();
+        fs::write(script_src.join("scripts/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+
+        let add_sk = http_request(
+            port,
+            "POST",
+            "/api/library/add",
+            &auth,
+            Some(&serde_json::json!({ "source": script_src.to_string_lossy() }).to_string()),
+        );
+        assert_eq!(add_sk.status, 200);
+
+        let mk_sc = http_request(
+            port,
+            "POST",
+            "/api/scenes",
+            &auth,
+            Some(r#"{"id":"err-scene","description":"Scene with failing inline scripted skill."}"#),
+        );
+        assert_eq!(mk_sc.status, 200);
+
+        let add_mem = http_request(
+            port,
+            "POST",
+            "/api/scenes/err-scene/skills",
+            &auth,
+            Some(r#"{"skill_id":"broken-inline-skill","scope":"global","mount":"inline"}"#),
+        );
+        assert_eq!(add_mem.status, 200);
+
+        // 1. Triggering auto_sync via content edit MUST surface `synced: false`, non-empty `sync_error`, and a warning
+        let edit_res = http_request(
+            port,
+            "PUT",
+            "/api/library/broken-inline-skill/content",
+            &auth,
+            Some(r#"{"description":"Updated description while inline is broken.","auto_sync":true}"#),
+        );
+        assert_eq!(edit_res.status, 200, "edit_res: {}", edit_res.body);
+        let edit_json = edit_res.json();
+        assert_eq!(edit_json["data"]["synced"], false);
+        assert!(
+            edit_json["data"]["sync_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("E_CAPABILITY_VIOLATION"),
+            "Expected sync_error with E_CAPABILITY_VIOLATION, got: {edit_json}"
+        );
+        assert!(
+            edit_json["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("E_CAPABILITY_VIOLATION")),
+            "Expected warning describing sync error, got: {edit_json}"
+        );
+
+        // 2. Triggering auto_sync via `/api/updates/apply` MUST also surface `sync_error` instead of swallowing
+        fs::write(
+            script_src.join("scripts/run.sh"),
+            "#!/bin/sh\necho hi-v2\n",
+        )
+        .unwrap();
+        let upd_res = http_request(
+            port,
+            "POST",
+            "/api/updates/apply",
+            &auth,
+            Some(r#"{"skill_ids":["broken-inline-skill"],"allow_removals":true,"auto_sync":true}"#),
+        );
+        assert_eq!(upd_res.status, 200, "upd_res: {}", upd_res.body);
+        let upd_json = upd_res.json();
+        assert_eq!(upd_json["data"]["synced"], false);
+        assert!(
+            upd_json["data"]["sync_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("E_CAPABILITY_VIOLATION"),
+            "Expected sync_error on updates/apply, got: {upd_json}"
+        );
+
+        // 3. DELETE with `auto_sync=false` must NOT secretly trigger CLI auto-sync
+        let ok_src = sources.join("clean-temp");
+        create_test_skill(
+            &ok_src,
+            "clean-temp",
+            "description: Clean temp skill.",
+            "Body.",
+        );
+        let _ = http_request(
+            port,
+            "POST",
+            "/api/library/add",
+            &auth,
+            Some(&serde_json::json!({ "source": ok_src.to_string_lossy() }).to_string()),
+        );
+        let _ = http_request(
+            port,
+            "PUT",
+            "/api/library/clean-temp/placement",
+            &auth,
+            Some(r#"{"direct":true,"auto_sync":false}"#),
+        );
+        assert!(!user_home.join(".claude/skills/clean-temp").exists());
+
+        let del_res = http_request(
+            port,
+            "DELETE",
+            "/api/library/clean-temp?prune_refs=true&auto_sync=false",
+            &auth,
+            None,
+        );
+        assert_eq!(del_res.status, 200);
+        let del_json = del_res.json();
+        assert_eq!(del_json["data"]["synced"], false);
+        assert!(del_json["data"].get("sync_error").is_none());
 
         server.stop();
     }

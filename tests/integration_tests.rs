@@ -1037,7 +1037,7 @@ fn playbook_5_update_held_back_removals_project_sync_demote_clean_and_json_error
         0
     );
     assert_eq!(
-        h.run_json(&["project", "set-strategy", "repo-committed"]).0,
+        h.run_json(&["project", "set-strategy", "repo-committed", "--no-sync"]).0,
         0
     );
 
@@ -1059,7 +1059,7 @@ fn playbook_5_update_held_back_removals_project_sync_demote_clean_and_json_error
     assert_eq!(code, 0);
     assert_eq!(diff["data"]["in_sync"], true);
 
-    // Demote to Tier 2 + clean project artifacts
+    // Demote to Tier 2 (deferring sync with `--no-sync` so `clean` exercises disk removal)
     let (code, demoted, _) = h.run_json(&[
         "scene",
         "demote",
@@ -1068,6 +1068,7 @@ fn playbook_5_update_held_back_removals_project_sync_demote_clean_and_json_error
         "tier2",
         "--scope",
         "project",
+        "--no-sync",
     ]);
     assert_eq!(code, 0);
     assert_eq!(demoted["data"]["removed_from_direct"], true);
@@ -1344,7 +1345,7 @@ fn playbook_6_takeover_and_lib_remove_prune_refs() {
         0
     );
 
-    let (code, pruned, _) = h.run_json(&["lib", "remove", "retire-skill", "--prune-refs"]);
+    let (code, pruned, _) = h.run_json(&["lib", "remove", "retire-skill", "--prune-refs", "--no-sync"]);
     assert_eq!(code, 0);
     assert_eq!(pruned["ok"], true);
     assert_eq!(pruned["data"]["removed"], "retire-skill");
@@ -1773,4 +1774,278 @@ fn playbook_9_init_auto_detects_deploys_skillscene_and_migrates_legacy() {
     assert!(h3.ss_home.join("bin/skillscene").is_file());
     assert!(!h3.ss_home.join("store/skillscene").exists());
     assert!(!h3.user_home.join(".claude/skills/skillscene").exists());
+}
+
+/// Playbook 10: Unified CLI `auto_sync` behavior (`settings --auto-sync`), `--no-sync` /
+/// `SKILLSCENE_NO_SYNC=1` escape hatches, immediate sync on `lib update`, `scene *`,
+/// `tools set-targets`, `bridge set-lang`, `project set-strategy/subdir`, AND anti-clobber
+/// conflict protection without silently overwriting hand-edited host directories.
+#[test]
+fn playbook_10_cli_auto_sync_settings_escape_hatch_and_conflict_guard() {
+    let h = Harness::new();
+
+    // 1. `settings` defaults to `auto_sync = true`
+    let (code, cfg_default, stderr) = h.run_json(&["settings"]);
+    assert_eq!(code, 0, "settings failed: {stderr}");
+    assert_eq!(cfg_default["ok"], true);
+    assert_eq!(cfg_default["data"]["auto_sync"], true);
+
+    // Restrict global targets to claude-code + antigravity (Copy on macOS/Linux auto)
+    let (code, set_targets, _) = h.run_json(&[
+        "tools",
+        "set-targets",
+        "claude-code",
+        "antigravity",
+        "--scope",
+        "global",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(set_targets["data"]["auto_synced"], true);
+
+    // 2. Adding a Tier 2 (unmounted) skill does NOT deploy anything yet
+    let upstream = h.sources.join("auto-sync-skill");
+    h.write_skill(
+        &upstream,
+        "auto-sync-skill",
+        "Skill for testing immediate CLI auto-sync v1.",
+        "",
+        "Body version 1.",
+        &[],
+    );
+    let (code, _, _) = h.run_json(&["lib", "add", upstream.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert!(!h.user_home.join(".claude/skills/auto-sync-skill").exists());
+    assert!(!h
+        .user_home
+        .join(".gemini/config/skills/auto-sync-skill")
+        .exists());
+
+    // 3. `scene promote --to tier0` immediately deploys to BOTH symlink (Claude) and copy (Antigravity) hosts!
+    let (code, promoted, _) = h.run_json(&[
+        "scene",
+        "promote",
+        "auto-sync-skill",
+        "--to",
+        "tier0",
+        "--scope",
+        "global",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(promoted["data"]["auto_synced"], true);
+    let agy_md = h
+        .user_home
+        .join(".gemini/config/skills/auto-sync-skill/SKILL.md");
+    assert!(
+        agy_md.is_file(),
+        "Expected Antigravity copy to be auto-synced immediately after promote"
+    );
+    assert!(fs::read_to_string(&agy_md).unwrap().contains("Body version 1."));
+
+    // 4. Upstream change + `lib update` immediately propagates to physical Copy host (Antigravity)
+    h.write_skill(
+        &upstream,
+        "auto-sync-skill",
+        "Skill for testing immediate CLI auto-sync v2.",
+        "",
+        "Body version 2.",
+        &[],
+    );
+    let (code, upd, _) = h.run_json(&["lib", "update", "auto-sync-skill"]);
+    assert_eq!(code, 0);
+    assert_eq!(upd["data"]["changed"], true);
+    assert_eq!(upd["data"]["auto_synced"], true);
+    assert!(
+        fs::read_to_string(&agy_md).unwrap().contains("Body version 2."),
+        "Expected `lib update` to auto-sync updated content to Copy host"
+    );
+
+    // 5. `scene create` / `add-skill` / `edit` / `delete` auto-sync immediately
+    let (code, sc_create, _) = h.run_json(&[
+        "scene",
+        "create",
+        "live-pack",
+        "--description",
+        "Live auto-sync scene v1.",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(sc_create["data"]["auto_synced"], true);
+    let agy_scene_md = h
+        .user_home
+        .join(".gemini/config/skills/scene-live-pack/SKILL.md");
+    assert!(agy_scene_md.is_file());
+    assert!(fs::read_to_string(&agy_scene_md)
+        .unwrap()
+        .contains("Live auto-sync scene v1."));
+
+    // 6. Anti-clobber conflict guard: hand-edit deployed scene file -> CLI auto-sync MUST NOT silently clobber it!
+    fs::write(
+        &agy_scene_md,
+        "---\nname: scene-live-pack\ndescription: user hand edit\n---\nUSER HAND EDIT\n",
+    )
+    .unwrap();
+    let (code, sc_edit_conflict, _) = h.run_json(&[
+        "scene",
+        "edit",
+        "live-pack",
+        "--description",
+        "Live auto-sync scene v2.",
+    ]);
+    assert_eq!(code, 0, "Config mutation should still succeed");
+    assert_eq!(sc_edit_conflict["data"]["auto_synced"], false);
+    assert!(
+        sc_edit_conflict["data"]["sync_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("E_TARGET_CONFLICT"),
+        "Expected E_TARGET_CONFLICT in sync_error, got: {sc_edit_conflict}"
+    );
+    assert!(
+        sc_edit_conflict["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Auto-sync failed")),
+        "Expected visible auto-sync failure warning, got: {sc_edit_conflict}"
+    );
+    assert!(
+        fs::read_to_string(&agy_scene_md)
+            .unwrap()
+            .contains("USER HAND EDIT"),
+        "CLI auto-sync must preserve hand-edited file until user runs --force"
+    );
+
+    // Explicit compile --force resolves conflict cleanly
+    assert_eq!(
+        h.run_json(&["compile", "--scope", "global", "--force"]).0,
+        0
+    );
+    assert!(fs::read_to_string(&agy_scene_md)
+        .unwrap()
+        .contains("Live auto-sync scene v2."));
+
+    // 7. `--no-sync` flag skips auto-sync even while `auto_sync = true`
+    let (code, no_sync_edit, _) = h.run_json(&[
+        "scene",
+        "edit",
+        "live-pack",
+        "--description",
+        "Deferred v3 via --no-sync.",
+        "--no-sync",
+    ]);
+    assert_eq!(code, 0);
+    assert!(no_sync_edit["data"].get("auto_synced").is_none());
+    assert!(
+        fs::read_to_string(&agy_scene_md)
+            .unwrap()
+            .contains("Live auto-sync scene v2."),
+        "--no-sync must defer disk compilation"
+    );
+
+    // 8. `SKILLSCENE_NO_SYNC=1` env var also skips auto-sync
+    let bin = env!("CARGO_BIN_EXE_skillscene");
+    let env_out = Command::new(bin)
+        .env("SKILLSCENE_NO_SYNC", "1")
+        .args([
+            "--home",
+            h.ss_home.to_str().unwrap(),
+            "--user-home",
+            h.user_home.to_str().unwrap(),
+            "--project",
+            h.project.to_str().unwrap(),
+            "--json",
+            "scene",
+            "edit",
+            "live-pack",
+            "--description",
+            "Deferred v4 via env.",
+        ])
+        .output()
+        .unwrap();
+    assert!(env_out.status.success());
+    assert!(
+        fs::read_to_string(&agy_scene_md)
+            .unwrap()
+            .contains("Live auto-sync scene v2."),
+        "SKILLSCENE_NO_SYNC=1 must defer disk compilation"
+    );
+
+    // 9. `settings --auto-sync false` disables CLI auto-sync globally; `true` re-enables it
+    let (code, set_off, _) = h.run_json(&["settings", "--auto-sync", "false"]);
+    assert_eq!(code, 0);
+    assert_eq!(set_off["data"]["auto_sync"], false);
+
+    let (code, del_off, _) = h.run_json(&["scene", "delete", "live-pack"]);
+    assert_eq!(code, 0);
+    assert!(del_off["data"].get("auto_synced").is_none());
+    assert!(
+        agy_scene_md.is_file(),
+        "With auto_sync=false, deleting scene must not remove disk artifact yet"
+    );
+
+    let (code, set_on, _) = h.run_json(&["settings", "--auto-sync", "true"]);
+    assert_eq!(code, 0);
+    assert_eq!(set_on["data"]["auto_sync"], true);
+
+    // Now mutating again (`scene demote`) immediately syncs and cleans both stale scene & demoted skill
+    let (code, demoted, _) = h.run_json(&[
+        "scene",
+        "demote",
+        "auto-sync-skill",
+        "--to",
+        "tier2",
+        "--scope",
+        "global",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(demoted["data"]["auto_synced"], true);
+    assert!(!agy_scene_md.exists());
+    assert!(!agy_md.exists());
+
+    // 10. `bridge set-lang` also honors `auto_sync = true`
+    assert_eq!(
+        h.run_json(&[
+            "bridge",
+            "install",
+            "--with-meta-skill",
+            "--promote-meta-skill",
+            "--lang",
+            "zh-CN",
+        ])
+        .0,
+        0
+    );
+    let agy_meta = h.user_home.join(".gemini/config/skills/skillscene/SKILL.md");
+    assert!(agy_meta.is_file());
+    assert!(fs::read_to_string(&agy_meta).unwrap().contains("简体中文"));
+
+    let (code, lang_res, _) = h.run_json(&["bridge", "set-lang", "en"]);
+    assert_eq!(code, 0);
+    assert_eq!(lang_res["data"]["synced"], true);
+    assert!(
+        fs::read_to_string(&agy_meta).unwrap().contains("English"),
+        "bridge set-lang should auto-sync updated language to host directories"
+    );
+
+    // 11. `lib remove --prune-refs` with auto_sync=true immediately cleans deployed artifacts
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "promote",
+            "auto-sync-skill",
+            "--to",
+            "tier0",
+            "--scope",
+            "global",
+        ])
+        .0,
+        0
+    );
+    assert!(agy_md.is_file());
+    let (code, rem_res, _) = h.run_json(&["lib", "remove", "auto-sync-skill", "--prune-refs"]);
+    assert_eq!(code, 0);
+    assert_eq!(rem_res["data"]["auto_synced"], true);
+    assert!(
+        !agy_md.exists(),
+        "lib remove --prune-refs should auto-clean deployed host artifacts"
+    );
 }

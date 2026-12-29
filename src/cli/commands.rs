@@ -9,8 +9,8 @@ use crate::adapters::{DetectedToolInfo, ToolRegistry};
 use crate::cli::{
     parse_tool_targets, BridgeCommand, CleanArgs, CliContext, CommandOutput, CompileArgs,
     DemoteTierArg, FindArgs, InitArgs, LibCommand, LoadArgs, ProjectCommand, ProjectSubdirCommand,
-    PromoteTierArg, SceneCommand, ScopeArg, SingleScopeArg, SnapshotsArgs, ToolsCommand, UiArgs,
-    UndoArgs,
+    PromoteTierArg, SceneCommand, ScopeArg, SettingsArgs, SingleScopeArg, SnapshotsArgs,
+    ToolsCommand, UiArgs, UndoArgs,
 };
 use crate::compiler::planner::CompileScope;
 use crate::compiler::{
@@ -1461,6 +1461,249 @@ pub fn set_project_subdirs_impl(
     Ok((info, warnings))
 }
 
+/// Outcome of an automatic post-mutation CLI sync attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoSyncOutcome {
+    pub attempted: bool,
+    pub synced: bool,
+    pub sync_error: Option<String>,
+    pub is_conflict: bool,
+    pub effective_scope: CompileScope,
+}
+
+impl AutoSyncOutcome {
+    const fn skipped(scope: CompileScope) -> Self {
+        Self {
+            attempted: false,
+            synced: false,
+            sync_error: None,
+            is_conflict: false,
+            effective_scope: scope,
+        }
+    }
+}
+
+/// Returns true when CLI automatic sync should run (not suppressed via `--no-sync` /
+/// `SKILLSCENE_NO_SYNC=1`, and persistent `app_settings.auto_sync` is enabled).
+pub fn cli_auto_sync_enabled(ctx: &CliContext) -> bool {
+    if ctx.no_sync {
+        return false;
+    }
+    open_db(ctx)
+        .ok()
+        .and_then(|db| db.get_app_settings().ok())
+        .map(|s| s.auto_sync)
+        .unwrap_or(true)
+}
+
+/// Checks whether any of `skill_ids` is currently mounted in global/project configs or
+/// has an existing deployment record (avoids pointless recompiles for pure Tier 2 store entries).
+fn is_any_skill_mounted(ctx: &CliContext, skill_ids: &[String]) -> bool {
+    if skill_ids.is_empty() {
+        return false;
+    }
+    let id_set: BTreeSet<&str> = skill_ids.iter().map(String::as_str).collect();
+
+    if let Ok(global_cfg) = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml()) {
+        if global_cfg
+            .direct
+            .iter()
+            .any(|d| id_set.contains(d.id.as_str()))
+        {
+            return true;
+        }
+        if global_cfg.scenes.values().any(|sc| {
+            sc.enabled
+                && sc
+                    .skills
+                    .iter()
+                    .any(|m| m.enabled && id_set.contains(m.id.as_str()))
+        }) {
+            return true;
+        }
+    }
+
+    if ctx.project_root.join(".skillscene.yaml").is_file() {
+        if let Ok(loaded) = ProjectConfig::load_with_local(&ctx.project_root) {
+            if loaded
+                .config
+                .direct
+                .add
+                .iter()
+                .any(|d| id_set.contains(d.id.as_str()))
+            {
+                return true;
+            }
+            if loaded.config.scenes.values().any(|patch| {
+                patch
+                    .add
+                    .iter()
+                    .any(|m| m.enabled && id_set.contains(m.id.as_str()))
+            }) {
+                return true;
+            }
+            if loaded.config.subdirectories.iter().any(|rule| {
+                rule.skills
+                    .iter()
+                    .any(|s| id_set.contains(s.as_str()))
+            }) {
+                return true;
+            }
+        }
+    }
+
+    if let Ok(db) = open_db(ctx) {
+        if let Ok(deps) = db.list_deployments(None, None) {
+            if deps.iter().any(|d| {
+                d.source_skill_id
+                    .as_deref()
+                    .is_some_and(|sid| id_set.contains(sid))
+            }) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Runs post-mutation automatic CLI compilation safely (respecting `ReplacePolicy` anti-clobber
+/// with `force: false`, while confirming shared `.agents/skills` via `shared: true`).
+fn maybe_auto_sync_cli(ctx: &CliContext, requested_scope: CompileScope) -> AutoSyncOutcome {
+    if !cli_auto_sync_enabled(ctx) {
+        return AutoSyncOutcome::skipped(requested_scope);
+    }
+    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
+    let effective_scope = match requested_scope {
+        CompileScope::Global => CompileScope::Global,
+        CompileScope::Project => {
+            if has_project {
+                CompileScope::Project
+            } else {
+                return AutoSyncOutcome::skipped(requested_scope);
+            }
+        }
+        CompileScope::All => {
+            if has_project {
+                CompileScope::All
+            } else {
+                CompileScope::Global
+            }
+        }
+    };
+
+    let mut db = match open_db(ctx) {
+        Ok(db) => db,
+        Err(err) => {
+            return AutoSyncOutcome {
+                attempted: true,
+                synced: false,
+                sync_error: Some(err.to_string()),
+                is_conflict: false,
+                effective_scope,
+            };
+        }
+    };
+
+    match compile(
+        &ctx.paths,
+        &mut db,
+        &CompileOptions {
+            scope: effective_scope,
+            project_root: effective_scope
+                .includes_project()
+                .then(|| ctx.project_root.clone()),
+            user_home: ctx.user_home.clone(),
+            targets: None,
+            dry_run: false,
+            check: false,
+            force: false,
+            shared: true,
+            allow_downgrade: false,
+            write_lockfile: false,
+            takeover: false,
+        },
+    ) {
+        Ok(_) => AutoSyncOutcome {
+            attempted: true,
+            synced: true,
+            sync_error: None,
+            is_conflict: false,
+            effective_scope,
+        },
+        Err(err) => {
+            let is_conflict = err.code() == ErrorCode::E_TARGET_CONFLICT;
+            let msg = match err.hint() {
+                Some(hint) => format!("{err} ({hint})"),
+                None => err.to_string(),
+            };
+            AutoSyncOutcome {
+                attempted: true,
+                synced: false,
+                sync_error: Some(msg),
+                is_conflict,
+                effective_scope,
+            }
+        }
+    }
+}
+
+/// Attaches CLI auto-sync execution & reporting onto a mutating `CommandOutput`.
+/// Caller MUST release any exclusive `ProcessLock` before invoking this helper.
+fn apply_cli_auto_sync(
+    ctx: &CliContext,
+    scope: CompileScope,
+    mut out: CommandOutput,
+) -> CommandOutput {
+    let outcome = maybe_auto_sync_cli(ctx, scope);
+    if !outcome.attempted {
+        return out;
+    }
+
+    if let Some(obj) = out.json_data.as_object_mut() {
+        obj.insert(
+            "auto_synced".to_string(),
+            serde_json::Value::Bool(outcome.synced),
+        );
+        if let Some(ref err) = outcome.sync_error {
+            obj.insert(
+                "sync_error".to_string(),
+                serde_json::Value::String(err.clone()),
+            );
+        }
+    }
+
+    if outcome.synced {
+        out.next_actions
+            .retain(|a| !a.trim_start().starts_with("skillscene compile"));
+        if !out.human_text.is_empty() {
+            out.human_text.push_str("\nAuto-synced to enabled AI tools.");
+        }
+    } else {
+        let err_msg = outcome
+            .sync_error
+            .as_deref()
+            .unwrap_or("Unknown compilation error");
+        out.warnings.push(format!("Auto-sync failed: {err_msg}"));
+        let recovery_cmd = if outcome.is_conflict {
+            format!(
+                "skillscene compile --scope {} --force",
+                outcome.effective_scope.as_str()
+            )
+        } else {
+            format!(
+                "skillscene compile --scope {}",
+                outcome.effective_scope.as_str()
+            )
+        };
+        if !out.next_actions.iter().any(|a| a == &recovery_cmd) {
+            out.next_actions.push(recovery_cmd);
+        }
+    }
+
+    out
+}
+
 /// Seamless 1-click sync helper for Web UI / auto-sync: safely compiles all active scopes
 /// with automatic backup of any conflicts (`force: true, shared: true`) and undo snapshot.
 pub fn seamless_sync_impl(ctx: &CliContext) -> Result<CompileReport> {
@@ -1492,12 +1735,12 @@ pub fn seamless_sync_impl(ctx: &CliContext) -> Result<CompileReport> {
 
 /// Switches the installed `skillscene` management skill to the chosen language (`zh-CN` or `en`),
 /// migrates any legacy `manage-skillscene` entry, persists `meta_skill_lang` in SQLite `app_settings`,
-/// and optionally syncs immediately.
+/// and optionally syncs immediately (returning any sync error rather than swallowing it).
 pub fn set_meta_skill_lang_impl(
     ctx: &CliContext,
     lang: &str,
     auto_sync: bool,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool, Option<String>)> {
     let (norm_lang, content) = bundled_meta_skill_for_lang(lang);
     {
         let _lock = acquire_write_lock(ctx)?;
@@ -1510,12 +1753,21 @@ pub fn set_meta_skill_lang_impl(
         db.set_app_setting("meta_skill_lang", norm_lang)?;
     }
 
-    let synced = if auto_sync {
-        seamless_sync_impl(ctx).is_ok()
+    let (synced, sync_error) = if auto_sync {
+        match seamless_sync_impl(ctx) {
+            Ok(_) => (true, None),
+            Err(err) => {
+                let msg = match err.hint() {
+                    Some(hint) => format!("{err} ({hint})"),
+                    None => err.to_string(),
+                };
+                (false, Some(msg))
+            }
+        }
     } else {
-        false
+        (false, None)
     };
-    Ok((norm_lang.to_string(), synced))
+    Ok((norm_lang.to_string(), synced, sync_error))
 }
 
 /// Adds or updates a skill entry inside a scene, emitting policy-aware mount advisories.
@@ -2280,6 +2532,8 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
             };
 
             let res = adopt_skill(&ctx.paths, &mut db, &resolved_dir, id.as_deref(), overwrite)?;
+            drop(db);
+            drop(_lock);
             let human = format!(
                 "Adopted '{}' into {} (risk: {}, tier_restriction: {})",
                 res.record.id,
@@ -2288,7 +2542,13 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                 res.record.tier_restriction.as_str()
             );
             let warnings = res.warnings.clone();
-            Ok(CommandOutput::ok(&res, human)?.with_warnings(warnings))
+            let skill_id = res.record.id.clone();
+            let out = CommandOutput::ok(&res, human)?.with_warnings(warnings);
+            if overwrite && is_any_skill_mounted(ctx, &[skill_id]) {
+                Ok(apply_cli_auto_sync(ctx, CompileScope::All, out))
+            } else {
+                Ok(out)
+            }
         }
         LibCommand::Inspect {
             source,
@@ -2369,6 +2629,8 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                         skip_existing: true,
                     },
                 )?;
+                drop(db);
+                drop(_lock);
                 let mut lines = Vec::new();
                 lines.push(format!(
                     "Batch import from {} source '{}': {} added, {} skipped, {} failed.",
@@ -2396,7 +2658,14 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                     lines.push(format!("  ! {} [failed: {}]", item.rel_path, item.error));
                 }
                 let warnings = res.warnings.clone();
-                Ok(CommandOutput::ok(&res, lines.join("\n"))?.with_warnings(warnings))
+                let added_ids: Vec<String> =
+                    res.added.iter().map(|i| i.record.id.clone()).collect();
+                let out = CommandOutput::ok(&res, lines.join("\n"))?.with_warnings(warnings);
+                if overwrite && is_any_skill_mounted(ctx, &added_ids) {
+                    Ok(apply_cli_auto_sync(ctx, CompileScope::All, out))
+                } else {
+                    Ok(out)
+                }
             } else {
                 let res = add_skill(
                     &ctx.paths,
@@ -2410,6 +2679,8 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                         user_home: Some(ctx.user_home.clone()),
                     },
                 )?;
+                drop(db);
+                drop(_lock);
                 let human = format!(
                     "Added '{}' from {} (risk: {}, tier_restriction: {})",
                     res.record.id,
@@ -2418,7 +2689,13 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                     res.record.tier_restriction.as_str()
                 );
                 let warnings = res.warnings.clone();
-                Ok(CommandOutput::ok(&res, human)?.with_warnings(warnings))
+                let skill_id = res.record.id.clone();
+                let out = CommandOutput::ok(&res, human)?.with_warnings(warnings);
+                if overwrite && is_any_skill_mounted(ctx, &[skill_id]) {
+                    Ok(apply_cli_auto_sync(ctx, CompileScope::All, out))
+                } else {
+                    Ok(out)
+                }
             }
         }
         LibCommand::List { risk, tier } => {
@@ -2504,6 +2781,8 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                 let res = update_skill(&ctx.paths, &mut db, &skill_id, allow_removals);
                 progress.finish();
                 let res = res?;
+                drop(db);
+                drop(_lock);
                 let human = if res.changed {
                     if progress.zh {
                         format!(
@@ -2528,13 +2807,20 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                     format!("Skill '{}' is already up to date.", res.skill_id)
                 };
                 let warnings = res.warnings.clone();
-                Ok(CommandOutput::ok(&res, human)?
+                let changed = res.changed;
+                let updated_id = res.skill_id.clone();
+                let out = CommandOutput::ok(&res, human)?
                     .with_warnings(warnings)
-                    .with_next_actions(if res.changed {
+                    .with_next_actions(if changed {
                         vec!["skillscene compile --scope all".to_string()]
                     } else {
                         Vec::new()
-                    }))
+                    });
+                if changed && is_any_skill_mounted(ctx, &[updated_id]) {
+                    Ok(apply_cli_auto_sync(ctx, CompileScope::All, out))
+                } else {
+                    Ok(out)
+                }
             } else {
                 let report = apply_skill_updates_batch_with_progress(
                     &ctx.paths,
@@ -2545,6 +2831,8 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                 );
                 progress.finish();
                 let report = report?;
+                drop(db);
+                drop(_lock);
                 let mut warnings = report.warnings.clone();
                 for fail in &report.failed {
                     warnings.push(format!("Skipped '{}': {}", fail.skill_id, fail.error));
@@ -2552,6 +2840,8 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                 let checked_count =
                     report.updated.len() + report.up_to_date.len() + report.failed.len();
                 let updated_count = report.updated.len();
+                let updated_ids: Vec<String> =
+                    report.updated.iter().map(|u| u.skill_id.clone()).collect();
                 let human = if progress.zh {
                     format!(
                         "共检查 {} 个技能：{} 个已更新，{} 个已是最新。",
@@ -2567,32 +2857,55 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                         report.up_to_date.len()
                     )
                 };
-                Ok(CommandOutput::ok(&report, human)?
+                let out = CommandOutput::ok(&report, human)?
                     .with_warnings(warnings)
                     .with_next_actions(if updated_count > 0 {
                         vec!["skillscene compile --scope all".to_string()]
                     } else {
                         Vec::new()
-                    }))
+                    });
+                if !updated_ids.is_empty() && is_any_skill_mounted(ctx, &updated_ids) {
+                    Ok(apply_cli_auto_sync(ctx, CompileScope::All, out))
+                } else {
+                    Ok(out)
+                }
             }
         }
         LibCommand::Remove { id, prune_refs } => {
-            let (out, warnings, next_actions) = remove_skill_impl(ctx, &id, prune_refs)?;
-            let human = if let Some(ref pruned) = out.pruned_from {
+            let had_deployment = open_db(ctx)
+                .ok()
+                .and_then(|db| db.list_deployments(None, None).ok())
+                .is_some_and(|deps| {
+                    deps.iter()
+                        .any(|d| d.source_skill_id.as_deref() == Some(id.as_str()))
+                });
+            let (out_data, warnings, next_actions) = remove_skill_impl(ctx, &id, prune_refs)?;
+            let pruned_any = out_data.pruned_from.as_ref().is_some_and(|p| {
+                p.global_direct
+                    || !p.global_scenes.is_empty()
+                    || p.project_direct
+                    || !p.project_scenes.is_empty()
+            });
+            let human = if let Some(ref pruned) = out_data.pruned_from {
                 format!(
                     "Removed skill '{}' from central library and pruned references (global_direct={}, global_scenes=[{}], project_direct={}, project_scenes=[{}]).",
-                    out.removed,
+                    out_data.removed,
                     pruned.global_direct,
                     pruned.global_scenes.join(", "),
                     pruned.project_direct,
                     pruned.project_scenes.join(", ")
                 )
             } else {
-                format!("Removed skill '{}' from central library.", out.removed)
+                format!("Removed skill '{}' from central library.", out_data.removed)
             };
-            Ok(CommandOutput::ok(&out, human)?
+            let out = CommandOutput::ok(&out_data, human)?
                 .with_warnings(warnings)
-                .with_next_actions(next_actions))
+                .with_next_actions(next_actions);
+            if prune_refs && (pruned_any || had_deployment) {
+                Ok(apply_cli_auto_sync(ctx, CompileScope::All, out))
+            } else {
+                Ok(out)
+            }
         }
         LibCommand::Create {
             id,
@@ -2621,8 +2934,16 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
                     overwrite,
                 },
             )?;
+            drop(db);
+            drop(_lock);
             let human = format!("Created skill '{}'.", res.record.id);
-            CommandOutput::ok(&res, human)
+            let skill_id = res.record.id.clone();
+            let out = CommandOutput::ok(&res, human)?;
+            if overwrite && is_any_skill_mounted(ctx, &[skill_id]) {
+                Ok(apply_cli_auto_sync(ctx, CompileScope::All, out))
+            } else {
+                Ok(out)
+            }
         }
         LibCommand::CheckUpdates => {
             let db = open_db(ctx)?;
@@ -2685,11 +3006,19 @@ pub fn handle_lib(ctx: &CliContext, cmd: LibCommand) -> Result<CommandOutput> {
             let _lock = acquire_write_lock(ctx)?;
             let mut db = open_db(ctx)?;
             let res = install_from_skillssh(&ctx.paths, &mut db, &source, &skill_id, overwrite)?;
+            drop(db);
+            drop(_lock);
             let human = format!(
                 "Installed '{}' from skills.sh ({}).",
                 res.record.id, res.record.source_uri
             );
-            CommandOutput::ok(&res, human)
+            let installed_id = res.record.id.clone();
+            let out = CommandOutput::ok(&res, human)?;
+            if overwrite && is_any_skill_mounted(ctx, &[installed_id]) {
+                Ok(apply_cli_auto_sync(ctx, CompileScope::All, out))
+            } else {
+                Ok(out)
+            }
         }
     }
 }
@@ -2868,12 +3197,13 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                     format!("skillscene scene add-skill {id} <skill-id> --scope project")
                 }
             };
-            Ok(CommandOutput::ok(
+            let out = CommandOutput::ok(
                 &payload,
                 format!("Created {} scene '{id}'.", scope.as_str()),
             )?
             .with_warnings(warnings)
-            .with_next_actions([next_cmd]))
+            .with_next_actions([next_cmd]);
+            Ok(apply_cli_auto_sync(ctx, scope.into(), out))
         }
         SceneCommand::Edit {
             id,
@@ -2897,12 +3227,13 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                 "scene_id": id,
                 "snapshot_id": snap,
             });
-            Ok(CommandOutput::ok(
+            let out = CommandOutput::ok(
                 &payload,
                 format!("Updated {} scene '{id}'.", scope.as_str()),
             )?
             .with_warnings(warnings)
-            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]))
+            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]);
+            Ok(apply_cli_auto_sync(ctx, scope.into(), out))
         }
         SceneCommand::Delete {
             id,
@@ -2923,9 +3254,15 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                 "Deleted {} scene '{}'{} (snapshot: {}).",
                 res.scope, res.scene_id, extra, res.snapshot_id
             );
-            Ok(CommandOutput::ok(&res, human)?
+            let sync_scope = if with_skills {
+                CompileScope::All
+            } else {
+                scope.into()
+            };
+            let out = CommandOutput::ok(&res, human)?
                 .with_warnings(warnings)
-                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]))
+                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]);
+            Ok(apply_cli_auto_sync(ctx, sync_scope, out))
         }
         SceneCommand::AddSkill {
             scene_id,
@@ -2954,7 +3291,7 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                 "mount": mount_mode.as_str(),
                 "snapshot_id": snap,
             });
-            Ok(CommandOutput::ok(
+            let out = CommandOutput::ok(
                 &payload,
                 format!(
                     "Added '{}' to {} scene '{}' (mount={}).",
@@ -2965,7 +3302,8 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                 ),
             )?
             .with_warnings(warnings)
-            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]))
+            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]);
+            Ok(apply_cli_auto_sync(ctx, scope.into(), out))
         }
         SceneCommand::RemoveSkill {
             scene_id,
@@ -2979,7 +3317,7 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                 "skill_id": skill_id,
                 "snapshot_id": snap,
             });
-            Ok(CommandOutput::ok(
+            let out = CommandOutput::ok(
                 &payload,
                 format!(
                     "Removed '{}' from {} scene '{}'.",
@@ -2989,7 +3327,8 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                 ),
             )?
             .with_warnings(warnings)
-            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]))
+            .with_next_actions([format!("skillscene compile --scope {} --dry-run", scope.as_str())]);
+            Ok(apply_cli_auto_sync(ctx, scope.into(), out))
         }
         SceneCommand::SetNote {
             scene_id,
@@ -2997,85 +3336,88 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
             note,
             scope,
         } => {
-            let _lock = acquire_write_lock(ctx)?;
-            let db = open_db(ctx)?;
-            validate_scene_id(&scene_id)?;
-            validate_skill_id(&skill_id)?;
+            let out = {
+                let _lock = acquire_write_lock(ctx)?;
+                let db = open_db(ctx)?;
+                validate_scene_id(&scene_id)?;
+                validate_skill_id(&skill_id)?;
 
-            match scope {
-                SingleScopeArg::Global => {
-                    let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-                    let sc = cfg.scenes.get(&scene_id).ok_or_else(|| {
-                        AppError::not_found(format!("Global scene '{}' not found", scene_id))
-                    })?;
-                    if !sc.skills.iter().any(|m| m.id == skill_id) {
-                        return Err(AppError::not_found(format!(
-                            "Skill '{}' is not a member of global scene '{}'",
-                            skill_id, scene_id
-                        )));
-                    }
-                    let snap =
-                        take_config_snapshot(ctx, &db, "pre-scene-set-note", "global", false)?;
-                    let member = cfg
-                        .scenes
-                        .get_mut(&scene_id)
-                        .expect("checked")
-                        .skills
-                        .iter_mut()
-                        .find(|m| m.id == skill_id)
-                        .expect("checked");
-                    member.note = Some(note.clone());
-                    let warnings = cfg.validate()?;
-                    cfg.save(&ctx.paths.scenes_yaml())?;
+                match scope {
+                    SingleScopeArg::Global => {
+                        let mut cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
+                        let sc = cfg.scenes.get(&scene_id).ok_or_else(|| {
+                            AppError::not_found(format!("Global scene '{}' not found", scene_id))
+                        })?;
+                        if !sc.skills.iter().any(|m| m.id == skill_id) {
+                            return Err(AppError::not_found(format!(
+                                "Skill '{}' is not a member of global scene '{}'",
+                                skill_id, scene_id
+                            )));
+                        }
+                        let snap =
+                            take_config_snapshot(ctx, &db, "pre-scene-set-note", "global", false)?;
+                        let member = cfg
+                            .scenes
+                            .get_mut(&scene_id)
+                            .expect("checked")
+                            .skills
+                            .iter_mut()
+                            .find(|m| m.id == skill_id)
+                            .expect("checked");
+                        member.note = Some(note.clone());
+                        let warnings = cfg.validate()?;
+                        cfg.save(&ctx.paths.scenes_yaml())?;
 
-                    let payload = serde_json::json!({
-                        "scope": "global",
-                        "scene_id": scene_id,
-                        "skill_id": skill_id,
-                        "note": note,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(
-                        &payload,
-                        format!("Updated note on '{skill_id}' in global scene '{scene_id}'."),
-                    )?
-                    .with_warnings(warnings))
-                }
-                SingleScopeArg::Project => {
-                    let (path, mut proj) = load_project_base(ctx)?;
-                    let snap =
-                        take_config_snapshot(ctx, &db, "pre-scene-set-note", "project", true)?;
-                    let patch = proj.scenes.entry(scene_id.clone()).or_default();
-                    if let Some(existing) = patch.add.iter_mut().find(|m| m.id == skill_id) {
-                        existing.note = Some(note.clone());
-                    } else {
-                        patch.add.push(SceneSkillEntry {
-                            id: skill_id.clone(),
-                            enabled: true,
-                            force_subdir: false,
-                            role: None,
-                            use_when: None,
-                            note: Some(note.clone()),
-                            mount: SceneMountMode::Auto,
+                        let payload = serde_json::json!({
+                            "scope": "global",
+                            "scene_id": scene_id,
+                            "skill_id": skill_id,
+                            "note": note,
+                            "snapshot_id": snap,
                         });
+                        CommandOutput::ok(
+                            &payload,
+                            format!("Updated note on '{skill_id}' in global scene '{scene_id}'."),
+                        )?
+                        .with_warnings(warnings)
                     }
-                    let warnings = proj.validate()?;
-                    proj.save(&path)?;
+                    SingleScopeArg::Project => {
+                        let (path, mut proj) = load_project_base(ctx)?;
+                        let snap =
+                            take_config_snapshot(ctx, &db, "pre-scene-set-note", "project", true)?;
+                        let patch = proj.scenes.entry(scene_id.clone()).or_default();
+                        if let Some(existing) = patch.add.iter_mut().find(|m| m.id == skill_id) {
+                            existing.note = Some(note.clone());
+                        } else {
+                            patch.add.push(SceneSkillEntry {
+                                id: skill_id.clone(),
+                                enabled: true,
+                                force_subdir: false,
+                                role: None,
+                                use_when: None,
+                                note: Some(note.clone()),
+                                mount: SceneMountMode::Auto,
+                            });
+                        }
+                        let warnings = proj.validate()?;
+                        proj.save(&path)?;
 
-                    let payload = serde_json::json!({
-                        "scope": "project",
-                        "scene_id": scene_id,
-                        "skill_id": skill_id,
-                        "note": note,
-                        "snapshot_id": snap,
-                    });
-                    Ok(CommandOutput::ok(
-                        &payload,
-                        format!("Updated note on '{skill_id}' in project scene '{scene_id}'."),
-                    )?
-                    .with_warnings(warnings))
+                        let payload = serde_json::json!({
+                            "scope": "project",
+                            "scene_id": scene_id,
+                            "skill_id": skill_id,
+                            "note": note,
+                            "snapshot_id": snap,
+                        });
+                        CommandOutput::ok(
+                            &payload,
+                            format!("Updated note on '{skill_id}' in project scene '{scene_id}'."),
+                        )?
+                        .with_warnings(warnings)
+                    }
                 }
-            }
+            };
+            Ok(apply_cli_auto_sync(ctx, scope.into(), out))
         }
         SceneCommand::Promote {
             skill_id,
@@ -3094,9 +3436,10 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                 res.to,
                 res.removed_from_scenes.join(", ")
             );
-            Ok(CommandOutput::ok(&res, human)?
+            let out = CommandOutput::ok(&res, human)?
                 .with_warnings(warnings)
-                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]))
+                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]);
+            Ok(apply_cli_auto_sync(ctx, scope.into(), out))
         }
         SceneCommand::Demote {
             skill_id,
@@ -3114,9 +3457,10 @@ pub fn handle_scene(ctx: &CliContext, cmd: SceneCommand) -> Result<CommandOutput
                 res.removed_from_direct,
                 res.removed_from_scenes.join(", ")
             );
-            Ok(CommandOutput::ok(&res, human)?
+            let out = CommandOutput::ok(&res, human)?
                 .with_warnings(warnings)
-                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]))
+                .with_next_actions([format!("skillscene compile --scope {} --dry-run", res.scope)]);
+            Ok(apply_cli_auto_sync(ctx, scope.into(), out))
         }
     }
 }
@@ -3344,7 +3688,10 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
             if !dry_run {
                 let _ = sync_index(&ctx.paths, &db)?;
             }
+            drop(db);
+            drop(_lock);
 
+            let should_sync = !dry_run && !installed.is_empty() && missing_unresolved.is_empty();
             let report = ProjectSyncReport {
                 dry_run,
                 project: loaded.config.project,
@@ -3370,9 +3717,14 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
                     report.missing_unresolved.join(", ")
                 )]
             };
-            Ok(CommandOutput::ok(&report, human)?
+            let out = CommandOutput::ok(&report, human)?
                 .with_warnings(warnings)
-                .with_next_actions(next))
+                .with_next_actions(next);
+            if should_sync {
+                Ok(apply_cli_auto_sync(ctx, CompileScope::Project, out))
+            } else {
+                Ok(out)
+            }
         }
         ProjectCommand::Diff => {
             let mut db = open_db(ctx)?;
@@ -3407,12 +3759,13 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
         }
         ProjectCommand::SetStrategy { strategy } => {
             let (res, warnings) = set_project_strategy_impl(ctx, strategy.into(), None)?;
-            Ok(CommandOutput::ok(
+            let out = CommandOutput::ok(
                 &res,
                 format!("Updated project git_strategy to {:?}.", res.git_strategy),
             )?
             .with_warnings(warnings)
-            .with_next_actions(["skillscene compile --scope project --dry-run"]))
+            .with_next_actions(["skillscene compile --scope project --dry-run"]);
+            Ok(apply_cli_auto_sync(ctx, CompileScope::Project, out))
         }
         ProjectCommand::Subdir { command } => match command {
             ProjectSubdirCommand::List => {
@@ -3438,7 +3791,8 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
                 let cur = discover_project_subdirs_impl(ctx)?;
                 let (info, warnings) = set_project_subdirs_impl(ctx, mode.into(), cur.rules)?;
                 let human = format!("Updated project subdir_mode to {}.", info.subdir_mode);
-                Ok(CommandOutput::ok(&info, human)?.with_warnings(warnings))
+                let out = CommandOutput::ok(&info, human)?.with_warnings(warnings);
+                Ok(apply_cli_auto_sync(ctx, CompileScope::Project, out))
             }
             ProjectSubdirCommand::Add {
                 path,
@@ -3462,7 +3816,8 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
                 }
                 let (info, warnings) = set_project_subdirs_impl(ctx, cur.subdir_mode, rules)?;
                 let human = format!("Saved subdirectory placement rule for '{norm}'.");
-                Ok(CommandOutput::ok(&info, human)?.with_warnings(warnings))
+                let out = CommandOutput::ok(&info, human)?.with_warnings(warnings);
+                Ok(apply_cli_auto_sync(ctx, CompileScope::Project, out))
             }
             ProjectSubdirCommand::Remove { path } => {
                 let cur = discover_project_subdirs_impl(ctx)?;
@@ -3470,7 +3825,8 @@ pub fn handle_project(ctx: &CliContext, cmd: ProjectCommand) -> Result<CommandOu
                 let rules: Vec<_> = cur.rules.into_iter().filter(|r| r.path != norm).collect();
                 let (info, warnings) = set_project_subdirs_impl(ctx, cur.subdir_mode, rules)?;
                 let human = format!("Removed subdirectory placement rule for '{norm}'.");
-                Ok(CommandOutput::ok(&info, human)?.with_warnings(warnings))
+                let out = CommandOutput::ok(&info, human)?.with_warnings(warnings);
+                Ok(apply_cli_auto_sync(ctx, CompileScope::Project, out))
             }
         },
     }
@@ -4001,7 +4357,7 @@ pub fn handle_init(ctx: &CliContext, args: InitArgs) -> Result<CommandOutput> {
 
     let mut synced = false;
     let mut deployed_paths = Vec::new();
-    if !args.no_sync && !args.no_skill {
+    if !ctx.no_sync && !args.no_skill {
         match seamless_sync_impl(ctx) {
             Ok(report) => {
                 synced = true;
@@ -4170,12 +4526,14 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
                 }
             }
 
-            let out = BridgeInstallOutput {
+            let out_data = BridgeInstallOutput {
                 bridge_path: bridge_path.clone(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 meta_skill_installed: meta_installed,
                 meta_skill_promoted: meta_promoted,
             };
+            drop(db);
+            drop(_lock);
 
             let mut next_actions = Vec::new();
             if meta_promoted {
@@ -4189,25 +4547,46 @@ pub fn handle_bridge(ctx: &CliContext, cmd: BridgeCommand) -> Result<CommandOutp
 
             let human = format!(
                 "Installed CLI bridge v{} to {} (meta-skill installed: {}, promoted: {})",
-                out.version,
-                out.bridge_path.display(),
-                out.meta_skill_installed,
-                out.meta_skill_promoted
+                out_data.version,
+                out_data.bridge_path.display(),
+                out_data.meta_skill_installed,
+                out_data.meta_skill_promoted
             );
-            Ok(CommandOutput::ok(&out, human)?.with_next_actions(next_actions))
+            let out = CommandOutput::ok(&out_data, human)?.with_next_actions(next_actions);
+            if meta_installed || meta_promoted {
+                Ok(apply_cli_auto_sync(ctx, CompileScope::Global, out))
+            } else {
+                Ok(out)
+            }
         }
         BridgeCommand::SetLang { lang } => {
-            let (norm_lang, synced) = set_meta_skill_lang_impl(ctx, &lang, false)?;
-            let payload = serde_json::json!({
+            let should_sync = cli_auto_sync_enabled(ctx);
+            let (norm_lang, synced, sync_error) = set_meta_skill_lang_impl(ctx, &lang, should_sync)?;
+            let mut payload = serde_json::json!({
                 "lang": norm_lang,
                 "synced": synced,
             });
-            let human = format!(
+            if let Some(ref err) = sync_error {
+                payload["sync_error"] = serde_json::Value::String(err.clone());
+            }
+            let mut human = format!(
                 "Switched {} management skill language to '{}'.",
                 META_SKILL_ID, norm_lang
             );
+            if synced {
+                human.push_str("\nAuto-synced to enabled AI tools.");
+            }
+            let mut warnings = Vec::new();
+            let mut next_actions = Vec::new();
+            if let Some(ref err) = sync_error {
+                warnings.push(format!("Auto-sync failed: {err}"));
+                next_actions.push("skillscene compile --scope global".to_string());
+            } else if !synced {
+                next_actions.push("skillscene compile --scope global".to_string());
+            }
             Ok(CommandOutput::ok(&payload, human)?
-                .with_next_actions(["skillscene compile --scope global"]))
+                .with_warnings(warnings)
+                .with_next_actions(next_actions))
         }
     }
 }
@@ -4547,27 +4926,74 @@ pub fn handle_tools(ctx: &CliContext, cmd: ToolsCommand) -> Result<CommandOutput
             Ok(CommandOutput::ok(&out, human)?.with_next_actions(next))
         }
         ToolsCommand::RemoveCustom { key } => {
-            let (out, warnings) = remove_custom_tool_impl(ctx, &key)?;
+            let (out_data, warnings) = remove_custom_tool_impl(ctx, &key)?;
+            let removed_active = out_data.removed_from_global_targets;
             let human = format!(
                 "Removed custom tool '{}' (removed_from_global_targets: {}, snapshot: {})",
-                out.removed, out.removed_from_global_targets, out.snapshot_id
+                out_data.removed, out_data.removed_from_global_targets, out_data.snapshot_id
             );
-            Ok(CommandOutput::ok(&out, human)?.with_warnings(warnings))
+            let out = CommandOutput::ok(&out_data, human)?.with_warnings(warnings);
+            if removed_active {
+                Ok(apply_cli_auto_sync(ctx, CompileScope::Global, out))
+            } else {
+                Ok(out)
+            }
         }
         ToolsCommand::SetTargets { targets, scope } => {
             let parsed = parse_tool_targets(&targets)?;
-            let out = set_targets_impl(ctx, &parsed, scope)?;
-            let joined: Vec<&str> = out.targets.iter().map(ToolTarget::as_str).collect();
+            let out_data = set_targets_impl(ctx, &parsed, scope)?;
+            let joined: Vec<&str> = out_data.targets.iter().map(ToolTarget::as_str).collect();
             let human = format!(
                 "Updated {} target tools -> [{}] (snapshot: {})",
-                out.scope,
+                out_data.scope,
                 joined.join(", "),
-                out.snapshot_id
+                out_data.snapshot_id
             );
-            let next = vec![format!("skillscene compile --scope {} --dry-run", out.scope)];
-            Ok(CommandOutput::ok(&out, human)?.with_next_actions(next))
+            let next = vec![format!(
+                "skillscene compile --scope {} --dry-run",
+                out_data.scope
+            )];
+            let out = CommandOutput::ok(&out_data, human)?.with_next_actions(next);
+            Ok(apply_cli_auto_sync(ctx, scope.into(), out))
         }
     }
+}
+
+/// Inspects or updates persistent SkillScene preferences (`app_settings` in local SQLite).
+pub fn handle_settings(ctx: &CliContext, args: SettingsArgs) -> Result<CommandOutput> {
+    let mutating = args.auto_sync.is_some()
+        || args.auto_check_updates.is_some()
+        || args.auto_update.is_some();
+    let _lock = if mutating {
+        Some(acquire_write_lock(ctx)?)
+    } else {
+        None
+    };
+    let db = open_db(ctx)?;
+    let mut settings = db.get_app_settings()?;
+    if let Some(v) = args.auto_sync {
+        settings.auto_sync = v;
+    }
+    if let Some(v) = args.auto_check_updates {
+        settings.auto_check_updates = v;
+    }
+    if let Some(v) = args.auto_update {
+        settings.auto_update = v;
+    }
+    if mutating {
+        db.save_app_settings(&settings)?;
+    }
+
+    let human = format!(
+        "SkillScene settings:\n  auto_sync:          {}\n  auto_check_updates: {}\n  auto_update:        {}\n  ui_lang:            {}\n  meta_skill_lang:    {}\n  theme:              {}",
+        settings.auto_sync,
+        settings.auto_check_updates,
+        settings.auto_update,
+        settings.ui_lang,
+        settings.meta_skill_lang,
+        settings.theme
+    );
+    CommandOutput::ok(&settings, human)
 }
 
 // ============================================================================
@@ -4606,6 +5032,7 @@ mod tests {
             user_home: user_home.clone(),
             project_root,
             json: true,
+            no_sync: false,
         };
         (ctx, user_home)
     }

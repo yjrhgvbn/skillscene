@@ -747,9 +747,11 @@ pub fn execute_upgrade(
         &ctx.user_home.to_string_lossy(),
         "--project",
         &ctx.project_root.to_string_lossy(),
-        "bridge",
-        "install",
     ]);
+    if ctx.no_sync {
+        cmd.arg("--no-sync");
+    }
+    cmd.args(["bridge", "install"]);
     if should_install_meta {
         cmd.args(["--with-meta-skill", "--overwrite"]);
         if should_promote_meta {
@@ -963,6 +965,7 @@ mod tests {
             user_home,
             project_root,
             json: true,
+            no_sync: false,
         };
 
         let target = detect_release_target().unwrap();

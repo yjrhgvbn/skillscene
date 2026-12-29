@@ -23,6 +23,8 @@ pub struct CliContext {
     pub user_home: PathBuf,
     pub project_root: PathBuf,
     pub json: bool,
+    /// When true, suppresses automatic post-mutation CLI compilation/sync (`--no-sync` / `SKILLSCENE_NO_SYNC=1`).
+    pub no_sync: bool,
 }
 
 /// Uniform command execution result rendered either as `JsonEnvelope<T>` or human-readable output.
@@ -94,6 +96,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Skip automatic compilation/sync after mutating commands (also via SKILLSCENE_NO_SYNC=1)
+    #[arg(long = "no-sync", global = true)]
+    pub no_sync: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -151,6 +157,8 @@ pub enum Commands {
     /// Check for and install the latest SkillScene CLI release from GitHub Releases
     #[command(alias = "self-update")]
     Upgrade(UpgradeArgs),
+    /// View or update persistent preferences (`auto_sync`, `auto_check_updates`, `auto_update`)
+    Settings(SettingsArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -638,12 +646,22 @@ pub struct InitArgs {
     /// Skip deploying the bundled `skillscene` skill (install CLI binary and detect tools only)
     #[arg(long = "no-skill", alias = "no-meta-skill")]
     pub no_skill: bool,
-    /// Skip syncing deployed skills to AI tool directories after initializing
-    #[arg(long = "no-sync")]
-    pub no_sync: bool,
     /// Explicitly choose target AI tools (comma-separated or repeated; defaults to auto-detected tools)
     #[arg(long, value_delimiter = ',')]
     pub targets: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SettingsArgs {
+    /// Enable or disable automatic sync after CLI and Web UI changes (`true` or `false`)
+    #[arg(long = "auto-sync")]
+    pub auto_sync: Option<bool>,
+    /// Enable or disable automatic startup update checks (`true` or `false`)
+    #[arg(long = "auto-check-updates")]
+    pub auto_check_updates: Option<bool>,
+    /// Enable or disable automatic applying of detected skill updates (`true` or `false`)
+    #[arg(long = "auto-update")]
+    pub auto_update: Option<bool>,
 }
 
 #[derive(Debug, Args)]
@@ -786,6 +804,15 @@ impl SingleScopeArg {
         match self {
             Self::Global => "global",
             Self::Project => "project",
+        }
+    }
+}
+
+impl From<SingleScopeArg> for CompileScope {
+    fn from(value: SingleScopeArg) -> Self {
+        match value {
+            SingleScopeArg::Global => Self::Global,
+            SingleScopeArg::Project => Self::Project,
         }
     }
 }
@@ -1023,6 +1050,18 @@ fn emit_json_error(err: &AppError) {
     println!("{}", serde_json::to_string_pretty(&env).unwrap_or_default());
 }
 
+fn is_env_truthy(var: &str) -> bool {
+    std::env::var(var)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 fn build_context(cli: &Cli) -> Result<CliContext> {
     let paths = SkillScenePaths::resolve(cli.home.as_deref())?;
     let user_home = match &cli.user_home {
@@ -1038,6 +1077,7 @@ fn build_context(cli: &Cli) -> Result<CliContext> {
         user_home,
         project_root,
         json: cli.json,
+        no_sync: cli.no_sync || is_env_truthy("SKILLSCENE_NO_SYNC"),
     })
 }
 
@@ -1077,6 +1117,7 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
         Some(Commands::Tools { command }) => commands::handle_tools(&ctx, command)?,
         Some(Commands::Ui(args)) => commands::handle_ui(&ctx, args)?,
         Some(Commands::Upgrade(args)) => upgrade::handle_upgrade(&ctx, args)?,
+        Some(Commands::Settings(args)) => commands::handle_settings(&ctx, args)?,
     };
 
     Ok((json, out))
