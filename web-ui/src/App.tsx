@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Menu } from '@base-ui/react/menu';
+import { Popover } from '@base-ui/react/popover';
 import {
+  AlertTriangle,
   CheckCircle2,
   Compass,
   Globe,
+  Info,
   Loader2,
   Moon,
   Package,
@@ -86,6 +89,7 @@ function StudioShell({
   checkingUpdates,
   updatingAll,
   onSyncNow,
+  onRecheckSync,
   onCheckUpdates,
   onCheckCliUpdate,
   onUpdateAll,
@@ -107,6 +111,7 @@ function StudioShell({
   checkingUpdates: boolean;
   updatingAll: boolean;
   onSyncNow: () => Promise<void>;
+  onRecheckSync: () => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onCheckCliUpdate: (force?: boolean) => Promise<void>;
   onUpdateAll: () => Promise<void>;
@@ -184,8 +189,22 @@ function StudioShell({
   }, [route, currentScene, navigateTab]);
 
   const outdatedCount = data.updates_summary.outdated_count;
-  const inSync = syncStatus ? syncStatus.in_sync : true;
+  const checkError = syncStatus?.check_error?.trim() || null;
+  const driftItems = syncStatus?.drift_items ?? [];
+  const inSync = syncStatus ? syncStatus.in_sync && !checkError : true;
   const pendingChanges = syncStatus?.pending_changes ?? 0;
+  const hasSyncDetails =
+    Boolean(checkError) ||
+    driftItems.length > 0 ||
+    (syncStatus?.affected_tools.length ?? 0) > 0;
+  const syncSummaryTitle = checkError
+    ? checkError
+    : !inSync && driftItems.length > 0
+      ? driftItems
+          .slice(0, 3)
+          .map((item) => item.detail)
+          .join('\n')
+      : undefined;
 
   // Clean 4-Tab Sidebar (Workbench / All Skills / Discover / Settings)
   const navItems: {
@@ -310,36 +329,119 @@ function StudioShell({
 
         {/* Bottom Status & Preferences Dock */}
         <div className="space-y-2.5 border-t border-border p-3">
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={onSyncNow}
-            className={`pressable flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors disabled:opacity-60 ${
-              inSync
-                ? 'border-border bg-surface-subtle/60 text-ink-secondary hover:bg-surface-subtle'
-                : 'border-amber-300/80 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-700/50 dark:bg-amber-950/35 dark:text-amber-300'
-            }`}
-          >
-            {syncing ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
-            ) : inSync ? (
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-            )}
-            <span className="flex-1 truncate">
-              {syncing
-                ? t('syncSyncing')
-                : inSync
-                  ? t('syncSynced')
-                  : t('syncPending', { n: pendingChanges })}
-            </span>
-            {!syncing && !inSync && (
-              <span className="rounded-md bg-amber-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">
-                {t('syncNow')}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={checkError ? onRecheckSync : onSyncNow}
+              title={syncSummaryTitle}
+              className={`pressable flex min-w-0 flex-1 items-center gap-2 rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors disabled:opacity-60 ${
+                inSync
+                  ? 'border-border bg-surface-subtle/60 text-ink-secondary hover:bg-surface-subtle'
+                  : checkError
+                    ? 'border-rose-300/80 bg-rose-50 text-rose-800 hover:bg-rose-100 dark:border-rose-700/50 dark:bg-rose-950/35 dark:text-rose-300'
+                    : 'border-amber-300/80 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-700/50 dark:bg-amber-950/35 dark:text-amber-300'
+              }`}
+            >
+              {syncing ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+              ) : inSync ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              ) : checkError ? (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+              )}
+              <span className="flex-1 truncate">
+                {syncing
+                  ? t('syncSyncing')
+                  : inSync
+                    ? t('syncSynced')
+                    : checkError
+                      ? t('syncCheckFailed')
+                      : t('syncPending', { n: pendingChanges })}
               </span>
+              {!syncing && !inSync && (
+                <span
+                  className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold text-white ${
+                    checkError ? 'bg-rose-500' : 'bg-amber-500'
+                  }`}
+                >
+                  {checkError ? t('syncRetry') : t('syncNow')}
+                </span>
+              )}
+            </button>
+
+            {!syncing && !inSync && hasSyncDetails && (
+              <Popover.Root>
+                <Popover.Trigger
+                  aria-label={t('syncDetailsButtonLabel')}
+                  title={t('syncDetailsButtonLabel')}
+                  className={`pressable flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition-colors ${
+                    checkError
+                      ? 'border-rose-300/80 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-700/50 dark:bg-rose-950/35 dark:text-rose-300'
+                      : 'border-amber-300/80 bg-amber-50 text-amber-700 hover:bg-amber-100 dark:border-amber-700/50 dark:bg-amber-950/35 dark:text-amber-300'
+                  }`}
+                >
+                  <Info className="h-3.5 w-3.5" />
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Positioner side="top" sideOffset={8} align="start" className="z-50">
+                    <Popover.Popup className="base-popup w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-surface p-3 text-xs shadow-xl">
+                      <div className="font-semibold text-ink">
+                        {checkError ? t('syncErrorDetailsTitle') : t('syncDetailsTitle')}
+                      </div>
+                      {checkError ? (
+                        <p className="mt-2 rounded-lg bg-rose-50 p-2 font-mono text-[11px] break-words text-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+                          {checkError}
+                        </p>
+                      ) : (
+                        <div className="mt-2 space-y-2">
+                          {syncStatus && syncStatus.affected_tools.length > 0 && (
+                            <div className="text-[11px] text-ink-muted">
+                              {t('syncAffectedTools', {
+                                tools: syncStatus.affected_tools.join(', '),
+                              })}
+                            </div>
+                          )}
+                          {driftItems.length > 0 && (
+                            <ul className="max-h-52 space-y-1.5 overflow-y-auto pr-1">
+                              {driftItems.map((item, idx) => (
+                                <li
+                                  key={`${item.kind}-${item.path}-${idx}`}
+                                  className="rounded-lg bg-surface-subtle/80 px-2 py-1.5"
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300">
+                                      {item.kind}
+                                    </span>
+                                    <span
+                                      className="truncate font-mono text-[11px] text-ink"
+                                      title={item.path}
+                                    >
+                                      {basenameOf(item.path)}
+                                    </span>
+                                  </div>
+                                  <p className="mt-1 text-[11px] leading-snug text-ink-muted break-words">
+                                    {item.detail}
+                                  </p>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          {pendingChanges > driftItems.length && driftItems.length > 0 && (
+                            <div className="text-[11px] text-ink-muted">
+                              {t('syncMoreItems', { n: pendingChanges - driftItems.length })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </Popover.Popup>
+                  </Popover.Positioner>
+                </Popover.Portal>
+              </Popover.Root>
             )}
-          </button>
+          </div>
 
           <div className="flex items-center gap-1.5">
             <Menu.Root>
@@ -1028,6 +1130,7 @@ function AppController() {
         checkingUpdates={checkingUpdates}
         updatingAll={updatingAll}
         onSyncNow={handleSyncNow}
+        onRecheckSync={fetchSyncStatus}
         onCheckUpdates={handleCheckUpdates}
         onCheckCliUpdate={handleCheckCliUpdate}
         onUpdateAll={handleUpdateAll}

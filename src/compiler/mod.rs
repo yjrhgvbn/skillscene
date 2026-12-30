@@ -6,6 +6,9 @@ pub mod tier1;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COMPILE_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -971,10 +974,11 @@ pub fn compile(
     let mut warnings = plan.warnings.clone();
     let mut next_actions = plan.next_actions.clone();
 
-    // Ephemeral directory for dry-run / check preview builds (cleaned up on drop)
+    // Ephemeral directory for dry-run / check preview builds (unique per call, cleaned up on drop)
+    let preview_seq = COMPILE_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
     let preview_base = paths
         .home()
-        .join(format!(".compile-preview-{}", std::process::id()));
+        .join(format!(".compile-preview-{}-{}", std::process::id(), preview_seq));
     struct PreviewCleanup(PathBuf);
     impl Drop for PreviewCleanup {
         fn drop(&mut self) {
@@ -3541,5 +3545,122 @@ scenes: {}
         .unwrap();
         assert!(ok.in_sync);
         assert!(user_home.join(".agents/skills/git-workflow/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn concurrent_compile_checks_use_isolated_preview_dirs_without_race() {
+        let tmp = TempDir::new().unwrap();
+        let user_home = tmp.path().join("fake-home");
+        let ss_home = user_home.join(".skillscene");
+        fs::create_dir_all(&user_home).unwrap();
+
+        let paths = SkillScenePaths::from_home(&ss_home);
+        paths.ensure_layout().unwrap();
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        // Seed multiple scenes with both inline docs and scripted stubs across 3 targets
+        // so preview materialization + hashing runs long enough for concurrent threads to overlap.
+        for i in 0..8 {
+            seed_store_skill(&paths, &format!("doc-skill-{i}"), false, None);
+        }
+        for i in 0..4 {
+            seed_store_skill(&paths, &format!("script-skill-{i}"), true, None);
+        }
+
+        fs::write(
+            paths.scenes_yaml(),
+            r#"
+version: 1
+defaults:
+  targets: [claude-code, codex, antigravity]
+direct:
+  - id: doc-skill-0
+scenes:
+  alpha:
+    trigger:
+      description: Alpha workflows
+    skills:
+      - id: doc-skill-1
+      - id: doc-skill-2
+      - id: script-skill-0
+      - id: script-skill-1
+  beta:
+    trigger:
+      description: Beta workflows
+    skills:
+      - id: doc-skill-3
+      - id: doc-skill-4
+      - id: script-skill-2
+  gamma:
+    trigger:
+      description: Gamma workflows
+    skills:
+      - id: doc-skill-5
+      - id: doc-skill-6
+      - id: doc-skill-7
+      - id: script-skill-3
+"#,
+        )
+        .unwrap();
+
+        let compiled = compile(
+            &paths,
+            &mut db,
+            &CompileOptions {
+                scope: CompileScope::Global,
+                user_home: user_home.clone(),
+                shared: true,
+                force: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(compiled.in_sync);
+
+        // Run concurrent read-only check passes in the same process (matching multi-threaded Web UI)
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for worker_idx in 0..6usize {
+            let paths = paths.clone();
+            let user_home = user_home.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut local_db = StateDb::open(&paths.state_db()).unwrap();
+                barrier.wait();
+                // Slight stagger so earlier workers drop their preview dir while siblings are mid-hash
+                std::thread::sleep(std::time::Duration::from_millis((worker_idx as u64) * 5));
+                for iter in 0..4 {
+                    let report = compile(
+                        &paths,
+                        &mut local_db,
+                        &CompileOptions {
+                            scope: CompileScope::Global,
+                            user_home: user_home.clone(),
+                            dry_run: true,
+                            check: true,
+                            shared: true,
+                            allow_downgrade: true,
+                            ..CompileOptions::default()
+                        },
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("worker {worker_idx} iter {iter} failed with race error: {e}")
+                    });
+                    assert!(
+                        report.in_sync,
+                        "worker {worker_idx} iter {iter} reported false drift: {:?}",
+                        report.drift
+                    );
+                    assert!(
+                        report.actions.iter().all(|a| a.action == "unchanged"),
+                        "worker {worker_idx} iter {iter} reported non-unchanged actions"
+                    );
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("concurrent check worker panicked");
+        }
     }
 }

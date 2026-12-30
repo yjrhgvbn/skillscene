@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,7 @@ struct ServerState {
     csrf_token: String,
     mutation_gen: Arc<AtomicU64>,
     cache: Arc<RwLock<WebCache>>,
+    sync_status_lock: Arc<Mutex<()>>,
 }
 impl ServerState {
     fn current_gen(&self) -> u64 {
@@ -182,6 +183,7 @@ pub fn start_server(mut ctx: CliContext, port: u16) -> Result<RunningWebServer> 
         csrf_token: csrf_token.clone(),
         mutation_gen: Arc::new(AtomicU64::new(0)),
         cache: Arc::new(RwLock::new(WebCache::default())),
+        sync_status_lock: Arc::new(Mutex::new(())),
     };
 
     let mut handles = Vec::with_capacity(WORKER_THREADS);
@@ -232,6 +234,7 @@ pub fn serve(ctx: &CliContext, opts: ServeOptions) -> Result<u16> {
         csrf_token,
         mutation_gen: Arc::new(AtomicU64::new(0)),
         cache: Arc::new(RwLock::new(WebCache::default())),
+        sync_status_lock: Arc::new(Mutex::new(())),
     };
 
     let mut handles = Vec::with_capacity(WORKER_THREADS.saturating_sub(1));
@@ -1850,20 +1853,25 @@ fn api_overview(
     };
 
     if let Ok(val) = serde_json::to_value(&payload) {
-        if let Ok(mut guard) = state.cache.write() {
-            guard.overview.insert(
-                scope_key,
-                (cur_gen, Instant::now(), val, bundle.warnings.clone()),
-            );
-            // Also warm sync_status cache from the exact same pass!
-            let sync_val = serde_json::json!({
-                "in_sync": bundle.in_sync,
-                "pending_changes": bundle.pending_changes,
-                "drift_count": bundle.drift_count,
-                "affected_tools": Vec::<String>::new(),
-                "affected_scopes": Vec::<String>::new(),
-            });
-            guard.sync_status = Some((cur_gen, Instant::now(), sync_val, Vec::new()));
+        if state.current_gen() == cur_gen {
+            if let Ok(mut guard) = state.cache.write() {
+                guard.overview.insert(
+                    scope_key,
+                    (cur_gen, Instant::now(), val, bundle.warnings.clone()),
+                );
+                // Warm sync_status cache only when clean; when out-of-sync let /api/sync-status
+                // populate full drift_items and affected_tools/scopes.
+                if bundle.in_sync {
+                    let sync_val = serde_json::json!({
+                        "in_sync": true,
+                        "pending_changes": 0,
+                        "drift_count": 0,
+                        "affected_tools": Vec::<String>::new(),
+                        "affected_scopes": Vec::<String>::new(),
+                    });
+                    guard.sync_status = Some((cur_gen, Instant::now(), sync_val, Vec::new()));
+                }
+            }
         }
     }
     Ok(HttpPayload::ok_with_meta(
@@ -1873,12 +1881,22 @@ fn api_overview(
     ))
 }
 #[derive(Debug, Serialize)]
+struct SyncStatusDriftItem {
+    kind: String,
+    path: String,
+    detail: String,
+}
+#[derive(Debug, Serialize)]
 struct SyncStatusResponse {
     in_sync: bool,
     pending_changes: usize,
     drift_count: usize,
     affected_tools: Vec<String>,
     affected_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    drift_items: Vec<SyncStatusDriftItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_error: Option<String>,
 }
 fn infer_tool_from_path(path_str: &str) -> Option<&'static str> {
     if path_str.contains("/.claude/") || path_str.contains("\\.claude\\") {
@@ -1897,7 +1915,25 @@ fn infer_tool_from_path(path_str: &str) -> Option<&'static str> {
         None
     }
 }
+const MAX_SYNC_STATUS_DRIFT_ITEMS: usize = 30;
 fn api_sync_status(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
+    let initial_gen = state.current_gen();
+    if let Ok(guard) = state.cache.read() {
+        if let Some((gen, ts, ref cached_val, ref cached_warns)) = guard.sync_status {
+            if gen == initial_gen && ts.elapsed().as_secs() < SYNC_CACHE_TTL_SECS {
+                return Ok(HttpPayload::ok_with_meta(
+                    cached_val,
+                    cached_warns.clone(),
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+    // Singleflight concurrent sync-status checks on cold cache to avoid redundant full-tree hashing.
+    let _singleflight = state
+        .sync_status_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cur_gen = state.current_gen();
     if let Ok(guard) = state.cache.read() {
         if let Some((gen, ts, ref cached_val, ref cached_warns)) = guard.sync_status {
@@ -1939,20 +1975,9 @@ fn api_sync_status(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload>
             let mut affected_tools: BTreeSet<String> = BTreeSet::new();
             let mut affected_scopes: BTreeSet<String> = BTreeSet::new();
             let mut changed_actions = 0usize;
+            let mut seen_drift_paths: BTreeSet<String> = BTreeSet::new();
+            let mut drift_items: Vec<SyncStatusDriftItem> = Vec::new();
 
-            for act in &report.actions {
-                if act.action != "unchanged" {
-                    changed_actions += 1;
-                    affected_scopes.insert(act.scope.as_str().to_string());
-                    if act.owner_tools.is_empty() {
-                        affected_tools.insert(act.primary_tool.as_str().to_string());
-                    } else {
-                        for t in &act.owner_tools {
-                            affected_tools.insert(t.as_str().to_string());
-                        }
-                    }
-                }
-            }
             let proj_prefix = ctx.project_root.to_string_lossy();
             for d in &report.drift {
                 if let Some(tool) = infer_tool_from_path(&d.path) {
@@ -1970,6 +1995,42 @@ fn api_sync_status(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload>
                 } else {
                     affected_scopes.insert("global".to_string());
                 }
+                seen_drift_paths.insert(d.path.clone());
+                if drift_items.len() < MAX_SYNC_STATUS_DRIFT_ITEMS {
+                    drift_items.push(SyncStatusDriftItem {
+                        kind: d.kind.clone(),
+                        path: d.path.clone(),
+                        detail: d.detail.clone(),
+                    });
+                }
+            }
+            for act in &report.actions {
+                if act.action != "unchanged" {
+                    changed_actions += 1;
+                    affected_scopes.insert(act.scope.as_str().to_string());
+                    if act.owner_tools.is_empty() {
+                        affected_tools.insert(act.primary_tool.as_str().to_string());
+                    } else {
+                        for t in &act.owner_tools {
+                            affected_tools.insert(t.as_str().to_string());
+                        }
+                    }
+                    let path_str = act.target_path.to_string_lossy().into_owned();
+                    if seen_drift_paths.insert(path_str.clone())
+                        && drift_items.len() < MAX_SYNC_STATUS_DRIFT_ITEMS
+                    {
+                        drift_items.push(SyncStatusDriftItem {
+                            kind: act.action.clone(),
+                            path: path_str,
+                            detail: format!(
+                                "Pending {} for '{}' ({})",
+                                act.action,
+                                act.artifact_name,
+                                act.primary_tool.as_str()
+                            ),
+                        });
+                    }
+                }
             }
             let drift_count = report.drift.len();
             let pending_changes = drift_count.max(changed_actions);
@@ -1981,11 +2042,15 @@ fn api_sync_status(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload>
                 drift_count,
                 affected_tools: affected_tools.into_iter().collect(),
                 affected_scopes: affected_scopes.into_iter().collect(),
+                drift_items,
+                check_error: None,
             };
-            if let Ok(val) = serde_json::to_value(&payload) {
-                if let Ok(mut guard) = state.cache.write() {
-                    guard.sync_status =
-                        Some((cur_gen, Instant::now(), val, report.warnings.clone()));
+            if state.current_gen() == cur_gen {
+                if let Ok(val) = serde_json::to_value(&payload) {
+                    if let Ok(mut guard) = state.cache.write() {
+                        guard.sync_status =
+                            Some((cur_gen, Instant::now(), val, report.warnings.clone()));
+                    }
                 }
             }
             Ok(HttpPayload::ok_with_meta(
@@ -1995,16 +2060,22 @@ fn api_sync_status(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload>
             ))
         }
         Err(err) => {
+            let err_msg = match err.hint() {
+                Some(hint) => format!("{err} ({hint})"),
+                None => err.to_string(),
+            };
             let payload = SyncStatusResponse {
                 in_sync: false,
-                pending_changes: 1,
-                drift_count: 1,
+                pending_changes: 0,
+                drift_count: 0,
                 affected_tools: Vec::new(),
-                affected_scopes: vec!["global".to_string()],
+                affected_scopes: Vec::new(),
+                drift_items: Vec::new(),
+                check_error: Some(err_msg.clone()),
             };
             Ok(HttpPayload::ok_with_meta(
                 payload,
-                vec![err.to_string()],
+                vec![err_msg],
                 Vec::new(),
             ))
         }
@@ -5716,6 +5787,148 @@ mod tests {
         let sched = http_request(port, "GET", "/api/schedule", &[], None);
         assert_eq!(sched.status, 200);
         assert_eq!(sched.json()["data"]["enabled"], false);
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_sync_status_exposes_drift_items_and_check_error_and_handles_concurrency() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let user_home = ctx.user_home.clone();
+
+        // Seed 2 skills + 1 scene and compile cleanly
+        let sk1 = tmp.path().join("seed-doc");
+        let sk2 = tmp.path().join("seed-script");
+        create_test_skill(
+            &sk1,
+            "seed-doc",
+            "description: Pure doc skill.",
+            "# Seed Doc\n",
+        );
+        create_test_skill(
+            &sk2,
+            "seed-script",
+            "description: Scripted skill.",
+            "# Seed Script\n",
+        );
+        fs::create_dir_all(sk2.join("scripts")).unwrap();
+        fs::write(sk2.join("scripts/run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+
+        let server = start_server(ctx.clone(), 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        for (src, id) in [(&sk1, "seed-doc"), (&sk2, "seed-script")] {
+            let add_body = serde_json::json!({
+                "source": src.to_string_lossy(),
+                "id": id,
+                "overwrite": true
+            })
+            .to_string();
+            let res = http_request(port, "POST", "/api/library/add", &auth, Some(&add_body));
+            assert_eq!(res.status, 200, "add {id}: {}", res.body);
+        }
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/scenes",
+                &auth,
+                Some(r#"{"id":"dev","description":"Dev scene","scope":"global"}"#),
+            )
+            .status,
+            200
+        );
+        for id in ["seed-doc", "seed-script"] {
+            assert_eq!(
+                http_request(
+                    port,
+                    "POST",
+                    "/api/scenes/dev/skills",
+                    &auth,
+                    Some(&format!(r#"{{"skill_id":"{id}","scope":"global"}}"#)),
+                )
+                .status,
+                200
+            );
+        }
+        assert_eq!(
+            http_request(port, "POST", "/api/sync", &auth, Some("{}")).status,
+            200
+        );
+
+        // 1. Concurrent GET /api/sync-status requests on cold cache must ALL report in_sync=true
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            handles.push(thread::spawn(move || {
+                thread::sleep(Duration::from_millis((idx as u64) * 5));
+                http_request(port, "GET", "/api/sync-status", &[], None)
+            }));
+        }
+        for h in handles {
+            let resp = h.join().unwrap();
+            assert_eq!(resp.status, 200, "sync-status failed: {}", resp.body);
+            let j = resp.json();
+            assert_eq!(j["data"]["in_sync"], true, "unexpected false drift: {}", resp.body);
+            assert_eq!(j["data"]["pending_changes"], 0);
+            assert!(j["data"].get("check_error").is_none());
+            assert!(j["data"].get("drift_items").is_none());
+        }
+
+        // 2. Real drift (tamper with deployed scene file) -> surfaces drift_items with kind/path/detail
+        let scene_md = user_home.join(".claude/skills/scene-dev/SKILL.md");
+        fs::write(&scene_md, "# tampered\n").unwrap();
+        // Bump mutation_gen via harmless settings PUT so sync_status cache is invalidated
+        assert_eq!(
+            http_request(port, "PUT", "/api/settings", &auth, Some("{}")).status,
+            200
+        );
+        let drift_res = http_request(port, "GET", "/api/sync-status", &[], None);
+        assert_eq!(drift_res.status, 200);
+        let dj = drift_res.json();
+        assert_eq!(dj["data"]["in_sync"], false);
+        assert!(dj["data"]["pending_changes"].as_u64().unwrap() > 0);
+        assert!(dj["data"].get("check_error").is_none());
+        let drift_items = dj["data"]["drift_items"]
+            .as_array()
+            .expect("drift_items must be present when out of sync");
+        assert!(!drift_items.is_empty());
+        assert_eq!(drift_items[0]["kind"], "modified_artifact");
+        assert!(drift_items[0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("scene-dev"));
+        assert!(!drift_items[0]["detail"].as_str().unwrap().is_empty());
+
+        // 3. Internal check error (broken scenes.yaml referencing missing skill) -> surfaces check_error instead of fake pending_changes=1
+        fs::write(
+            ctx.paths.scenes_yaml(),
+            "version: 1\ndefaults:\n  targets: [claude-code]\ndirect:\n  - id: missing-nonexistent-skill\nscenes: {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            http_request(port, "PUT", "/api/settings", &auth, Some("{}")).status,
+            200
+        );
+        let err_res = http_request(port, "GET", "/api/sync-status", &[], None);
+        assert_eq!(err_res.status, 200);
+        let ej = err_res.json();
+        assert_eq!(ej["data"]["in_sync"], false);
+        assert_eq!(ej["data"]["pending_changes"], 0);
+        assert_eq!(ej["data"]["drift_count"], 0);
+        let check_err = ej["data"]["check_error"]
+            .as_str()
+            .expect("check_error must be populated on compile check failure");
+        assert!(
+            check_err.contains("missing-nonexistent-skill"),
+            "unexpected check_error: {check_err}"
+        );
 
         server.stop();
     }

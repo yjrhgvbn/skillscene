@@ -233,12 +233,20 @@ export interface BootstrapData {
   };
 }
 
+export interface SyncStatusDriftItem {
+  kind: string;
+  path: string;
+  detail: string;
+}
+
 export interface SyncStatusData {
   in_sync: boolean;
   pending_changes: number;
   drift_count: number;
   affected_tools: string[];
   affected_scopes: string[];
+  drift_items?: SyncStatusDriftItem[];
+  check_error?: string | null;
 }
 
 export interface RemoteSkillItem {

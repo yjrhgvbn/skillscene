@@ -2226,6 +2226,8 @@ fn playbook_11_settings_mirror_runtime_notice_and_schedule_lifecycle() {
     }
 
     let interactive_out = Command::new(bin)
+        .env_remove("CI")
+        .env_remove("SKILLSCENE_NO_UPDATE_CHECK")
         .env("SKILLSCENE_FORCE_UPDATE_NOTICE", "1")
         .args([
             "--home",
@@ -2245,8 +2247,31 @@ fn playbook_11_settings_mirror_runtime_notice_and_schedule_lifecycle() {
         "Expected runtime update notice on stderr, got: {interactive_err}"
     );
 
+    // Strictly suppressed under CI=true
+    let ci_out = Command::new(bin)
+        .env("CI", "true")
+        .env("SKILLSCENE_FORCE_UPDATE_NOTICE", "1")
+        .args([
+            "--home",
+            h.ss_home.to_str().unwrap(),
+            "--user-home",
+            h.user_home.to_str().unwrap(),
+            "--project",
+            h.project.to_str().unwrap(),
+            "settings",
+        ])
+        .output()
+        .unwrap();
+    assert!(ci_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&ci_out.stderr).contains("v9.9.9"),
+        "CI=true must silence runtime update notice"
+    );
+
     // Strictly suppressed in `--json` mode
     let json_out = Command::new(bin)
+        .env_remove("CI")
+        .env_remove("SKILLSCENE_NO_UPDATE_CHECK")
         .env("SKILLSCENE_FORCE_UPDATE_NOTICE", "1")
         .args([
             "--home",
@@ -2268,6 +2293,7 @@ fn playbook_11_settings_mirror_runtime_notice_and_schedule_lifecycle() {
 
     // Strictly suppressed when SKILLSCENE_NO_UPDATE_CHECK=1
     let optout_out = Command::new(bin)
+        .env_remove("CI")
         .env("SKILLSCENE_FORCE_UPDATE_NOTICE", "1")
         .env("SKILLSCENE_NO_UPDATE_CHECK", "1")
         .args([
