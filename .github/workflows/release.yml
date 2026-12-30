@@ -16,29 +16,29 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - name: macos-universal
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             os: macos-latest
             archive_ext: tar.gz
             bin_name: skillscene
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive_ext: tar.gz
-            bin_name: skillscene
-          - target: x86_64-unknown-linux-gnu
+          - name: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             archive_ext: tar.gz
             bin_name: skillscene
-          - target: aarch64-unknown-linux-gnu
+          - name: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             archive_ext: tar.gz
             bin_name: skillscene
-          - target: x86_64-pc-windows-msvc
+          - name: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             os: windows-latest
             archive_ext: zip
             bin_name: skillscene.exe
@@ -87,13 +87,15 @@ jobs:
           }
           "tag=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Install Rust toolchain and target
+      - name: Install Rust toolchain and target(s)
         shell: bash
         run: |
           set -euo pipefail
           rustup update stable --no-self-update
           rustup default stable
-          rustup target add "${{ matrix.target }}"
+          for TARGET in ${{ matrix.targets }}; do
+            rustup target add "$TARGET"
+          done
           rustc --version
           cargo --version
 
@@ -101,7 +103,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "${{ matrix.target }}"
+          for TARGET in ${{ matrix.targets }}; do
+            echo "::group::Building ${TARGET}"
+            cargo build --release --locked --target "$TARGET"
+            echo "::endgroup::"
+          done
 
       - name: Package Unix tar.gz archive
         if: matrix.archive_ext == 'tar.gz'
@@ -109,21 +115,24 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ steps.version_unix.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
-          ARCHIVE="skillscene-${TAG}-${TARGET}.tar.gz"
-          mkdir -p dist stage
-          cp "target/${TARGET}/release/${{ matrix.bin_name }}" stage/
-          chmod +x "stage/${{ matrix.bin_name }}"
-          cp README.md LICENSE stage/
-          tar -czf "dist/${ARCHIVE}" -C stage .
-          ls -lh "dist/${ARCHIVE}"
+          mkdir -p dist
+          for TARGET in ${{ matrix.targets }}; do
+            ARCHIVE="skillscene-${TAG}-${TARGET}.tar.gz"
+            rm -rf stage
+            mkdir -p stage
+            cp "target/${TARGET}/release/${{ matrix.bin_name }}" stage/
+            chmod +x "stage/${{ matrix.bin_name }}"
+            cp README.md LICENSE stage/
+            tar -czf "dist/${ARCHIVE}" -C stage .
+            ls -lh "dist/${ARCHIVE}"
+          done
 
       - name: Package Windows zip archive
         if: matrix.archive_ext == 'zip'
         shell: pwsh
         run: |
           $tag = "${{ steps.version_win.outputs.tag }}"
-          $target = "${{ matrix.target }}"
+          $target = "${{ matrix.targets }}"
           $archive = "skillscene-$tag-$target.zip"
           New-Item -ItemType Directory -Path dist, stage -Force | Out-Null
           Copy-Item "target\$target\release\${{ matrix.bin_name }}" stage\
@@ -134,7 +143,7 @@ jobs:
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
