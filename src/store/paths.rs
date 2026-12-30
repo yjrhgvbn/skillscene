@@ -91,6 +91,18 @@ impl SkillScenePaths {
         self.home.join(".skillscene.lock")
     }
 
+    pub fn bg_check_lock_file(&self) -> PathBuf {
+        self.home.join(".bg-check.lock")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.home.join("logs")
+    }
+
+    pub fn autoupdate_log_file(&self) -> PathBuf {
+        self.logs_dir().join("autoupdate.log")
+    }
+
     pub fn kept_copies_dir(&self) -> PathBuf {
         self.home.join("kept-copies")
     }

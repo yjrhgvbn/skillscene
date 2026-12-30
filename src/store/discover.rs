@@ -7,9 +7,10 @@ use crate::error::{AppError, Result};
 use crate::schema::{parse_skill_md_lenient, scan_skill_dir_lenient};
 use crate::store::db::StateDb;
 use crate::store::library::{
-    clone_git_source, determine_skill_id, discover_skills_in_dir, install_from_local_dir,
+    clone_git_for_skill_id, determine_skill_id, discover_skills_in_dir, install_from_local_dir,
     InstallSkillResult, LocalInstallSpec, StagingDir,
 };
+use crate::store::mirror::{github_url_candidates, resolve_github_mirror};
 use crate::store::paths::SkillScenePaths;
 
 const SKILLS_SH_BASE: &str = "https://skills.sh";
@@ -281,10 +282,21 @@ pub fn resolve_skillssh_repo_url(source: &str) -> Result<String> {
     )))
 }
 
-/// Attempts to fetch a fast `SKILL.md` preview for a remote `skills.sh` skill:
-/// 1. Probes standard GitHub raw paths in parallel (fast path when raw.githubusercontent.com is reachable).
-/// 2. Falls back to a shallow `git clone --depth 1` into a temp directory (respects Git proxy and handles arbitrary repo layouts).
+/// Attempts to fetch a fast `SKILL.md` preview for a remote `skills.sh` skill
+/// using the active environment GitHub mirror (if configured).
 pub fn fetch_skillssh_preview(source: &str, skill_id: &str) -> Result<RemoteSkillPreview> {
+    let mirror = resolve_github_mirror(None);
+    fetch_skillssh_preview_with_mirror(source, skill_id, mirror.as_deref())
+}
+
+/// Attempts to fetch a fast `SKILL.md` preview for a remote `skills.sh` skill:
+/// 1. Probes standard GitHub raw paths in parallel (honoring configured GitHub mirror with direct fallback).
+/// 2. Falls back to a sparse shallow `git clone` into a temp directory.
+pub fn fetch_skillssh_preview_with_mirror(
+    source: &str,
+    skill_id: &str,
+    mirror: Option<&str>,
+) -> Result<RemoteSkillPreview> {
     let repo_url = resolve_skillssh_repo_url(source)?;
     let owner_repo = repo_url
         .trim_start_matches("https://github.com/")
@@ -309,19 +321,25 @@ pub fn fetch_skillssh_preview(source: &str, skill_id: &str) -> Result<RemoteSkil
         candidate_paths.push(format!("{short_suffix}/SKILL.md"));
     }
 
-    // 1. Parallel raw GitHub probe (capped at 6s total wall time)
+    // 1. Parallel raw GitHub probe (trying mirror first if configured, then direct)
     let raw_hit: Option<(String, String)> = std::thread::scope(|s| {
         let handles: Vec<_> = candidate_paths
             .iter()
             .map(|rel| {
                 let raw_url =
                     format!("https://raw.githubusercontent.com/{owner_repo}/HEAD/{rel}");
+                let url_candidates = github_url_candidates(&raw_url, mirror);
                 let rel_owned = rel.clone();
                 s.spawn(move || {
-                    http_get_text(&raw_url, "6")
-                        .ok()
-                        .filter(|md| !md.trim().is_empty())
-                        .map(|md| (rel_owned, md))
+                    for candidate_url in url_candidates {
+                        if let Some(md) = http_get_text(&candidate_url, "6")
+                            .ok()
+                            .filter(|md| !md.trim().is_empty())
+                        {
+                            return Some((rel_owned, md));
+                        }
+                    }
+                    None
                 })
             })
             .collect();
@@ -351,9 +369,9 @@ pub fn fetch_skillssh_preview(source: &str, skill_id: &str) -> Result<RemoteSkil
         });
     }
 
-    // 2. Fallback: fast shallow clone via `git` (respects user's git proxy & finds nested skills)
+    // 2. Fallback: fast sparse shallow clone via `git` (respects mirror + user's git proxy)
     if let Ok(tmp_dir) = StagingDir::create_in(&std::env::temp_dir(), "skillscene-preview") {
-        if clone_git_source(&repo_url, None, tmp_dir.path()).is_ok() {
+        if clone_git_for_skill_id(&repo_url, clean_skill, mirror, tmp_dir.path()).is_ok() {
             if let Ok(canonical) = tmp_dir.path().canonicalize() {
                 if let Ok((_, discovered)) = discover_skills_in_dir(&canonical, 6) {
                     let target_lower = clean_skill.to_ascii_lowercase();
@@ -435,8 +453,11 @@ pub fn install_from_skillssh(
     }
 
     paths.ensure_layout()?;
+    let db_mirror = db.get_app_settings().ok().and_then(|s| s.github_mirror);
+    let mirror = resolve_github_mirror(db_mirror.as_deref());
     let clone_staging = StagingDir::create_in(&paths.store_dir(), "skillssh-clone")?;
-    let commit = clone_git_source(&repo_url, None, clone_staging.path())?;
+    let commit =
+        clone_git_for_skill_id(&repo_url, target_id, mirror.as_deref(), clone_staging.path())?;
     let canonical_clone = clone_staging.path().canonicalize()?;
 
     let (_, discovered) = discover_skills_in_dir(&canonical_clone, 6)?;

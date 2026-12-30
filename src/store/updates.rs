@@ -12,9 +12,12 @@ use crate::schema::{find_skill_md_file, parse_skill_md_lenient, scan_skill_dir};
 use crate::store::db::{SkillRecord, SkillUpdateStatusRecord, StateDb};
 use crate::store::hash::{hash_directory, list_relative_files, DEFAULT_HASH_EXCLUDES};
 use crate::store::library::{
-    build_body_preview, clone_git_source, copy_skill_dir_safely, index_installed_skill,
-    is_non_updatable_source, split_git_source_and_subpath, swap_dir_atomically, update_skill,
-    StagingDir, UpdateSkillResult,
+    build_body_preview, clone_git_source_with_options, copy_skill_dir_safely,
+    index_installed_skill, is_non_updatable_source, split_git_source_and_subpath,
+    swap_dir_atomically, update_skill, StagingDir, UpdateSkillResult,
+};
+use crate::store::mirror::{
+    apply_git_network_config, github_url_candidates, resolve_github_mirror,
 };
 use crate::store::paths::SkillScenePaths;
 
@@ -142,36 +145,54 @@ pub struct BatchUpdateReport {
     pub warnings: Vec<String>,
 }
 
-/// Queries the remote `HEAD` commit hash of a Git repository using `git ls-remote` (fast, zero clone).
-fn git_ls_remote_head(repo_url: &str) -> Result<String> {
-    let output = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["ls-remote", repo_url, "HEAD"])
-        .output()
-        .map_err(|e| AppError::io_msg(format!("Failed to run git ls-remote '{}': {}", repo_url, e)))?;
+/// Queries the remote `HEAD` commit hash of a Git repository using `git ls-remote`
+/// (honoring optional GitHub mirror acceleration + anti-hang timeouts + direct fallback).
+fn git_ls_remote_head(repo_url: &str, mirror: Option<&str>) -> Result<String> {
+    let candidates = github_url_candidates(repo_url, mirror);
+    let mut last_err = None;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(AppError::io_msg(format!(
-            "git ls-remote '{}' failed: {}",
-            repo_url, stderr
+    for candidate in candidates {
+        let mut cmd = Command::new("git");
+        apply_git_network_config(&mut cmd);
+        let output = match cmd.args(["ls-remote", &candidate, "HEAD"]).output() {
+            Ok(out) => out,
+            Err(e) => {
+                last_err = Some(AppError::io_msg(format!(
+                    "Failed to run git ls-remote '{}': {}",
+                    candidate, e
+                )));
+                continue;
+            }
+        };
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            last_err = Some(AppError::io_msg(format!(
+                "git ls-remote '{}' failed: {}",
+                candidate, stderr
+            )));
+            continue;
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(sha) = stdout
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(sha.to_string());
+        }
+        last_err = Some(AppError::io_msg(format!(
+            "git ls-remote '{}' returned empty HEAD",
+            candidate
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let sha = stdout
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::io_msg(format!(
-                "git ls-remote '{}' returned empty HEAD",
-                repo_url
-            ))
-        })?;
-    Ok(sha.to_string())
+    Err(last_err.unwrap_or_else(|| {
+        AppError::io_msg(format!("git ls-remote '{}' failed", repo_url))
+    }))
 }
 
 /// Checks every installed skill for upstream updates (silent wrapper).
@@ -196,6 +217,12 @@ where
     F: FnMut(UpdateProgressEvent) + Send,
 {
     let now = Utc::now().to_rfc3339();
+    let mirror = resolve_github_mirror(
+        db.get_app_settings()
+            .ok()
+            .and_then(|s| s.github_mirror)
+            .as_deref(),
+    );
     let skills = db.list_skills()?;
 
     // 1. Collect unique Git repo URLs for parallel ls-remote (deduplicating `.git` / trailing `/`)
@@ -223,6 +250,7 @@ where
     }
 
     let mut remote_heads: BTreeMap<String, std::result::Result<String, String>> = BTreeMap::new();
+    let mirror_ref = mirror.as_deref();
     std::thread::scope(|scope| {
         let cb_ref = &cb;
         let handles: Vec<_> = repo_entries
@@ -231,7 +259,7 @@ where
                 let key_ref = key.as_str();
                 let url_ref = url.as_str();
                 scope.spawn(move || {
-                    let res = git_ls_remote_head(url_ref).map_err(|e| e.to_string());
+                    let res = git_ls_remote_head(url_ref, mirror_ref).map_err(|e| e.to_string());
                     if let Ok(mut guard) = cb_ref.lock() {
                         guard.1 += 1;
                         let done = guard.1;
@@ -504,6 +532,13 @@ where
     }
 
     let now = Utc::now().to_rfc3339();
+    let mirror = resolve_github_mirror(
+        db.get_app_settings()
+            .ok()
+            .and_then(|s| s.github_mirror)
+            .as_deref(),
+    );
+    let mirror_ref = mirror.as_deref();
     let cb = Mutex::new((on_progress, 0usize));
 
     // 1. Parallel `git ls-remote` pre-check so up-to-date repositories are never cloned!
@@ -529,7 +564,7 @@ where
                     let key_ref = key.as_str();
                     let url_ref = url.as_str();
                     scope.spawn(move || {
-                        let res = git_ls_remote_head(url_ref).map_err(|e| e.to_string());
+                        let res = git_ls_remote_head(url_ref, mirror_ref).map_err(|e| e.to_string());
                         if let Ok(mut guard) = cb_ref.lock() {
                             guard.1 += 1;
                             let done = guard.1;
@@ -613,16 +648,30 @@ where
             }
         };
 
-        let new_commit = match clone_git_source(&repo_url, None, clone_dir.path()) {
-            Ok(c) => c,
-            Err(err) => {
-                for (rec, _) in group {
-                    failed.push(UpdateFailure {
-                        skill_id: rec.id,
-                        error: err.to_string(),
-                    });
+        let new_commit = {
+            let all_have_subpath = group.iter().all(|(_, sp)| sp.is_some());
+            let sparse: Vec<&str> = if all_have_subpath {
+                group.iter().filter_map(|(_, sp)| sp.as_deref()).collect()
+            } else {
+                Vec::new()
+            };
+            match clone_git_source_with_options(
+                &repo_url,
+                None,
+                &sparse,
+                mirror_ref,
+                clone_dir.path(),
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    for (rec, _) in group {
+                        failed.push(UpdateFailure {
+                            skill_id: rec.id,
+                            error: err.to_string(),
+                        });
+                    }
+                    continue;
                 }
-                continue;
             }
         };
 

@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod inspect;
+pub mod schedule;
 pub mod upgrade;
 
 use std::ffi::OsString;
@@ -157,8 +158,16 @@ pub enum Commands {
     /// Check for and install the latest SkillScene CLI release from GitHub Releases
     #[command(alias = "self-update")]
     Upgrade(UpgradeArgs),
-    /// View or update persistent preferences (`auto_sync`, `auto_check_updates`, `auto_update`)
+    /// View or update persistent preferences (`auto_sync`, `update_interval_hours`, `github_mirror`, etc.)
     Settings(SettingsArgs),
+    /// Configure OS-level periodic background skill & version auto-updates (launchd / systemd / cron / schtasks)
+    Schedule {
+        #[command(subcommand)]
+        command: ScheduleCommand,
+    },
+    /// Internal detached background update checker (invoked automatically when update interval elapses)
+    #[command(name = "__bg-check", hide = true)]
+    BgCheck,
 }
 
 #[derive(Debug, Subcommand)]
@@ -656,12 +665,41 @@ pub struct SettingsArgs {
     /// Enable or disable automatic sync after CLI and Web UI changes (`true` or `false`)
     #[arg(long = "auto-sync")]
     pub auto_sync: Option<bool>,
-    /// Enable or disable automatic startup update checks (`true` or `false`)
+    /// Enable or disable automatic periodic update checks (`true` or `false`)
     #[arg(long = "auto-check-updates")]
     pub auto_check_updates: Option<bool>,
     /// Enable or disable automatic applying of detected skill updates (`true` or `false`)
     #[arg(long = "auto-update")]
     pub auto_update: Option<bool>,
+    /// Periodic update check/auto-update interval in hours (`1..=720`, default 24)
+    #[arg(long = "update-interval-hours")]
+    pub update_interval_hours: Option<u32>,
+    /// GitHub download acceleration mirror prefix(es), comma-separated (e.g. `https://gh-proxy.com/`, or `off` for direct)
+    #[arg(long = "github-mirror")]
+    pub github_mirror: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ScheduleCommand {
+    /// Show OS background auto-update schedule status and recent log entries
+    Status,
+    /// Enable (or update) OS-level periodic background auto-updates
+    Enable {
+        /// Interval in hours (1..=720; defaults to configured `update_interval_hours`)
+        #[arg(long = "every")]
+        every: Option<u32>,
+        /// Allow deleting local skill files removed upstream during scheduled updates
+        #[arg(long = "allow-removals")]
+        allow_removals: bool,
+    },
+    /// Disable and remove the OS-level periodic background auto-update schedule
+    Disable,
+    /// Execute one scheduled update cycle immediately (checks CLI version, updates skills, auto-syncs, logs result)
+    RunNow {
+        /// Allow deleting local skill files removed upstream
+        #[arg(long = "allow-removals")]
+        allow_removals: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1085,6 +1123,34 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
     let json = cli.json;
     let ctx = build_context(&cli)?;
 
+    let run_runtime_hook = matches!(
+        cli.command.as_ref(),
+        Some(
+            Commands::Init(_)
+                | Commands::Lib { .. }
+                | Commands::Scene { .. }
+                | Commands::Project { .. }
+                | Commands::Compile(_)
+                | Commands::Clean(_)
+                | Commands::Find(_)
+                | Commands::Load(_)
+                | Commands::Status(_)
+                | Commands::Doctor
+                | Commands::Audit(_)
+                | Commands::Snapshots(_)
+                | Commands::Undo(_)
+                | Commands::Bridge { .. }
+                | Commands::Tools { .. }
+                | Commands::Settings(_)
+        )
+    );
+    let include_skill_notice = !matches!(
+        cli.command.as_ref(),
+        Some(Commands::Lib {
+            command: LibCommand::Update { .. } | LibCommand::CheckUpdates
+        })
+    );
+
     let out = match cli.command {
         None => {
             let info = serde_json::json!({
@@ -1118,7 +1184,13 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
         Some(Commands::Ui(args)) => commands::handle_ui(&ctx, args)?,
         Some(Commands::Upgrade(args)) => upgrade::handle_upgrade(&ctx, args)?,
         Some(Commands::Settings(args)) => commands::handle_settings(&ctx, args)?,
+        Some(Commands::Schedule { command }) => schedule::handle_schedule(&ctx, command)?,
+        Some(Commands::BgCheck) => schedule::handle_bg_check(&ctx)?,
     };
+
+    if run_runtime_hook {
+        schedule::maybe_run_runtime_update_hook(&ctx, include_skill_notice);
+    }
 
     Ok((json, out))
 }

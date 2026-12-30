@@ -4,13 +4,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cli::{CliContext, CommandOutput, UpgradeArgs};
 use crate::error::{AppError, ErrorCode, Result};
 use crate::schema::GlobalConfig;
-use crate::store::StateDb;
+use crate::store::{
+    github_url_candidates, is_interval_elapsed, resolve_github_mirror, StateDb,
+};
 
 pub const DEFAULT_RELEASE_REPO: &str = "yjrhgvbn/skillscene";
 const CURL_CONNECT_TIMEOUT_SECS: &str = "10";
@@ -44,6 +47,22 @@ impl Default for UpgradeEndpoints {
     fn default() -> Self {
         Self::github(DEFAULT_RELEASE_REPO)
     }
+}
+
+/// Cached or live status of whether a newer SkillScene CLI version is available on GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliUpdateStatus {
+    pub current_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    pub from_cache: bool,
 }
 
 /// Structured output returned by `skillscene upgrade` / `skillscene self-update`.
@@ -389,6 +408,19 @@ fn curl_download_file(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn curl_download_with_mirror(url: &str, mirror: Option<&str>, dest: &Path) -> Result<()> {
+    let candidates = github_url_candidates(url, mirror);
+    let mut last_err = None;
+    for candidate in candidates {
+        let _ = fs::remove_file(dest);
+        match curl_download_file(&candidate, dest) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AppError::io_msg(format!("Failed to download '{url}'"))))
+}
+
 fn curl_resolve_redirect_url(url: &str) -> Result<String> {
     let ua = user_agent();
     let output = Command::new("curl")
@@ -432,9 +464,25 @@ pub(crate) fn extract_tag_from_release_url(url: &str) -> Option<String> {
     normalize_release_tag(tag).ok()
 }
 
-/// Resolves the latest release tag via GitHub Releases API, falling back to the HTML redirect URL
-/// so unauthenticated GitHub API rate limits never block upgrades.
-fn resolve_latest_release(endpoints: &UpgradeEndpoints) -> Result<(String, String)> {
+/// Resolves the latest release tag via GitHub Releases API or redirect URL,
+/// honoring optional GitHub mirror acceleration with automatic direct fallback.
+fn resolve_latest_release(
+    endpoints: &UpgradeEndpoints,
+    mirror: Option<&str>,
+) -> Result<(String, String)> {
+    // When a GitHub mirror is configured, try `/releases/latest` redirect via mirror first
+    // (mirrors typically proxy github.com without API rate limits).
+    if mirror.is_some() {
+        for candidate in github_url_candidates(&endpoints.web_latest_url, mirror) {
+            if let Ok(final_url) = curl_resolve_redirect_url(&candidate) {
+                if let Some(tag) = extract_tag_from_release_url(&final_url) {
+                    let release_url = format!("{}/{tag}", endpoints.release_page_base_url);
+                    return Ok((tag, release_url));
+                }
+            }
+        }
+    }
+
     let mut api_err = None;
     match curl_get_text(
         &endpoints.api_latest_url,
@@ -465,17 +513,81 @@ fn resolve_latest_release(endpoints: &UpgradeEndpoints) -> Result<(String, Strin
         }
     }
 
-    let detail = api_err
-        .map(|e| format!(" ({e})"))
-        .unwrap_or_default();
+    let detail = api_err.map(|e| format!(" ({e})")).unwrap_or_default();
     Err(AppError::with_hint(
         ErrorCode::E_IO,
         format!(
             "Failed to determine the latest SkillScene release from '{}'{}",
             endpoints.repo, detail
         ),
-        "Check network connectivity or specify a version explicitly with `skillscene upgrade --version v0.1.0`.",
+        "Check network connectivity, configure a mirror via `skillscene settings --github-mirror <url>`, or pass `--version <tag>`.",
     ))
+}
+
+/// Reads the cached SkillScene CLI update status from SQLite with zero network I/O.
+pub fn get_cached_cli_update_status(db: &StateDb, current_version: &str) -> CliUpdateStatus {
+    let current_clean = strip_v_prefix(current_version).to_string();
+    let settings = db.get_app_settings().unwrap_or_default();
+    let latest_version = settings
+        .cli_latest_version
+        .as_deref()
+        .map(strip_v_prefix)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let update_available = latest_version
+        .as_deref()
+        .is_some_and(|latest| compare_versions(latest, &current_clean) == Ordering::Greater);
+    let latest_tag = latest_version.as_ref().map(|v| format!("v{v}"));
+
+    CliUpdateStatus {
+        current_version: current_clean,
+        latest_version,
+        latest_tag,
+        release_url: settings.cli_latest_url,
+        update_available,
+        checked_at: settings.cli_update_checked_at,
+        from_cache: true,
+    }
+}
+
+/// Checks whether a newer SkillScene CLI version exists on GitHub Releases, respecting the
+/// configured `update_interval_hours` cache unless `force == true`.
+pub fn check_cli_update_cached(
+    db: &StateDb,
+    current_version: &str,
+    endpoints: &UpgradeEndpoints,
+    force: bool,
+) -> Result<CliUpdateStatus> {
+    let settings = db.get_app_settings()?;
+    let cached = get_cached_cli_update_status(db, current_version);
+    if !force
+        && cached.latest_version.is_some()
+        && !is_interval_elapsed(
+            cached.checked_at.as_deref(),
+            settings.update_interval_hours,
+            Utc::now(),
+        )
+    {
+        return Ok(cached);
+    }
+
+    let mirror = resolve_github_mirror(settings.github_mirror.as_deref());
+    let (latest_tag, release_url) = resolve_latest_release(endpoints, mirror.as_deref())?;
+    let latest_version = strip_v_prefix(&latest_tag).to_string();
+    let current_clean = strip_v_prefix(current_version).to_string();
+    let now = Utc::now().to_rfc3339();
+    let _ = db.save_cli_update_cache(&latest_version, &release_url, &now);
+
+    let update_available = compare_versions(&latest_version, &current_clean) == Ordering::Greater;
+    Ok(CliUpdateStatus {
+        current_version: current_clean,
+        latest_version: Some(latest_version),
+        latest_tag: Some(latest_tag),
+        release_url: Some(release_url),
+        update_available,
+        checked_at: Some(now),
+        from_cache: false,
+    })
 }
 
 fn extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<()> {
@@ -578,6 +690,15 @@ pub fn execute_upgrade(
 ) -> Result<(UpgradeReport, Vec<String>, Vec<String>)> {
     let current_clean = strip_v_prefix(current_version).to_string();
     let explicit_version = args.version.is_some();
+    let db_mirror = if ctx.paths.state_db().is_file() {
+        StateDb::open(&ctx.paths.state_db())
+            .ok()
+            .and_then(|db| db.get_app_settings().ok())
+            .and_then(|s| s.github_mirror)
+    } else {
+        None
+    };
+    let mirror = resolve_github_mirror(db_mirror.as_deref());
 
     let (target_tag, release_url) = match &args.version {
         Some(raw) => {
@@ -585,9 +706,14 @@ pub fn execute_upgrade(
             let url = format!("{}/{tag}", endpoints.release_page_base_url);
             (tag, url)
         }
-        None => resolve_latest_release(endpoints)?,
+        None => resolve_latest_release(endpoints, mirror.as_deref())?,
     };
     let target_version = strip_v_prefix(&target_tag).to_string();
+    if !explicit_version && ctx.paths.state_db().is_file() {
+        if let Ok(db) = StateDb::open(&ctx.paths.state_db()) {
+            let _ = db.save_cli_update_cache(&target_version, &release_url, &Utc::now().to_rfc3339());
+        }
+    }
     let cmp = compare_versions(&target_version, &current_clean);
     let update_available = cmp == Ordering::Greater;
 
@@ -681,8 +807,8 @@ pub fn execute_upgrade(
 
     let archive_path = tmp.path().join(&archive_name);
     let checksums_path = tmp.path().join("checksums.txt");
-    curl_download_file(&archive_url, &archive_path)?;
-    curl_download_file(&checksums_url, &checksums_path)?;
+    curl_download_with_mirror(&archive_url, mirror.as_deref(), &archive_path)?;
+    curl_download_with_mirror(&checksums_url, mirror.as_deref(), &checksums_path)?;
 
     let checksums_text = fs::read_to_string(&checksums_path)?;
     let expected_sha = parse_checksum_for_asset(&checksums_text, &archive_name)?;
@@ -1192,5 +1318,77 @@ printf '%s\n' "$ARGS" > "$HOME_DIR/bin/.upgrade-invoked-args"
 
         assert!(Cli::try_parse_from(["skillscene", "lib", "trust", "my-skill"]).is_err());
         assert!(Cli::try_parse_from(["skillscene", "lib", "untrust", "my-skill"]).is_err());
+    }
+
+    #[test]
+    fn check_cli_update_cached_uses_ttl_cache_and_force_refreshes_against_mock_server() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        use tiny_http::{Header, Response, Server};
+
+        let tmp = TempDir::new().unwrap();
+        let paths = crate::store::SkillScenePaths::from_home(tmp.path().join("ss"));
+        paths.ensure_layout().unwrap();
+        let db = StateDb::open(&paths.state_db()).unwrap();
+
+        let server = Arc::new(Server::http(("127.0.0.1", 0)).unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let base_srv = base.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_ref = Arc::clone(&server);
+        let hits_ref = Arc::clone(&hits);
+        let stop_ref = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_ref.load(AtomicOrdering::Relaxed) {
+                match srv_ref.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(Some(req)) => {
+                        hits_ref.fetch_add(1, AtomicOrdering::SeqCst);
+                        let body = format!(
+                            r#"{{"tag_name":"v0.9.0","html_url":"{base_srv}/releases/tag/v0.9.0"}}"#
+                        );
+                        let mut resp = Response::from_string(body);
+                        resp.add_header(
+                            Header::from_bytes("Content-Type", "application/json").unwrap(),
+                        );
+                        let _ = req.respond(resp);
+                    }
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let endpoints = UpgradeEndpoints {
+            repo: "test/skillscene".to_string(),
+            api_latest_url: format!("{base}/api/latest"),
+            web_latest_url: format!("{base}/releases/latest"),
+            download_base_url: format!("{base}/download"),
+            release_page_base_url: format!("{base}/releases/tag"),
+        };
+
+        // 1. Cold check hits server once and persists cache
+        let first = check_cli_update_cached(&db, "0.3.0", &endpoints, false).unwrap();
+        assert!(!first.from_cache);
+        assert!(first.update_available);
+        assert_eq!(first.latest_version.as_deref(), Some("0.9.0"));
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Subsequent check within interval returns cached result with ZERO extra HTTP hits
+        let second = check_cli_update_cached(&db, "0.3.0", &endpoints, false).unwrap();
+        assert!(second.from_cache);
+        assert!(second.update_available);
+        assert_eq!(second.latest_version.as_deref(), Some("0.9.0"));
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+
+        // 3. Forced check refreshes live from server
+        let forced = check_cli_update_cached(&db, "0.3.0", &endpoints, true).unwrap();
+        assert!(!forced.from_cache);
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+
+        stop.store(true, AtomicOrdering::SeqCst);
+        let _ = handle.join();
     }
 }

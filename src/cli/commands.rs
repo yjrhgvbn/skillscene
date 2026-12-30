@@ -33,9 +33,9 @@ use crate::store::{
     fetch_skillssh_popular, get_skill_note, get_snapshot, hash_directory, inspect_source,
     install_bundled_skill, install_from_skillssh, is_git_source, latest_snapshot, list_skills,
     list_snapshots, remove_skill, scan_tools, search_skillssh, set_skill_note,
-    tool_roots_for_home, update_skill, AddSkillOptions, BatchAddOptions, BridgeStatus,
-    CreateManualSkillInput, CreateSnapshotRequest, KeptCopyRef, ListSkillsFilter, ProcessLock,
-    SnapshotRecord, StateDb, UpdateProgressEvent,
+    tool_roots_for_home, update_skill, validate_github_mirror, validate_update_interval_hours,
+    AddSkillOptions, BatchAddOptions, BridgeStatus, CreateManualSkillInput, CreateSnapshotRequest,
+    KeptCopyRef, ListSkillsFilter, ProcessLock, SnapshotRecord, StateDb, UpdateProgressEvent,
 };
 
 /// Canonical ID of the bundled management skill deployed by `skillscene init` / `bridge install`.
@@ -1650,7 +1650,7 @@ fn maybe_auto_sync_cli(ctx: &CliContext, requested_scope: CompileScope) -> AutoS
 
 /// Attaches CLI auto-sync execution & reporting onto a mutating `CommandOutput`.
 /// Caller MUST release any exclusive `ProcessLock` before invoking this helper.
-fn apply_cli_auto_sync(
+pub(crate) fn apply_cli_auto_sync(
     ctx: &CliContext,
     scope: CompileScope,
     mut out: CommandOutput,
@@ -4963,7 +4963,9 @@ pub fn handle_tools(ctx: &CliContext, cmd: ToolsCommand) -> Result<CommandOutput
 pub fn handle_settings(ctx: &CliContext, args: SettingsArgs) -> Result<CommandOutput> {
     let mutating = args.auto_sync.is_some()
         || args.auto_check_updates.is_some()
-        || args.auto_update.is_some();
+        || args.auto_update.is_some()
+        || args.update_interval_hours.is_some()
+        || args.github_mirror.is_some();
     let _lock = if mutating {
         Some(acquire_write_lock(ctx)?)
     } else {
@@ -4980,15 +4982,23 @@ pub fn handle_settings(ctx: &CliContext, args: SettingsArgs) -> Result<CommandOu
     if let Some(v) = args.auto_update {
         settings.auto_update = v;
     }
+    if let Some(hours) = args.update_interval_hours {
+        settings.update_interval_hours = validate_update_interval_hours(hours)?;
+    }
+    if let Some(ref raw_mirror) = args.github_mirror {
+        settings.github_mirror = validate_github_mirror(raw_mirror)?;
+    }
     if mutating {
         db.save_app_settings(&settings)?;
     }
 
     let human = format!(
-        "SkillScene settings:\n  auto_sync:          {}\n  auto_check_updates: {}\n  auto_update:        {}\n  ui_lang:            {}\n  meta_skill_lang:    {}\n  theme:              {}",
+        "SkillScene settings:\n  auto_sync:             {}\n  auto_check_updates:    {}\n  auto_update:           {}\n  update_interval_hours: {}h\n  github_mirror:         {}\n  ui_lang:               {}\n  meta_skill_lang:       {}\n  theme:                 {}",
         settings.auto_sync,
         settings.auto_check_updates,
         settings.auto_update,
+        settings.update_interval_hours,
+        settings.github_mirror.as_deref().unwrap_or("(direct)"),
         settings.ui_lang,
         settings.meta_skill_lang,
         settings.theme

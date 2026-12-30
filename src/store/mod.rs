@@ -3,6 +3,7 @@ pub mod discover;
 pub mod hash;
 pub mod library;
 pub mod lock;
+pub mod mirror;
 pub mod paths;
 pub mod snapshot;
 pub mod updates;
@@ -12,9 +13,9 @@ pub use db::{
     SnapshotRow, StateDb, Tier2LoadStat,
 };
 pub use discover::{
-    fetch_skillssh_popular, fetch_skillssh_preview, install_from_skillssh,
-    resolve_skillssh_repo_url, search_skillssh, RemoteSkillItem, RemoteSkillPreview,
-    RemoteSkillsPage,
+    fetch_skillssh_popular, fetch_skillssh_preview, fetch_skillssh_preview_with_mirror,
+    install_from_skillssh, resolve_skillssh_repo_url, search_skillssh, RemoteSkillItem,
+    RemoteSkillPreview, RemoteSkillsPage,
 };
 pub use hash::{
     generate_csrf_token, hash_bytes, hash_directory, hash_directory_with_excludes,
@@ -30,6 +31,12 @@ pub use library::{
     UpdateSkillResult,
 };
 pub use lock::ProcessLock;
+pub use mirror::{
+    apply_git_network_config, github_url_candidates, is_interval_elapsed,
+    is_mirrorable_github_url, resolve_github_mirror, validate_github_mirror,
+    validate_update_interval_hours, DEFAULT_UPDATE_INTERVAL_HOURS, ENV_GITHUB_MIRROR,
+    MAX_UPDATE_INTERVAL_HOURS, MIN_UPDATE_INTERVAL_HOURS,
+};
 pub use paths::{
     default_tool_roots_for_home, resolve_user_home, system_tool_roots, tool_roots_for_home,
     BridgeStatus, SkillScenePaths, ToolRoot, ENV_SKILLSCENE_HOME,

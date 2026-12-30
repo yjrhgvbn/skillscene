@@ -16,6 +16,9 @@ use crate::schema::{
 use crate::search::preprocess_search_tokens;
 use crate::store::db::{SkillRecord, StateDb};
 use crate::store::hash::{hash_directory, list_relative_files, to_posix_rel_path, DEFAULT_HASH_EXCLUDES};
+use crate::store::mirror::{
+    apply_git_network_config, github_url_candidates, resolve_github_mirror,
+};
 use crate::store::paths::{resolve_user_home, SkillScenePaths, ToolRoot};
 
 const INSPECT_MAX_DEPTH: usize = 5;
@@ -876,32 +879,91 @@ pub(crate) fn split_git_source_and_subpath(source: &str, explicit_subpath: Optio
     Ok((url, subpath))
 }
 
-pub(crate) fn clone_git_source(
-    url: &str,
+fn read_configured_mirror(db: &StateDb) -> Option<String> {
+    let db_mirror = db.get_app_settings().ok().and_then(|s| s.github_mirror);
+    resolve_github_mirror(db_mirror.as_deref())
+}
+
+fn clone_single_candidate(
+    candidate_url: &str,
     git_ref: Option<&str>,
+    sparse_subpaths: &[&str],
     dest: &Path,
 ) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("clone");
-    if git_ref.is_none() {
-        cmd.arg("--depth").arg("1");
-    }
-    cmd.arg(url).arg(dest);
+    let is_local_file = candidate_url.starts_with("file://");
+    let clean_subpaths: Vec<&str> = sparse_subpaths
+        .iter()
+        .map(|s| s.trim().trim_matches('/'))
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
 
-    let output = cmd.output().map_err(|e| {
-        AppError::io_msg(format!("Failed to execute git clone for '{}': {}", url, e))
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::io_msg(format!(
-            "git clone '{}' failed: {}",
-            url,
-            stderr.trim()
-        )));
+    // Fast path: partial clone + sparse checkout when cloning specific subdirectories from remote repos.
+    let mut cloned = false;
+    if git_ref.is_none() && !clean_subpaths.is_empty() && !is_local_file {
+        let mut sparse_cmd = Command::new("git");
+        apply_git_network_config(&mut sparse_cmd);
+        sparse_cmd
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "--single-branch",
+                "--filter=blob:none",
+                "--sparse",
+                candidate_url,
+            ])
+            .arg(dest);
+        if let Ok(out) = sparse_cmd.output() {
+            if out.status.success() {
+                let mut set_cmd = Command::new("git");
+                apply_git_network_config(&mut set_cmd);
+                set_cmd
+                    .arg("-C")
+                    .arg(dest)
+                    .args(["sparse-checkout", "set", "--cone"])
+                    .args(&clean_subpaths);
+                if let Ok(set_out) = set_cmd.output() {
+                    if set_out.status.success() {
+                        cloned = true;
+                    }
+                }
+            }
+        }
+        if !cloned && dest.exists() {
+            let _ = fs::remove_dir_all(dest);
+            let _ = fs::create_dir_all(dest);
+        }
+    }
+
+    if !cloned {
+        let mut cmd = Command::new("git");
+        apply_git_network_config(&mut cmd);
+        cmd.arg("clone");
+        if git_ref.is_none() {
+            cmd.args(["--depth", "1", "--single-branch"]);
+        }
+        cmd.arg(candidate_url).arg(dest);
+
+        let output = cmd.output().map_err(|e| {
+            AppError::io_msg(format!(
+                "Failed to execute git clone for '{}': {}",
+                candidate_url, e
+            ))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AppError::io_msg(format!(
+                "git clone '{}' failed: {}",
+                candidate_url,
+                stderr.trim()
+            )));
+        }
     }
 
     if let Some(r) = git_ref {
-        let co = Command::new("git")
+        let mut co_cmd = Command::new("git");
+        apply_git_network_config(&mut co_cmd);
+        let co = co_cmd
             .arg("-C")
             .arg(dest)
             .arg("checkout")
@@ -933,6 +995,182 @@ pub(crate) fn clone_git_source(
         )));
     }
     Ok(String::from_utf8_lossy(&rev.stdout).trim().to_string())
+}
+
+/// Clones a Git source using optional GitHub mirror acceleration (with automatic direct fallback),
+/// anti-hang network timeouts, and partial sparse checkout when `sparse_subpaths` are supplied.
+pub(crate) fn clone_git_source_with_options(
+    url: &str,
+    git_ref: Option<&str>,
+    sparse_subpaths: &[&str],
+    mirror: Option<&str>,
+    dest: &Path,
+) -> Result<String> {
+    let candidates = github_url_candidates(url, mirror);
+    let mut last_err = None;
+
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if idx > 0 && dest.exists() {
+            let _ = fs::remove_dir_all(dest);
+            let _ = fs::create_dir_all(dest);
+        }
+        match clone_single_candidate(candidate, git_ref, sparse_subpaths, dest) {
+            Ok(commit) => return Ok(commit),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| AppError::io_msg(format!("git clone '{}' failed", url))))
+}
+
+/// Fast partial-clone path for `skills.sh` installs where the exact subdirectory is unknown upfront:
+/// fetches only tree metadata (`--filter=blob:none --no-checkout`), locates candidate `SKILL.md`
+/// directories matching `target_id`, and checks out only those directories before falling back to
+/// a standard shallow clone if needed.
+pub(crate) fn clone_git_for_skill_id(
+    url: &str,
+    target_id: &str,
+    mirror: Option<&str>,
+    dest: &Path,
+) -> Result<String> {
+    if !url.starts_with("file://") {
+        let target_lower = target_id.trim().to_ascii_lowercase();
+        for candidate in github_url_candidates(url, mirror) {
+            if dest.exists() {
+                let _ = fs::remove_dir_all(dest);
+                let _ = fs::create_dir_all(dest);
+            }
+            let mut probe = Command::new("git");
+            apply_git_network_config(&mut probe);
+            probe
+                .args([
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--single-branch",
+                    "--filter=blob:none",
+                    "--no-checkout",
+                    &candidate,
+                ])
+                .arg(dest);
+            let ok = probe.output().map(|o| o.status.success()).unwrap_or(false);
+            if !ok {
+                continue;
+            }
+            let tree = Command::new("git")
+                .arg("-C")
+                .arg(dest)
+                .args(["ls-tree", "-r", "--name-only", "HEAD"])
+                .output();
+            let Ok(tree_out) = tree else { continue };
+            if !tree_out.status.success() {
+                continue;
+            }
+
+            let mut skill_dirs = Vec::new();
+            for line in String::from_utf8_lossy(&tree_out.stdout).lines() {
+                let trimmed = line.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if lower == "skill.md" {
+                    skill_dirs.push(".".to_string());
+                } else if lower.ends_with("/skill.md") {
+                    if let Some((parent, _)) = trimmed.rsplit_once('/') {
+                        if !parent.is_empty() {
+                            skill_dirs.push(parent.to_string());
+                        }
+                    }
+                }
+            }
+
+            let mut matched: Vec<String> = skill_dirs
+                .iter()
+                .filter(|dir| {
+                    let dl = dir.to_ascii_lowercase();
+                    let leaf = dl.rsplit('/').next().unwrap_or(&dl);
+                    leaf == target_lower
+                        || dl.ends_with(&format!("/{target_lower}"))
+                        || target_lower.ends_with(&format!("-{leaf}"))
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() && skill_dirs.len() == 1 {
+                matched.push(skill_dirs[0].clone());
+            }
+
+            // If a root-level SKILL.md matched or we have <= 5 concrete subdirectories, check out selectively.
+            let has_root = matched.iter().any(|d| d == ".");
+            let subdirs: Vec<&str> = matched
+                .iter()
+                .filter(|d| d.as_str() != ".")
+                .map(String::as_str)
+                .collect();
+
+            if !has_root && !subdirs.is_empty() && subdirs.len() <= 5 {
+                let mut init_cmd = Command::new("git");
+                apply_git_network_config(&mut init_cmd);
+                let init_ok = init_cmd
+                    .arg("-C")
+                    .arg(dest)
+                    .args(["sparse-checkout", "init", "--cone"])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if init_ok {
+                    let mut set_cmd = Command::new("git");
+                    apply_git_network_config(&mut set_cmd);
+                    let set_ok = set_cmd
+                        .arg("-C")
+                        .arg(dest)
+                        .args(["sparse-checkout", "set"])
+                        .args(&subdirs)
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if set_ok {
+                        let mut co_cmd = Command::new("git");
+                        apply_git_network_config(&mut co_cmd);
+                        let co_ok = co_cmd
+                            .arg("-C")
+                            .arg(dest)
+                            .args(["checkout", "HEAD"])
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false);
+                        if co_ok {
+                            if let Ok(rev) = Command::new("git")
+                                .arg("-C")
+                                .arg(dest)
+                                .args(["rev-parse", "HEAD"])
+                                .output()
+                            {
+                                if rev.status.success() {
+                                    return Ok(
+                                        String::from_utf8_lossy(&rev.stdout).trim().to_string()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if dest.exists() {
+            let _ = fs::remove_dir_all(dest);
+            let _ = fs::create_dir_all(dest);
+        }
+    }
+
+    clone_git_source_with_options(url, None, &[], mirror, dest)
+}
+
+#[allow(dead_code)]
+pub(crate) fn clone_git_source(
+    url: &str,
+    git_ref: Option<&str>,
+    dest: &Path,
+) -> Result<String> {
+    let mirror = resolve_github_mirror(None);
+    clone_git_source_with_options(url, git_ref, &[], mirror.as_deref(), dest)
 }
 
 /// Expands a leading `~` or `~/` (or `~\` on Windows) against `user_home`.
@@ -1139,7 +1377,15 @@ pub fn inspect_source(
         paths.ensure_layout()?;
         let (url, eff_subpath) = split_git_source_and_subpath(trimmed_source, subpath)?;
         let staging = StagingDir::create_in(&paths.store_dir(), "inspect-git")?;
-        let _commit = clone_git_source(&url, git_ref, staging.path())?;
+        let mirror = read_configured_mirror(db);
+        let sparse: Vec<&str> = eff_subpath.as_deref().into_iter().collect();
+        let _commit = clone_git_source_with_options(
+            &url,
+            git_ref,
+            &sparse,
+            mirror.as_deref(),
+            staging.path(),
+        )?;
         let canonical_clone = staging.path().canonicalize()?;
         let target_dir = if let Some(ref sp) = eff_subpath {
             let (_, resolved) = resolve_safe_subpath(&canonical_clone, sp)?;
@@ -1279,7 +1525,31 @@ pub fn add_skills_batch(
             let (url, eff_base_subpath) =
                 split_git_source_and_subpath(&trimmed_source, opts.base_subpath.as_deref())?;
             let staging = StagingDir::create_in(&paths.store_dir(), "batch-git")?;
-            let commit = clone_git_source(&url, opts.git_ref.as_deref(), staging.path())?;
+            let mirror = read_configured_mirror(db);
+            let sparse_owned: Vec<String> = if !opts.subpaths.is_empty() {
+                opts.subpaths
+                    .iter()
+                    .filter(|s| s.trim() != "." && !s.trim().is_empty())
+                    .map(|s| match &eff_base_subpath {
+                        Some(base) => format!("{}/{}", base.trim_matches('/'), s.trim_matches('/')),
+                        None => s.trim_matches('/').to_string(),
+                    })
+                    .collect()
+            } else {
+                eff_base_subpath.iter().cloned().collect()
+            };
+            let sparse_refs: Vec<&str> = if opts.subpaths.iter().any(|s| s.trim() == ".") {
+                eff_base_subpath.as_deref().into_iter().collect()
+            } else {
+                sparse_owned.iter().map(String::as_str).collect()
+            };
+            let commit = clone_git_source_with_options(
+                &url,
+                opts.git_ref.as_deref(),
+                &sparse_refs,
+                mirror.as_deref(),
+                staging.path(),
+            )?;
             let canonical_clone = staging.path().canonicalize()?;
             let base_dir = if let Some(ref sp) = eff_base_subpath {
                 let (_, resolved) = resolve_safe_subpath(&canonical_clone, sp)?;
@@ -1526,7 +1796,15 @@ pub fn add_skill(
     if is_git_source(&opts.source) {
         let (url, subpath) = split_git_source_and_subpath(&opts.source, opts.subpath.as_deref())?;
         let git_staging = StagingDir::create_in(&paths.store_dir(), "git-clone")?;
-        let commit = clone_git_source(&url, opts.git_ref.as_deref(), git_staging.path())?;
+        let mirror = read_configured_mirror(db);
+        let sparse: Vec<&str> = subpath.as_deref().into_iter().collect();
+        let commit = clone_git_source_with_options(
+            &url,
+            opts.git_ref.as_deref(),
+            &sparse,
+            mirror.as_deref(),
+            git_staging.path(),
+        )?;
 
         let skill_src = match &subpath {
             Some(sp) => git_staging.path().join(sp),
@@ -1969,7 +2247,15 @@ pub fn update_skill(
     let (copy_report, new_commit) = if existing.source_type == "git" {
         let (url, subpath) = split_git_source_and_subpath(&existing.source_uri, None)?;
         let clone_dir = StagingDir::create_in(&paths.store_dir(), "update-git")?;
-        let commit = clone_git_source(&url, None, clone_dir.path())?;
+        let mirror = read_configured_mirror(db);
+        let sparse: Vec<&str> = subpath.as_deref().into_iter().collect();
+        let commit = clone_git_source_with_options(
+            &url,
+            None,
+            &sparse,
+            mirror.as_deref(),
+            clone_dir.path(),
+        )?;
         let src_dir = match &subpath {
             Some(sp) => clone_dir.path().join(sp),
             None => clone_dir.path().to_path_buf(),

@@ -25,9 +25,16 @@ use crate::cli::commands::{
 use crate::cli::inspect::{
     compute_health_bundle, AuditReport, DoctorReport, HostBudgetSummary, StatusReport,
 };
+use crate::cli::schedule::{
+    disable_schedule, enable_schedule, get_schedule_status, run_background_update_cycle,
+};
+use crate::cli::upgrade::{
+    check_cli_update_cached, detect_release_target, execute_upgrade, get_cached_cli_update_status,
+    UpgradeEndpoints,
+};
 use crate::cli::{
     CleanArgs, CliContext, CommandOutput, CompileArgs, DemoteTierArg, LibCommand, PromoteTierArg,
-    ScopeArg, SingleScopeArg,
+    ScopeArg, SingleScopeArg, UpgradeArgs,
 };
 use crate::compiler::planner::CompileScope;
 use crate::compiler::{compile, preview_scene, CompileOptions, ScenePreview, ScenePreviewRequest};
@@ -41,11 +48,12 @@ use crate::schema::{
 use crate::search::{find, load, sync_index};
 use crate::store::{
     add_skills_batch, adopt_skill, apply_skill_updates_batch, check_all_skill_updates,
-    create_manual_skill, edit_skill_content, fetch_skillssh_popular, fetch_skillssh_preview,
-    generate_csrf_token, inspect_source, install_from_skillssh, list_skills, list_snapshots,
-    scan_tools, search_skillssh, set_skill_note, tool_roots_for_home, AppSettings,
-    BatchAddOptions, CreateManualSkillInput, ListSkillsFilter, ProcessLock, RemoteSkillPreview,
-    RemoteSkillsPage, SkillRecord, SkillUpdateStatusRecord, StateDb,
+    create_manual_skill, edit_skill_content, fetch_skillssh_popular,
+    fetch_skillssh_preview_with_mirror, generate_csrf_token, inspect_source, install_from_skillssh,
+    list_skills, list_snapshots, resolve_github_mirror, scan_tools, search_skillssh,
+    set_skill_note, tool_roots_for_home, validate_github_mirror, validate_update_interval_hours,
+    AppSettings, BatchAddOptions, CreateManualSkillInput, ListSkillsFilter, ProcessLock,
+    RemoteSkillPreview, RemoteSkillsPage, SkillRecord, SkillUpdateStatusRecord, StateDb,
 };
 
 const INDEX_HTML: &str = include_str!("../../ui/dist/index.html");
@@ -959,11 +967,25 @@ fn dispatch(
             let body: ApplyUpdatesBody = read_json_body(request)?;
             api_updates_apply(ctx, body)
         }
-        // 9. App Settings, Multilingual Management Skill & Subdirectory Placement
+        // 9. App Settings, Self-Update, Background Schedule, Multilingual Management Skill & Subdirectory Placement
         (Method::Get, ["api", "settings"]) => api_settings_get(ctx),
         (Method::Put, ["api", "settings"]) => {
             let body: UpdateSettingsBody = read_json_body(request)?;
             api_settings_put(ctx, body)
+        }
+        (Method::Get, ["api", "self-update", "check"]) => api_self_update_check(ctx, query),
+        (Method::Post, ["api", "self-update", "apply"]) => {
+            let _: serde_json::Value = read_json_body(request)?;
+            api_self_update_apply(ctx)
+        }
+        (Method::Get, ["api", "schedule"]) => api_schedule_get(ctx),
+        (Method::Put, ["api", "schedule"]) => {
+            let body: UpdateScheduleBody = read_json_body(request)?;
+            api_schedule_put(ctx, body)
+        }
+        (Method::Post, ["api", "schedule", "run-now"]) => {
+            let body: ScheduleRunNowBody = read_json_body(request)?;
+            api_schedule_run_now(ctx, body)
         }
         (Method::Get, ["api", "meta-skill", "preview"]) => api_meta_skill_preview(query),
         (Method::Post, ["api", "meta-skill", "sync-language"]) => {
@@ -1202,7 +1224,24 @@ struct UpdateSettingsBody {
     #[serde(default)]
     auto_update: Option<bool>,
     #[serde(default)]
+    update_interval_hours: Option<u32>,
+    #[serde(default)]
+    github_mirror: Option<String>,
+    #[serde(default)]
     theme: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+struct UpdateScheduleBody {
+    enabled: bool,
+    #[serde(default)]
+    interval_hours: Option<u32>,
+    #[serde(default)]
+    allow_removals: bool,
+}
+#[derive(Debug, Default, Deserialize)]
+struct ScheduleRunNowBody {
+    #[serde(default)]
+    allow_removals: bool,
 }
 #[derive(Debug, Deserialize)]
 struct SyncMetaLangBody {
@@ -1653,6 +1692,8 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
         Some(p) => (p.subdir_mode, p.subdirectories.clone()),
         None => (SubdirMode::Auto, Vec::new()),
     };
+    let cli_update = get_cached_cli_update_status(&db, env!("CARGO_PKG_VERSION"));
+    let schedule = get_schedule_status(ctx).ok();
 
     let payload = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -1663,6 +1704,8 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
         "can_pick_folder": cfg!(target_os = "macos"),
         "force_scene_subdir": global_force_scene_subdir,
         "settings": settings,
+        "cli_update": cli_update,
+        "schedule": schedule,
         "supported_langs": supported_langs,
         "library": library_items,
         "layer1": {
@@ -2774,8 +2817,13 @@ fn api_discover_preview(
         }
     }
 
-    // 3. Fetch remote preview (parallel raw probe + shallow git fallback)
-    let preview = fetch_skillssh_preview(source, skill_id)?;
+    // 3. Fetch remote preview (honoring configured GitHub mirror + parallel raw probe + sparse git fallback)
+    let db_mirror = StateDb::open(&ctx.paths.state_db())
+        .ok()
+        .and_then(|db| db.get_app_settings().ok())
+        .and_then(|s| s.github_mirror);
+    let mirror = resolve_github_mirror(db_mirror.as_deref());
+    let preview = fetch_skillssh_preview_with_mirror(source, skill_id, mirror.as_deref())?;
     if let Ok(mut guard) = state.cache.write() {
         guard
             .discover_preview
@@ -2914,11 +2962,77 @@ fn api_settings_put(ctx: &CliContext, body: UpdateSettingsBody) -> Result<HttpPa
     if let Some(v) = body.auto_update {
         settings.auto_update = v;
     }
+    if let Some(hours) = body.update_interval_hours {
+        settings.update_interval_hours = validate_update_interval_hours(hours)?;
+    }
+    if let Some(raw_mirror) = body.github_mirror {
+        settings.github_mirror = validate_github_mirror(&raw_mirror)?;
+    }
     if let Some(theme) = body.theme {
         settings.theme = theme;
     }
     db.save_app_settings(&settings)?;
     Ok(HttpPayload::ok(settings))
+}
+fn api_self_update_check(
+    ctx: &CliContext,
+    query: &BTreeMap<String, String>,
+) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let force = query
+        .get("force")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let status = check_cli_update_cached(
+        &db,
+        env!("CARGO_PKG_VERSION"),
+        &UpgradeEndpoints::default(),
+        force,
+    )?;
+    Ok(HttpPayload::ok(status))
+}
+fn api_self_update_apply(ctx: &CliContext) -> Result<HttpPayload> {
+    ctx.paths.ensure_layout()?;
+    let target = detect_release_target()?;
+    let (report, warnings, next_actions) = execute_upgrade(
+        ctx,
+        &UpgradeArgs {
+            check: false,
+            version: None,
+            force: false,
+            no_meta_skill: false,
+        },
+        env!("CARGO_PKG_VERSION"),
+        target,
+        &UpgradeEndpoints::default(),
+    )?;
+    Ok(HttpPayload::ok_with_meta(report, warnings, next_actions))
+}
+fn api_schedule_get(ctx: &CliContext) -> Result<HttpPayload> {
+    let status = get_schedule_status(ctx)?;
+    Ok(HttpPayload::ok(status))
+}
+fn api_schedule_put(ctx: &CliContext, body: UpdateScheduleBody) -> Result<HttpPayload> {
+    let status = if body.enabled {
+        enable_schedule(ctx, body.interval_hours, body.allow_removals)?
+    } else {
+        disable_schedule(ctx)?
+    };
+    Ok(HttpPayload::ok(status))
+}
+fn api_schedule_run_now(ctx: &CliContext, body: ScheduleRunNowBody) -> Result<HttpPayload> {
+    let report = run_background_update_cycle(
+        ctx,
+        &UpgradeEndpoints::default(),
+        body.allow_removals,
+        true,
+        true,
+    )?;
+    let mut warnings = Vec::new();
+    if let Some(ref err) = report.sync_error {
+        warnings.push(format!("Auto-sync failed: {err}"));
+    }
+    Ok(HttpPayload::ok_with_meta(report, warnings, Vec::new()))
 }
 fn api_meta_skill_preview(query: &BTreeMap<String, String>) -> Result<HttpPayload> {
     let lang = query.get("lang").map(String::as_str).unwrap_or("zh-CN");
@@ -5540,6 +5654,68 @@ mod tests {
         let del_json = del_res.json();
         assert_eq!(del_json["data"]["synced"], false);
         assert!(del_json["data"].get("sync_error").is_none());
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_settings_mirror_interval_bootstrap_cli_update_and_schedule_status() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+        let server = start_server(ctx.clone(), 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        // 1. Update github_mirror and update_interval_hours via PUT /api/settings
+        let put1 = http_request(
+            port,
+            "PUT",
+            "/api/settings",
+            &auth,
+            Some(r#"{"update_interval_hours":12,"github_mirror":"https://gh-proxy.com"}"#),
+        );
+        assert_eq!(put1.status, 200, "put1: {}", put1.body);
+        let j1 = put1.json();
+        assert_eq!(j1["data"]["update_interval_hours"], 12);
+        assert_eq!(j1["data"]["github_mirror"], "https://gh-proxy.com/");
+
+        // Clearing mirror with empty string returns null / omitted
+        let put2 = http_request(
+            port,
+            "PUT",
+            "/api/settings",
+            &auth,
+            Some(r#"{"github_mirror":""}"#),
+        );
+        assert_eq!(put2.status, 200);
+        assert!(put2.json()["data"].get("github_mirror").is_none());
+
+        // 2. Seed cached CLI version and confirm GET /api/bootstrap exposes `cli_update` & `schedule`
+        {
+            let db = StateDb::open(&ctx.paths.state_db()).unwrap();
+            db.save_cli_update_cache(
+                "9.9.9",
+                "https://github.com/yjrhgvbn/skillscene/releases/tag/v9.9.9",
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        }
+        let boot = http_request(port, "GET", "/api/bootstrap", &[], None);
+        assert_eq!(boot.status, 200);
+        let bj = boot.json();
+        assert_eq!(bj["data"]["cli_update"]["update_available"], true);
+        assert_eq!(bj["data"]["cli_update"]["latest_version"], "9.9.9");
+        assert!(bj["data"]["schedule"]["backend"].as_str().is_some());
+
+        // 3. GET /api/schedule returns current status cleanly
+        let sched = http_request(port, "GET", "/api/schedule", &[], None);
+        assert_eq!(sched.status, 200);
+        assert_eq!(sched.json()["data"]["enabled"], false);
 
         server.stop();
     }

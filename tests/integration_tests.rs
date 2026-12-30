@@ -2049,3 +2049,241 @@ fn playbook_10_cli_auto_sync_settings_escape_hatch_and_conflict_guard() {
         "lib remove --prune-refs should auto-clean deployed host artifacts"
     );
 }
+
+/// Playbook 11: GitHub mirror + update interval settings, OS schedule enable/status/run-now/disable
+/// (with SKILLSCENE_SCHEDULE_NO_OS_REGISTER=1), and cached CLI runtime update notice suppression rules.
+#[test]
+fn playbook_11_settings_mirror_runtime_notice_and_schedule_lifecycle() {
+    let h = Harness::new();
+    let bin = env!("CARGO_BIN_EXE_skillscene");
+
+    // 1. Configure github_mirror & update_interval_hours via `settings`
+    let (code, set1, stderr) = h.run_json(&[
+        "settings",
+        "--github-mirror",
+        "https://gh-proxy.com",
+        "--update-interval-hours",
+        "12",
+    ]);
+    assert_eq!(code, 0, "settings failed: {stderr}");
+    assert_eq!(set1["data"]["github_mirror"], "https://gh-proxy.com/");
+    assert_eq!(set1["data"]["update_interval_hours"], 12);
+
+    // Invalid mirror or interval is rejected cleanly
+    let (code, bad_mirror, _) = h.run_json(&["settings", "--github-mirror", "ftp://invalid.test"]);
+    assert_ne!(code, 0);
+    assert_eq!(bad_mirror["errors"][0]["code"], "E_INVALID_CONFIG");
+
+    let (code, bad_interval, _) = h.run_json(&["settings", "--update-interval-hours", "0"]);
+    assert_ne!(code, 0);
+    assert_eq!(bad_interval["errors"][0]["code"], "E_INVALID_CONFIG");
+
+    // Clearing mirror via `off` restores direct GitHub mode
+    let (code, cleared, _) = h.run_json(&["settings", "--github-mirror", "off"]);
+    assert_eq!(code, 0);
+    assert!(cleared["data"].get("github_mirror").is_none());
+
+    // 2. Seed a local git skill, mount it on Antigravity (Copy), and test `schedule enable / status / run-now / disable`
+    assert_eq!(
+        h.run_json(&[
+            "tools",
+            "set-targets",
+            "antigravity",
+            "--scope",
+            "global",
+        ])
+        .0,
+        0
+    );
+    let upstream = h.sources.join("scheduled-skill");
+    h.write_skill(
+        &upstream,
+        "scheduled-skill",
+        "Scheduled auto-update skill v1.",
+        "",
+        "Scheduled body v1.",
+        &[],
+    );
+    run_git(&upstream, &["init"]);
+    run_git(&upstream, &["add", "."]);
+    run_git(&upstream, &["commit", "-m", "v1"]);
+
+    let git_url = format!("file://{}", upstream.display());
+    assert_eq!(h.run_json(&["lib", "add", &git_url]).0, 0);
+    assert_eq!(
+        h.run_json(&[
+            "scene",
+            "promote",
+            "scheduled-skill",
+            "--to",
+            "tier0",
+            "--scope",
+            "global",
+        ])
+        .0,
+        0
+    );
+    let agy_md = h
+        .user_home
+        .join(".gemini/config/skills/scheduled-skill/SKILL.md");
+    assert!(fs::read_to_string(&agy_md).unwrap().contains("Scheduled body v1."));
+
+    // Enable schedule in isolated user_home without touching host launchctl/systemctl
+    let enable_out = Command::new(bin)
+        .env("SKILLSCENE_SCHEDULE_NO_OS_REGISTER", "1")
+        .env("SKILLSCENE_NO_UPDATE_CHECK", "1")
+        .args([
+            "--home",
+            h.ss_home.to_str().unwrap(),
+            "--user-home",
+            h.user_home.to_str().unwrap(),
+            "--project",
+            h.project.to_str().unwrap(),
+            "--json",
+            "schedule",
+            "enable",
+            "--every",
+            "6",
+            "--allow-removals",
+        ])
+        .output()
+        .unwrap();
+    assert!(enable_out.status.success());
+    let enable_json: Value = serde_json::from_slice(&enable_out.stdout).unwrap();
+    assert_eq!(enable_json["data"]["enabled"], true);
+    assert_eq!(enable_json["data"]["interval_hours"], 6);
+    assert_eq!(enable_json["data"]["allow_removals"], true);
+
+    // Push v2 commit upstream and run `schedule run-now`
+    h.write_skill(
+        &upstream,
+        "scheduled-skill",
+        "Scheduled auto-update skill v2.",
+        "",
+        "Scheduled body v2.",
+        &[],
+    );
+    run_git(&upstream, &["add", "."]);
+    run_git(&upstream, &["commit", "-m", "v2"]);
+
+    let run_out = Command::new(bin)
+        .env("SKILLSCENE_NO_UPDATE_CHECK", "1")
+        .args([
+            "--home",
+            h.ss_home.to_str().unwrap(),
+            "--user-home",
+            h.user_home.to_str().unwrap(),
+            "--project",
+            h.project.to_str().unwrap(),
+            "--json",
+            "schedule",
+            "run-now",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_out.status.success());
+    let run_json: Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(run_json["data"]["skills_updated"], 1);
+    assert_eq!(run_json["data"]["auto_synced"], true);
+    assert!(
+        fs::read_to_string(&agy_md)
+            .unwrap()
+            .contains("Scheduled body v2."),
+        "schedule run-now must update and auto-sync to physical Copy host"
+    );
+    assert!(h.ss_home.join("logs/autoupdate.log").is_file());
+
+    // Disable schedule cleanly
+    let disable_out = Command::new(bin)
+        .env("SKILLSCENE_SCHEDULE_NO_OS_REGISTER", "1")
+        .env("SKILLSCENE_NO_UPDATE_CHECK", "1")
+        .args([
+            "--home",
+            h.ss_home.to_str().unwrap(),
+            "--user-home",
+            h.user_home.to_str().unwrap(),
+            "--project",
+            h.project.to_str().unwrap(),
+            "--json",
+            "schedule",
+            "disable",
+        ])
+        .output()
+        .unwrap();
+    assert!(disable_out.status.success());
+    let disable_json: Value = serde_json::from_slice(&disable_out.stdout).unwrap();
+    assert_eq!(disable_json["data"]["enabled"], false);
+
+    // 3. Cached CLI runtime update notice: visible on stderr when interactive, strictly silent in `--json` or opt-out
+    {
+        let db = skillscene::store::StateDb::open(&h.ss_home.join("state.db")).unwrap();
+        db.save_cli_update_cache(
+            "9.9.9",
+            "https://github.com/yjrhgvbn/skillscene/releases/tag/v9.9.9",
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+    }
+
+    let interactive_out = Command::new(bin)
+        .env("SKILLSCENE_FORCE_UPDATE_NOTICE", "1")
+        .args([
+            "--home",
+            h.ss_home.to_str().unwrap(),
+            "--user-home",
+            h.user_home.to_str().unwrap(),
+            "--project",
+            h.project.to_str().unwrap(),
+            "settings",
+        ])
+        .output()
+        .unwrap();
+    assert!(interactive_out.status.success());
+    let interactive_err = String::from_utf8_lossy(&interactive_out.stderr);
+    assert!(
+        interactive_err.contains("v9.9.9") && interactive_err.contains("skillscene upgrade"),
+        "Expected runtime update notice on stderr, got: {interactive_err}"
+    );
+
+    // Strictly suppressed in `--json` mode
+    let json_out = Command::new(bin)
+        .env("SKILLSCENE_FORCE_UPDATE_NOTICE", "1")
+        .args([
+            "--home",
+            h.ss_home.to_str().unwrap(),
+            "--user-home",
+            h.user_home.to_str().unwrap(),
+            "--project",
+            h.project.to_str().unwrap(),
+            "--json",
+            "settings",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&json_out.stderr).contains("v9.9.9"),
+        "--json mode must never emit runtime update notice"
+    );
+
+    // Strictly suppressed when SKILLSCENE_NO_UPDATE_CHECK=1
+    let optout_out = Command::new(bin)
+        .env("SKILLSCENE_FORCE_UPDATE_NOTICE", "1")
+        .env("SKILLSCENE_NO_UPDATE_CHECK", "1")
+        .args([
+            "--home",
+            h.ss_home.to_str().unwrap(),
+            "--user-home",
+            h.user_home.to_str().unwrap(),
+            "--project",
+            h.project.to_str().unwrap(),
+            "settings",
+        ])
+        .output()
+        .unwrap();
+    assert!(optout_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&optout_out.stderr).contains("v9.9.9"),
+        "SKILLSCENE_NO_UPDATE_CHECK=1 must silence runtime update notice"
+    );
+}

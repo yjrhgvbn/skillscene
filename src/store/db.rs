@@ -18,17 +18,36 @@ pub struct AppSettings {
     pub ui_lang: String,
     /// Installed `manage-skillscene` meta-skill language code.
     pub meta_skill_lang: String,
-    /// Whether UI edits/installs immediately sync to enabled AI tools (default: true).
+    /// Whether UI/CLI edits/installs immediately sync to enabled AI tools (default: true).
     pub auto_sync: bool,
-    /// Whether to check for skill updates in the background on startup (default: true).
+    /// Whether to check for CLI & skill updates in the background periodically (default: true).
     pub auto_check_updates: bool,
     /// Whether to automatically download & apply updates when newer versions are found.
     pub auto_update: bool,
+    /// Periodic check/update interval in hours (default: 24, range 1..=720).
+    #[serde(default = "default_update_interval_hours")]
+    pub update_interval_hours: u32,
+    /// Optional GitHub acceleration mirror prefix(es), comma-separated (e.g. `https://gh-proxy.com/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_mirror: Option<String>,
     /// Visual theme preference: `"light"`, `"dark"`, or `"system"`.
     pub theme: String,
-    /// Timestamp of the last completed update check.
+    /// Timestamp of the last completed skill update check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check_at: Option<String>,
+    /// Cached latest SkillScene CLI version discovered on GitHub Releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_latest_version: Option<String>,
+    /// Cached GitHub Release URL for `cli_latest_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_latest_url: Option<String>,
+    /// Timestamp of the last completed SkillScene CLI self-update check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_update_checked_at: Option<String>,
+}
+
+fn default_update_interval_hours() -> u32 {
+    crate::store::mirror::DEFAULT_UPDATE_INTERVAL_HOURS
 }
 
 impl Default for AppSettings {
@@ -39,8 +58,13 @@ impl Default for AppSettings {
             auto_sync: true,
             auto_check_updates: true,
             auto_update: false,
+            update_interval_hours: crate::store::mirror::DEFAULT_UPDATE_INTERVAL_HOURS,
+            github_mirror: None,
             theme: "light".to_string(),
             last_update_check_at: None,
+            cli_latest_version: None,
+            cli_latest_url: None,
+            cli_update_checked_at: None,
         }
     }
 }
@@ -892,8 +916,31 @@ impl StateDb {
                 "auto_sync" => settings.auto_sync = v == "true" || v == "1",
                 "auto_check_updates" => settings.auto_check_updates = v == "true" || v == "1",
                 "auto_update" => settings.auto_update = v == "true" || v == "1",
+                "update_interval_hours" => {
+                    if let Ok(hours) = v.trim().parse::<u32>() {
+                        if (crate::store::mirror::MIN_UPDATE_INTERVAL_HOURS
+                            ..=crate::store::mirror::MAX_UPDATE_INTERVAL_HOURS)
+                            .contains(&hours)
+                        {
+                            settings.update_interval_hours = hours;
+                        }
+                    }
+                }
+                "github_mirror" => {
+                    let trimmed = v.trim();
+                    settings.github_mirror = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
                 "theme" => settings.theme = v,
                 "last_update_check_at" if !v.is_empty() => settings.last_update_check_at = Some(v),
+                "cli_latest_version" if !v.is_empty() => settings.cli_latest_version = Some(v),
+                "cli_latest_url" if !v.is_empty() => settings.cli_latest_url = Some(v),
+                "cli_update_checked_at" if !v.is_empty() => {
+                    settings.cli_update_checked_at = Some(v)
+                }
                 _ => {}
             }
         }
@@ -912,10 +959,30 @@ impl StateDb {
             "auto_update",
             if settings.auto_update { "true" } else { "false" },
         )?;
+        self.set_app_setting(
+            "update_interval_hours",
+            &settings.update_interval_hours.to_string(),
+        )?;
+        self.set_app_setting(
+            "github_mirror",
+            settings.github_mirror.as_deref().unwrap_or(""),
+        )?;
         self.set_app_setting("theme", &settings.theme)?;
         if let Some(ref ts) = settings.last_update_check_at {
             self.set_app_setting("last_update_check_at", ts)?;
         }
+        Ok(())
+    }
+
+    pub fn save_cli_update_cache(
+        &self,
+        latest_version: &str,
+        latest_url: &str,
+        checked_at: &str,
+    ) -> Result<()> {
+        self.set_app_setting("cli_latest_version", latest_version)?;
+        self.set_app_setting("cli_latest_url", latest_url)?;
+        self.set_app_setting("cli_update_checked_at", checked_at)?;
         Ok(())
     }
 
