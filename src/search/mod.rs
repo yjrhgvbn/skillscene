@@ -600,7 +600,6 @@ pub fn load(
     db: &StateDb,
     skill_id: &str,
     resource_rel_path: Option<&str>,
-    project_root: Option<&Path>,
 ) -> Result<LoadSkillResult> {
     validate_skill_id(skill_id)?;
     let skill_dir = paths.skill_dir(skill_id);
@@ -612,7 +611,6 @@ pub fn load(
     }
 
     let canonical_root = skill_dir.canonicalize()?;
-    let project_root_str = project_root.map(|p| p.to_string_lossy().into_owned());
 
     if let Some(rel_path) = resource_rel_path {
         let (normalized_rel, canonical_target) =
@@ -626,7 +624,7 @@ pub fn load(
             ))
         })?;
 
-        db.record_tier2_load(skill_id, Some(&normalized_rel), project_root_str.as_deref())?;
+        db.record_tier2_load(skill_id, Some(&normalized_rel), None)?;
 
         return Ok(LoadSkillResult::Resource(LoadedResource {
             id: skill_id.to_string(),
@@ -663,7 +661,7 @@ pub fn load(
         parsed.body.trim_start()
     );
 
-    db.record_tier2_load(skill_id, None, project_root_str.as_deref())?;
+    db.record_tier2_load(skill_id, None, None)?;
 
     Ok(LoadSkillResult::Skill(LoadedSkill {
         id: skill_id.to_string(),
@@ -839,7 +837,7 @@ mod tests {
         );
 
         // 1. Main load outputs SKILL_ROOT, resources, and logs tier2_loads
-        let loaded = load(&paths, &db, "a11y-audit", None, None).unwrap();
+        let loaded = load(&paths, &db, "a11y-audit", None).unwrap();
         let LoadSkillResult::Skill(skill) = loaded else {
             panic!("expected Skill variant");
         };
@@ -848,7 +846,7 @@ mod tests {
         assert_eq!(skill.resources, vec!["references/wcag.md"]);
 
         // 2. Valid resource load succeeds and logs resource telemetry
-        let res = load(&paths, &db, "a11y-audit", Some("references/wcag.md"), None).unwrap();
+        let res = load(&paths, &db, "a11y-audit", Some("references/wcag.md")).unwrap();
         let LoadSkillResult::Resource(r) = res else {
             panic!("expected Resource variant");
         };
@@ -861,7 +859,7 @@ mod tests {
         assert_eq!(stats[0].resource_load_count, 1);
 
         // 3. Path traversal `..` is strictly blocked
-        let err = load(&paths, &db, "a11y-audit", Some("../state.db"), None).unwrap_err();
+        let err = load(&paths, &db, "a11y-audit", Some("../state.db")).unwrap_err();
         assert_eq!(err.code(), ErrorCode::E_CAPABILITY_VIOLATION);
 
         // 4. Escaping symlink placed inside store is strictly blocked via canonicalize
@@ -874,14 +872,7 @@ mod tests {
                 paths.skill_dir("a11y-audit").join("references/leak.txt"),
             )
             .unwrap();
-            let err = load(
-                &paths,
-                &db,
-                "a11y-audit",
-                Some("references/leak.txt"),
-                None,
-            )
-            .unwrap_err();
+            let err = load(&paths, &db, "a11y-audit", Some("references/leak.txt")).unwrap_err();
             assert_eq!(err.code(), ErrorCode::E_CAPABILITY_VIOLATION);
         }
     }

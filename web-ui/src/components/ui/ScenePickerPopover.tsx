@@ -11,6 +11,9 @@ interface ScenePickerPopoverProps {
   onQuickCreateScene: (sceneId: string) => Promise<void>;
   triggerLabel?: string;
   compact?: boolean;
+  iconOnly?: boolean;
+  badgeLabel?: string;
+  badgeTitle?: string;
 }
 
 export function ScenePickerPopover({
@@ -20,6 +23,9 @@ export function ScenePickerPopover({
   onQuickCreateScene,
   triggerLabel,
   compact = false,
+  iconOnly = false,
+  badgeLabel,
+  badgeTitle,
 }: ScenePickerPopoverProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -63,12 +69,28 @@ export function ScenePickerPopover({
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger
         onClick={(e) => e.stopPropagation()}
-        className={`pressable inline-flex items-center gap-1 rounded-lg border border-border bg-surface text-ink-secondary hover:border-border-strong hover:bg-surface-subtle hover:text-ink ${
-          compact ? 'px-2 py-0.5 text-xs' : 'px-2.5 py-1.5 text-xs font-medium'
-        }`}
+        title={badgeTitle || triggerLabel || t('skillsManageScenes')}
+        aria-label={badgeTitle || triggerLabel || t('skillsManageScenes')}
+        className={
+          badgeLabel
+            ? 'pressable inline-flex shrink-0 items-center justify-center rounded-md border border-border bg-surface-subtle/80 px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-ink-secondary hover:border-accent-border hover:bg-accent-soft hover:text-accent'
+            : iconOnly
+              ? 'pressable inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md border border-border bg-surface text-ink-muted hover:border-border-strong hover:bg-surface-subtle hover:text-ink'
+              : `pressable inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface text-ink-secondary hover:border-border-strong hover:bg-surface-subtle hover:text-ink ${
+                  compact ? 'px-2 py-0.5 text-xs' : 'px-2.5 py-1.5 text-xs font-medium'
+                }`
+        }
       >
-        <Plus className="h-3 w-3 text-ink-muted" />
-        <span>{triggerLabel || t('skillsAddToScene')}</span>
+        {badgeLabel ? (
+          <span>{badgeLabel}</span>
+        ) : iconOnly ? (
+          <Plus className="h-3 w-3" />
+        ) : (
+          <>
+            <Plus className="h-3 w-3 text-ink-muted" />
+            <span>{triggerLabel || t('skillsAddToScene')}</span>
+          </>
+        )}
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Positioner sideOffset={6} align="end" className="z-50">
@@ -81,7 +103,7 @@ export function ScenePickerPopover({
               <span>{t('scenePickerTitle')}</span>
             </div>
 
-            <div className="max-h-56 overflow-y-auto py-1">
+            <div className="max-h-64 overflow-y-auto py-1">
               {allScenes.length === 0 ? (
                 <div className="px-2 py-3 text-center text-xs text-ink-muted">
                   {t('scenePickerEmpty')}

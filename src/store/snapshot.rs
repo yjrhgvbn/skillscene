@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
@@ -20,7 +20,7 @@ pub struct KeptCopyRef {
     pub backed_up_at: String,
 }
 
-/// Lightweight snapshot capturing declarative config texts, deployment metadata,
+/// Lightweight snapshot capturing global declarative config text, deployment metadata,
 /// and conflict backup references (compiler re-materializes host dirs deterministically).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotRecord {
@@ -29,15 +29,7 @@ pub struct SnapshotRecord {
     pub reason: String,
     pub scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_config_yaml: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_config_yaml: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_config_yaml: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lockfile_json: Option<String>,
     pub deployments: Vec<DeploymentRecord>,
     pub kept_copies: Vec<KeptCopyRef>,
 }
@@ -49,8 +41,6 @@ pub struct SnapshotSummary {
     pub created_at: String,
     pub reason: String,
     pub scope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_root: Option<String>,
     pub deployment_count: usize,
     pub kept_copy_count: usize,
 }
@@ -59,8 +49,6 @@ pub struct SnapshotSummary {
 #[derive(Debug, Clone)]
 pub struct CreateSnapshotRequest {
     pub reason: String,
-    pub scope: String,
-    pub project_root: Option<PathBuf>,
     pub kept_copies: Vec<KeptCopyRef>,
 }
 
@@ -97,11 +85,7 @@ fn row_to_record(row: SnapshotRow) -> Result<SnapshotRecord> {
         created_at: row.created_at,
         reason: row.reason,
         scope: row.scope,
-        project_root: row.project_root,
         global_config_yaml: row.global_config_yaml,
-        project_config_yaml: row.project_config_yaml,
-        local_config_yaml: row.local_config_yaml,
-        lockfile_json: row.lockfile_json,
         deployments,
         kept_copies,
     })
@@ -118,36 +102,15 @@ pub fn create_snapshot(
 
     let id = generate_snapshot_id();
     let created_at = Utc::now().to_rfc3339();
-
     let global_config_yaml = read_optional_file(&paths.scenes_yaml())?;
-
-    let (project_root_str, project_config_yaml, local_config_yaml, lockfile_json) =
-        if let Some(ref root) = req.project_root {
-            let root_str = root.to_string_lossy().into_owned();
-            let proj = read_optional_file(&root.join(".skillscene.yaml"))?;
-            let local = read_optional_file(&root.join(".skillscene.local.yaml"))?;
-            let lock = read_optional_file(&root.join("skillscene.lock"))?;
-            (Some(root_str), proj, local, lock)
-        } else {
-            (None, None, None, None)
-        };
-
-    let deployments = match req.scope.as_str() {
-        "global" => db.list_deployments(Some("global"), Some(""))?,
-        "project" => db.list_deployments(Some("project"), project_root_str.as_deref())?,
-        _ => db.list_deployments(None, None)?,
-    };
+    let deployments = db.list_deployments(Some("global"), Some(""))?;
 
     let record = SnapshotRecord {
         id: id.clone(),
         created_at: created_at.clone(),
         reason: req.reason,
-        scope: req.scope,
-        project_root: project_root_str,
+        scope: "global".to_string(),
         global_config_yaml,
-        project_config_yaml,
-        local_config_yaml,
-        lockfile_json,
         deployments,
         kept_copies: req.kept_copies,
     };
@@ -157,11 +120,11 @@ pub fn create_snapshot(
         created_at: record.created_at.clone(),
         reason: record.reason.clone(),
         scope: record.scope.clone(),
-        project_root: record.project_root.clone(),
+        project_root: None,
         global_config_yaml: record.global_config_yaml.clone(),
-        project_config_yaml: record.project_config_yaml.clone(),
-        local_config_yaml: record.local_config_yaml.clone(),
-        lockfile_json: record.lockfile_json.clone(),
+        project_config_yaml: None,
+        local_config_yaml: None,
+        lockfile_json: None,
         deployments_json: serde_json::to_string(&record.deployments)?,
         kept_copies_json: serde_json::to_string(&record.kept_copies)?,
     };
@@ -186,7 +149,6 @@ pub fn list_snapshots(db: &StateDb, limit: Option<usize>) -> Result<Vec<Snapshot
             created_at: row.created_at,
             reason: row.reason,
             scope: row.scope,
-            project_root: row.project_root,
             deployment_count: deployments.len(),
             kept_copy_count: kept_copies.len(),
         });
@@ -238,67 +200,19 @@ pub fn restore_snapshot(
         restored_files.push(target.to_string_lossy().into_owned());
     }
 
-    if let Some(ref proj_root_str) = record.project_root {
-        let proj_root = Path::new(proj_root_str);
-        if let Some(ref yaml) = record.project_config_yaml {
-            let target = proj_root.join(".skillscene.yaml");
-            if !dry_run {
-                fs::create_dir_all(proj_root)?;
-                fs::write(&target, yaml)?;
-            }
-            restored_files.push(target.to_string_lossy().into_owned());
-        }
-        if let Some(ref yaml) = record.local_config_yaml {
-            let target = proj_root.join(".skillscene.local.yaml");
-            if !dry_run {
-                fs::create_dir_all(proj_root)?;
-                fs::write(&target, yaml)?;
-            }
-            restored_files.push(target.to_string_lossy().into_owned());
-        }
-        if let Some(ref lock_json) = record.lockfile_json {
-            let target = proj_root.join("skillscene.lock");
-            if !dry_run {
-                fs::create_dir_all(proj_root)?;
-                fs::write(&target, lock_json)?;
-            }
-            restored_files.push(target.to_string_lossy().into_owned());
-        }
-    }
-
     if !dry_run {
-        match record.scope.as_str() {
-            "global" => {
-                db.replace_deployments_for_scope("global", "", &record.deployments)?;
-            }
-            "project" => {
-                let pr = record.project_root.as_deref().unwrap_or("");
-                db.replace_deployments_for_scope("project", pr, &record.deployments)?;
-            }
-            _ => {
-                let global_deps: Vec<_> = record
-                    .deployments
-                    .iter()
-                    .filter(|d| d.scope == "global")
-                    .cloned()
-                    .collect();
-                db.replace_deployments_for_scope("global", "", &global_deps)?;
-                if let Some(ref pr) = record.project_root {
-                    let proj_deps: Vec<_> = record
-                        .deployments
-                        .iter()
-                        .filter(|d| d.scope == "project" && d.project_root == *pr)
-                        .cloned()
-                        .collect();
-                    db.replace_deployments_for_scope("project", pr, &proj_deps)?;
-                }
-            }
-        }
+        let global_deps: Vec<_> = record
+            .deployments
+            .iter()
+            .filter(|d| d.scope == "global")
+            .cloned()
+            .collect();
+        db.replace_deployments_for_scope("global", "", &global_deps)?;
     }
 
     Ok(RestoreSnapshotResult {
         snapshot_id: record.id,
-        scope: record.scope,
+        scope: "global".to_string(),
         dry_run,
         restored_files,
         restored_deployments: record.deployments.len(),
@@ -316,23 +230,19 @@ mod tests {
     fn creates_lists_and_restores_lightweight_snapshot() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
-        let project = tmp.path().join("project");
-        fs::create_dir_all(&project).unwrap();
 
         let paths = SkillScenePaths::from_home(&home);
         paths.ensure_layout().unwrap();
         let mut db = StateDb::open(&paths.state_db()).unwrap();
 
         let original_global = "version: 1\ndirect:\n  - id: git-workflow\n";
-        let original_project = "version: 1\nproject: demo\ngit_strategy: local-exclude\n";
         fs::write(paths.scenes_yaml(), original_global).unwrap();
-        fs::write(project.join(".skillscene.yaml"), original_project).unwrap();
 
         db.upsert_deployment(&DeploymentRecord {
-            scope: "project".to_string(),
-            project_root: project.to_string_lossy().into_owned(),
+            scope: "global".to_string(),
+            project_root: String::new(),
             target_tool: "claude-code".to_string(),
-            target_dir: project
+            target_dir: home
                 .join(".claude/skills/git-workflow")
                 .to_string_lossy()
                 .into_owned(),
@@ -351,8 +261,6 @@ mod tests {
             &db,
             CreateSnapshotRequest {
                 reason: "pre-compile".to_string(),
-                scope: "all".to_string(),
-                project_root: Some(project.clone()),
                 kept_copies: vec![KeptCopyRef {
                     tool: "claude-code".to_string(),
                     original_path: "/tmp/old".to_string(),
@@ -372,26 +280,21 @@ mod tests {
         assert_eq!(list[0].deployment_count, 1);
         assert_eq!(list[0].kept_copy_count, 1);
 
-        // Mutate configs
+        // Mutate config
         fs::write(paths.scenes_yaml(), "version: 1\ndirect: []\n").unwrap();
-        fs::write(project.join(".skillscene.yaml"), "version: 1\nproject: mutated\n").unwrap();
 
         // Dry-run restore should not touch disk
         let dry = restore_snapshot(&paths, &mut db, Some(&snap.id), true).unwrap();
         assert!(dry.dry_run);
-        assert_eq!(dry.restored_files.len(), 2);
+        assert_eq!(dry.restored_files.len(), 1);
         assert!(fs::read_to_string(paths.scenes_yaml())
             .unwrap()
             .contains("direct: []"));
 
-        // Actual restore brings back original configs and deployment metadata
+        // Actual restore brings back original config and deployment metadata
         let res = restore_snapshot(&paths, &mut db, None, false).unwrap();
         assert!(!res.dry_run);
         assert!(res.needs_recompile);
         assert_eq!(fs::read_to_string(paths.scenes_yaml()).unwrap(), original_global);
-        assert_eq!(
-            fs::read_to_string(project.join(".skillscene.yaml")).unwrap(),
-            original_project
-        );
     }
 }

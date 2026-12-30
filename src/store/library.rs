@@ -94,12 +94,24 @@ pub struct ScannedSkill {
     pub store_sha256_matches: bool,
 }
 
+/// A dangling symlink encountered while scanning host tool skill directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenSymlinkEntry {
+    pub tool: String,
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PathBuf>,
+}
+
 /// Result returned by `lib scan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanReport {
     pub scanned_roots: Vec<PathBuf>,
     pub discovered: Vec<ScannedSkill>,
     pub skipped_managed: Vec<String>,
+    #[serde(default)]
+    pub broken_symlinks: Vec<BrokenSymlinkEntry>,
     pub warnings: Vec<String>,
 }
 
@@ -354,14 +366,19 @@ pub(crate) fn sanitize_suggested_id(raw: &str) -> String {
     }
 }
 
+struct ScanBuffers<'a> {
+    out: &'a mut Vec<(String, PathBuf)>,
+    skipped_managed: &'a mut Vec<String>,
+    broken_symlinks: &'a mut Vec<BrokenSymlinkEntry>,
+    warnings: &'a mut Vec<String>,
+}
+
 fn collect_candidate_skill_dirs_recursive(
     root_tool: &str,
     dir: &Path,
     depth: usize,
     max_depth: usize,
-    out: &mut Vec<(String, PathBuf)>,
-    skipped_managed: &mut Vec<String>,
-    warnings: &mut Vec<String>,
+    bufs: &mut ScanBuffers<'_>,
 ) {
     if depth > max_depth {
         return;
@@ -369,7 +386,7 @@ fn collect_candidate_skill_dirs_recursive(
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) => {
-            warnings.push(format!(
+            bufs.warnings.push(format!(
                 "Unable to read tool directory {}: {}",
                 dir.display(),
                 err
@@ -382,7 +399,7 @@ fn collect_candidate_skill_dirs_recursive(
         let entry = match entry_res {
             Ok(e) => e,
             Err(err) => {
-                warnings.push(format!("Directory entry read error: {err}"));
+                bufs.warnings.push(format!("Directory entry read error: {err}"));
                 continue;
             }
         };
@@ -391,18 +408,32 @@ fn collect_candidate_skill_dirs_recursive(
         if file_name.starts_with('.') {
             continue;
         }
-        let is_dir = fs::metadata(&entry_path)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        if !is_dir {
+        let meta = match fs::metadata(&entry_path) {
+            Ok(m) => m,
+            Err(_) => {
+                if fs::symlink_metadata(&entry_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    bufs.broken_symlinks.push(BrokenSymlinkEntry {
+                        tool: root_tool.to_string(),
+                        name: file_name,
+                        target: fs::read_link(&entry_path).ok(),
+                        path: entry_path,
+                    });
+                }
+                continue;
+            }
+        };
+        if !meta.is_dir() {
             continue;
         }
         if entry_path.join(".skillscene-managed.json").is_file() {
-            skipped_managed.push(format!("{root_tool}:{file_name}"));
+            bufs.skipped_managed.push(format!("{root_tool}:{file_name}"));
             continue;
         }
         if find_skill_md_file(&entry_path).is_some() {
-            out.push((file_name, entry_path));
+            bufs.out.push((file_name, entry_path));
             continue;
         }
         if depth < max_depth {
@@ -411,9 +442,7 @@ fn collect_candidate_skill_dirs_recursive(
                 &entry_path,
                 depth + 1,
                 max_depth,
-                out,
-                skipped_managed,
-                warnings,
+                bufs,
             );
         }
     }
@@ -430,6 +459,7 @@ pub fn scan_tools(
     let mut scanned_roots = Vec::new();
     let mut seen_canonical_roots: BTreeSet<PathBuf> = BTreeSet::new();
     let mut skipped_managed = Vec::new();
+    let mut broken_symlinks = Vec::new();
     let mut warnings = Vec::new();
     let mut by_canonical: BTreeMap<PathBuf, ScannedSkill> = BTreeMap::new();
 
@@ -445,15 +475,13 @@ pub fn scan_tools(
 
         let mut candidate_dirs: Vec<(String, PathBuf)> = Vec::new();
         if root.recursive_scan {
-            collect_candidate_skill_dirs_recursive(
-                &root.tool,
-                &root.path,
-                1,
-                4,
-                &mut candidate_dirs,
-                &mut skipped_managed,
-                &mut warnings,
-            );
+            let mut bufs = ScanBuffers {
+                out: &mut candidate_dirs,
+                skipped_managed: &mut skipped_managed,
+                broken_symlinks: &mut broken_symlinks,
+                warnings: &mut warnings,
+            };
+            collect_candidate_skill_dirs_recursive(&root.tool, &root.path, 1, 4, &mut bufs);
         } else {
             let entries = match fs::read_dir(&root.path) {
                 Ok(rd) => rd,
@@ -481,10 +509,24 @@ pub fn scan_tools(
                     continue;
                 }
 
-                let is_dir = fs::metadata(&entry_path)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false);
-                if !is_dir {
+                let meta = match fs::metadata(&entry_path) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        if fs::symlink_metadata(&entry_path)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            broken_symlinks.push(BrokenSymlinkEntry {
+                                tool: root.tool.clone(),
+                                name: file_name,
+                                target: fs::read_link(&entry_path).ok(),
+                                path: entry_path,
+                            });
+                        }
+                        continue;
+                    }
+                };
+                if !meta.is_dir() {
                     continue;
                 }
 
@@ -592,11 +634,13 @@ pub fn scan_tools(
     }
 
     skipped_managed.sort();
+    broken_symlinks.sort_by(|a, b| a.path.cmp(&b.path));
 
     Ok(ScanReport {
         scanned_roots,
         discovered,
         skipped_managed,
+        broken_symlinks,
         warnings,
     })
 }

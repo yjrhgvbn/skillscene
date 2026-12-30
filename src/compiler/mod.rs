@@ -1,5 +1,3 @@
-pub mod agents_md;
-pub mod git_exclude;
 pub mod planner;
 pub mod tier1;
 
@@ -17,18 +15,14 @@ use crate::adapters::{
     check_shared_dir_impact, commit_staged_dir_with_backup, decide_sync_mode,
     ensure_dst_not_inside_src, has_escaping_symlinks, inspect_target_state, register_shared_owners,
     release_shared_owners_and_refcount, remove_deployed_artifact,
-    remove_deployed_artifact_with_backup, remove_takeover_entry, resolve_global_write_targets,
-    resolve_project_write_targets, sync_skill_dir_with_backup, verify_replace_policy, ArtifactTier,
-    BackupTarget, DeployScope, EffectiveSyncMode, ReplacePolicy, ResolvedTargetDir,
-    SamePartitionStaging, SyncModeContext, TargetState, ToolRegistry,
+    remove_deployed_artifact_with_backup, remove_takeover_entry, sync_skill_dir_with_backup,
+    verify_replace_policy, ArtifactTier, BackupTarget, DeployScope, EffectiveSyncMode,
+    ReplacePolicy, ResolvedTargetDir, SamePartitionStaging, SyncModeContext, TargetState,
+    ToolRegistry,
 };
-use crate::compiler::agents_md::{
-    clean_agents_md_anchors, sync_agents_md_anchors, AgentsMdResult, AnchorSceneSummary,
-};
-use crate::compiler::git_exclude::{sync_git_exclude, GitExcludeResult};
 use crate::compiler::planner::{
-    build_compile_plan, build_lockfile_from_plan, CompileScope, PlanRequest, PlannedDirectSkill,
-    PlannedScene, PlannedTier0Stub, ResolvedMountMode, ScopePlan,
+    build_compile_plan, PlanRequest, PlannedDirectSkill, PlannedScene, PlannedTier0Stub,
+    ResolvedMountMode, ScopePlan,
 };
 use crate::compiler::tier1::{
     materialize_scene_into, materialize_tier0_stub_into, render_scene_entry_skill_md,
@@ -36,24 +30,17 @@ use crate::compiler::tier1::{
 };
 use crate::error::{AppError, Result};
 use crate::schema::{
-    GitStrategy, Lockfile, ProjectConfig, RiskLevel, SceneMountMode, SkillCapability, SyncMode,
-    ToolTarget, TriggerMode,
+    RiskLevel, SceneMountMode, SkillCapability, SyncMode, ToolTarget, TriggerMode,
 };
 use crate::store::{
     create_snapshot, hash_directory, CreateSnapshotRequest, DeploymentRecord, KeptCopyRef,
     ProcessLock, SkillScenePaths, StateDb,
 };
 
-pub use agents_md::{
-    FORBIDDEN_CODEX_OVERRIDE_FILE, MANAGED_BLOCK_BEGIN_PREFIX, MANAGED_BLOCK_END,
-};
-pub use git_exclude::{
-    is_file_git_tracked, resolve_git_common_dir, GIT_EXCLUDE_BEGIN, GIT_EXCLUDE_END,
-};
 pub use planner::{
-    build_compile_plan as plan_compile, build_lockfile_from_plan as lockfile_from_plan,
-    format_stub_description, CompilePlan, PlannedSceneMember, PlannedSkillSource,
-    PlannedTier0Stub as CompilerPlannedTier0Stub, ResolvedMountMode as SceneResolvedMountMode,
+    build_compile_plan as plan_compile, format_stub_description, CompilePlan, PlannedSceneMember,
+    PlannedSkillSource, PlannedTier0Stub as CompilerPlannedTier0Stub,
+    ResolvedMountMode as SceneResolvedMountMode,
 };
 pub use tier1::{
     materialize_tier0_stub_into as build_tier0_stub_into, rewrite_stub_frontmatter_description,
@@ -64,8 +51,6 @@ pub use tier1::{
 /// Options controlling `compile(...)`.
 #[derive(Debug, Clone, Default)]
 pub struct CompileOptions {
-    pub scope: CompileScope,
-    pub project_root: Option<PathBuf>,
     pub user_home: PathBuf,
     pub targets: Option<Vec<ToolTarget>>,
     pub dry_run: bool,
@@ -73,15 +58,12 @@ pub struct CompileOptions {
     pub force: bool,
     pub shared: bool,
     pub allow_downgrade: bool,
-    pub write_lockfile: bool,
     pub takeover: bool,
 }
 
 /// Options controlling `clean(...)`.
 #[derive(Debug, Clone)]
 pub struct CleanOptions {
-    pub scope: CompileScope,
-    pub project_root: Option<PathBuf>,
     pub user_home: PathBuf,
     pub targets: Option<Vec<ToolTarget>>,
     pub dry_run: bool,
@@ -106,10 +88,10 @@ pub struct AppliedAction {
     pub kept_copy: Option<KeptCopyRef>,
 }
 
-/// Drift finding emitted by `compile(..., check = true)` for CI verification.
+/// Drift finding emitted by `compile(..., check = true)` for verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriftItem {
-    /// `"missing_artifact" | "modified_artifact" | "stale_artifact" | "lockfile_drift" | "agents_md_drift" | "git_exclude_drift"`
+    /// `"missing_artifact" | "modified_artifact" | "stale_artifact"`
     pub kind: String,
     pub path: String,
     pub detail: String,
@@ -133,7 +115,6 @@ pub struct TakeoverAction {
 /// Complete machine-readable report returned by `compile(...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompileReport {
-    pub scope: CompileScope,
     pub dry_run: bool,
     pub check: bool,
     pub in_sync: bool,
@@ -144,12 +125,6 @@ pub struct CompileReport {
     #[serde(default)]
     pub takeover_removed: Vec<TakeoverAction>,
     pub drift: Vec<DriftItem>,
-    pub agents_md_changes: Vec<AgentsMdResult>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_exclude: Option<GitExcludeResult>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lockfile_path: Option<PathBuf>,
-    pub lockfile_updated: bool,
     pub kept_copies: Vec<KeptCopyRef>,
     pub warnings: Vec<String>,
     pub next_actions: Vec<String>,
@@ -158,15 +133,11 @@ pub struct CompileReport {
 /// Complete machine-readable report returned by `clean(...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanReport {
-    pub scope: CompileScope,
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
     pub removed: Vec<AppliedAction>,
     pub retained_shared: Vec<AppliedAction>,
-    pub agents_md_changes: Vec<AgentsMdResult>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_exclude: Option<GitExcludeResult>,
     pub kept_copies: Vec<KeptCopyRef>,
     pub warnings: Vec<String>,
 }
@@ -215,20 +186,17 @@ pub struct ScenePreview {
 #[derive(Debug, Clone)]
 pub struct ScenePreviewRequest<'a> {
     pub scene_id: &'a str,
-    pub scope: CompileScope,
-    pub project_root: Option<&'a Path>,
     pub user_home: &'a Path,
     pub target: Option<ToolTarget>,
     pub allow_downgrade: bool,
 }
 
-type ArtifactGroupKey = (String, String, PathBuf, String);
-type CleanGroupMap = std::collections::BTreeMap<ArtifactGroupKey, Vec<(DeployScope, DeploymentRecord)>>;
+type ArtifactGroupKey = (PathBuf, String);
+type CleanGroupMap = std::collections::BTreeMap<ArtifactGroupKey, Vec<DeploymentRecord>>;
 
 /// Internal unit of work prepared for one `(ResolvedTargetDir, artifact_name)` pair.
 struct PreparedWrite<'a> {
     scope: DeployScope,
-    project_root_str: String,
     resolved: &'a ResolvedTargetDir,
     artifact_name: String,
     target_path: PathBuf,
@@ -249,7 +217,6 @@ struct PreparedWrite<'a> {
 /// Internal unit of work for removing a previously deployed stale artifact.
 struct PreparedStaleRemoval {
     scope: DeployScope,
-    project_root_str: String,
     record: DeploymentRecord,
     target_path: PathBuf,
     skills_dir: PathBuf,
@@ -303,10 +270,6 @@ fn build_replace_policy(
 fn rewrite_target_cache_key(rt: &PathRewriteTarget) -> String {
     match rt {
         PathRewriteTarget::ClaudeSkillDir => "claude".to_string(),
-        PathRewriteTarget::ProjectRelative {
-            rel_skills_dir,
-            artifact_name,
-        } => format!("proj:{rel_skills_dir}/{artifact_name}"),
         PathRewriteTarget::GlobalRelative { abs_scene_dir } => {
             format!("global:{}", abs_scene_dir.display())
         }
@@ -316,9 +279,7 @@ fn rewrite_target_cache_key(rt: &PathRewriteTarget) -> String {
 #[allow(clippy::too_many_arguments)]
 fn prepare_artifact_set_writes<'a>(
     scope: DeployScope,
-    project_root_str: &str,
     sync_mode: SyncMode,
-    git_strategy: GitStrategy,
     strict_sandbox: bool,
     budget_guard: &crate::schema::BudgetGuard,
     targets: &'a [ResolvedTargetDir],
@@ -350,9 +311,7 @@ fn prepare_artifact_set_writes<'a>(
                 decide_sync_mode(&SyncModeContext {
                     tier: ArtifactTier::Tier0,
                     target: owner_tool.clone(),
-                    scope,
                     configured_mode: sync_mode,
-                    git_strategy,
                     strict_sandbox,
                     has_escaping_internal_symlinks: escaping,
                     is_windows: cfg!(windows),
@@ -381,7 +340,6 @@ fn prepare_artifact_set_writes<'a>(
 
             writes.push(PreparedWrite {
                 scope,
-                project_root_str: project_root_str.to_string(),
                 resolved,
                 artifact_name: direct.artifact_name.clone(),
                 target_path,
@@ -430,9 +388,7 @@ fn prepare_artifact_set_writes<'a>(
             let effective_mode = decide_sync_mode(&SyncModeContext {
                 tier: ArtifactTier::Tier0Stub,
                 target: resolved.primary_tool.clone(),
-                scope,
                 configured_mode: sync_mode,
-                git_strategy,
                 strict_sandbox,
                 has_escaping_internal_symlinks: false,
                 is_windows: cfg!(windows),
@@ -453,7 +409,6 @@ fn prepare_artifact_set_writes<'a>(
 
             writes.push(PreparedWrite {
                 scope,
-                project_root_str: project_root_str.to_string(),
                 resolved,
                 artifact_name: stub.artifact_name.clone(),
                 target_path,
@@ -475,8 +430,7 @@ fn prepare_artifact_set_writes<'a>(
         // Tier 1 materialized scene packages (deduplicated per unique rewrite_target!)
         for scene in scenes {
             let target_path = resolved.skills_dir.join(&scene.artifact_name);
-            let rewrite_target =
-                PathRewriteTarget::from_resolved(scope, resolved, &scene.artifact_name);
+            let rewrite_target = PathRewriteTarget::from_resolved(resolved, &scene.artifact_name);
             let scene_cache_key = (
                 scene.scene_id.clone(),
                 rewrite_target_cache_key(&rewrite_target),
@@ -517,7 +471,6 @@ fn prepare_artifact_set_writes<'a>(
 
             writes.push(PreparedWrite {
                 scope,
-                project_root_str: project_root_str.to_string(),
                 resolved,
                 artifact_name: scene.artifact_name.clone(),
                 target_path,
@@ -548,11 +501,6 @@ fn prepare_scope_writes<'a>(
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<PreparedWrite<'a>>, Vec<PreparedStaleRemoval>)> {
     let effective_force = opts.force || opts.takeover;
-    let project_root_str = scope_plan
-        .project_root
-        .as_deref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
 
     let mut writes = Vec::new();
     let mut planned_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
@@ -561,9 +509,7 @@ fn prepare_scope_writes<'a>(
 
     prepare_artifact_set_writes(
         scope_plan.scope,
-        &project_root_str,
         scope_plan.sync_mode,
-        scope_plan.git_strategy,
         scope_plan.strict_sandbox,
         &scope_plan.budget_guard,
         &scope_plan.targets,
@@ -580,33 +526,6 @@ fn prepare_scope_writes<'a>(
         &mut writes,
         warnings,
     )?;
-
-    // Subdirectory-scoped placements (`<project>/<subdir>/<tool_skills_dir>/`)
-    for sub in &scope_plan.subdir_plans {
-        let sub_preview = preview_root.join("subdir").join(sub.rel_path.replace('/', "_"));
-        let sub_root_str = sub.subdir_root.to_string_lossy().into_owned();
-        prepare_artifact_set_writes(
-            scope_plan.scope,
-            &sub_root_str,
-            scope_plan.sync_mode,
-            scope_plan.git_strategy,
-            scope_plan.strict_sandbox,
-            &scope_plan.budget_guard,
-            &sub.targets,
-            &sub.direct_skills,
-            &sub.tier0_stubs,
-            &sub.scenes,
-            registry,
-            existing_deployments,
-            effective_force,
-            &sub_preview,
-            &mut stub_hash_cache,
-            &mut scene_hash_cache,
-            &mut planned_keys,
-            &mut writes,
-            warnings,
-        )?;
-    }
 
     // Identify stale deployments belonging to active effective tools that are no longer in the plan
     let active_tool_keys: BTreeSet<&str> = scope_plan
@@ -634,7 +553,6 @@ fn prepare_scope_writes<'a>(
         let policy = build_replace_policy(Some(dep), effective_force);
         stale.push(PreparedStaleRemoval {
             scope: scope_plan.scope,
-            project_root_str: dep.project_root.clone(),
             record: dep.clone(),
             target_path,
             skills_dir,
@@ -672,49 +590,30 @@ fn plan_takeover_removals(
     let mut scan_dirs: Vec<(DeployScope, PathBuf, String, &'static str)> = Vec::new();
     let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
-    if let Some(ref g) = plan.global {
-        for resolved in &g.targets {
-            if seen_dirs.insert(resolved.skills_dir.clone()) {
-                let label = if resolved.is_shared {
-                    "agents-shared".to_string()
-                } else {
-                    resolved.primary_tool.as_str().to_string()
-                };
-                scan_dirs.push((
-                    DeployScope::Global,
-                    resolved.skills_dir.clone(),
-                    label,
-                    "primary",
-                ));
-            }
-        }
-        for extra in registry.resolve_takeover_additional_global_dirs(user_home, &g.effective_tools) {
-            if seen_dirs.insert(extra.skills_dir.clone()) {
-                scan_dirs.push((
-                    DeployScope::Global,
-                    extra.skills_dir,
-                    extra.label,
-                    "additional_scan_dir",
-                ));
-            }
+    let g = &plan.global;
+    for resolved in &g.targets {
+        if seen_dirs.insert(resolved.skills_dir.clone()) {
+            let label = if resolved.is_shared {
+                "agents-shared".to_string()
+            } else {
+                resolved.primary_tool.as_str().to_string()
+            };
+            scan_dirs.push((
+                DeployScope::Global,
+                resolved.skills_dir.clone(),
+                label,
+                "primary",
+            ));
         }
     }
-
-    if let Some(ref p) = plan.project {
-        for resolved in &p.targets {
-            if seen_dirs.insert(resolved.skills_dir.clone()) {
-                let label = if resolved.is_shared {
-                    "agents-shared".to_string()
-                } else {
-                    resolved.primary_tool.as_str().to_string()
-                };
-                scan_dirs.push((
-                    DeployScope::Project,
-                    resolved.skills_dir.clone(),
-                    label,
-                    "primary",
-                ));
-            }
+    for extra in registry.resolve_takeover_additional_global_dirs(user_home, &g.effective_tools) {
+        if seen_dirs.insert(extra.skills_dir.clone()) {
+            scan_dirs.push((
+                DeployScope::Global,
+                extra.skills_dir,
+                extra.label,
+                "additional_scan_dir",
+            ));
         }
     }
 
@@ -874,19 +773,6 @@ fn check_write_drift(write: &PreparedWrite<'_>, drift: &mut Vec<DriftItem>) -> R
     Ok(())
 }
 
-fn collect_anchor_summaries(scope_plan: &ScopePlan) -> Vec<AnchorSceneSummary> {
-    scope_plan
-        .scenes
-        .iter()
-        .map(|s| AnchorSceneSummary {
-            scene_id: s.scene_id.clone(),
-            artifact_name: s.artifact_name.clone(),
-            description: s.trigger.description.clone(),
-            member_count: s.members.len(),
-        })
-        .collect()
-}
-
 fn expected_src_for_deployment(paths: &SkillScenePaths, dep: &DeploymentRecord) -> Option<PathBuf> {
     if dep.tier == ArtifactTier::Tier0.as_str() {
         dep.source_skill_id.as_deref().map(|id| paths.skill_dir(id))
@@ -895,55 +781,8 @@ fn expected_src_for_deployment(paths: &SkillScenePaths, dep: &DeploymentRecord) 
     }
 }
 
-fn collect_project_exclude_entries(
-    scope_plan: &ScopePlan,
-    agents_md_results: &[AgentsMdResult],
-) -> Vec<String> {
-    let mut entries = Vec::new();
-    for resolved in &scope_plan.targets {
-        let Some(ref rel_dir) = resolved.rel_skills_dir else {
-            continue;
-        };
-        for direct in &scope_plan.direct_skills {
-            entries.push(format!("{rel_dir}/{}", direct.artifact_name));
-        }
-        for stub in &scope_plan.tier0_stubs {
-            entries.push(format!("{rel_dir}/{}", stub.artifact_name));
-        }
-        for scene in &scope_plan.scenes {
-            entries.push(format!("{rel_dir}/{}", scene.artifact_name));
-        }
-    }
-    for sub in &scope_plan.subdir_plans {
-        for resolved in &sub.targets {
-            let Some(ref rel_dir) = resolved.rel_skills_dir else {
-                continue;
-            };
-            for direct in &sub.direct_skills {
-                entries.push(format!("{rel_dir}/{}", direct.artifact_name));
-            }
-            for stub in &sub.tier0_stubs {
-                entries.push(format!("{rel_dir}/{}", stub.artifact_name));
-            }
-            for scene in &sub.scenes {
-                entries.push(format!("{rel_dir}/{}", scene.artifact_name));
-            }
-        }
-    }
-    if scope_plan.has_local_override {
-        entries.push(".skillscene.local.yaml".to_string());
-    }
-    for res in agents_md_results {
-        if res.needs_git_exclude {
-            entries.push(res.rel_path.clone());
-        }
-    }
-    entries
-}
-
-/// Compiles declarative Tier 0 + Tier 1 artifacts to Top 5 host targets with full
-/// ReplacePolicy, shared-directory protection, `AGENTS.md` red lines, `.git/info/exclude`,
-/// lightweight pre-compile snapshots, and `--dry-run` / `--check` CI drift support.
+/// Compiles declarative Tier 0 + Tier 0-Stub + Tier 1 artifacts to configured host targets with full
+/// ReplacePolicy, shared-directory protection, lightweight pre-compile snapshots, and `--dry-run` / `--check` drift support.
 pub fn compile(
     paths: &SkillScenePaths,
     db: &mut StateDb,
@@ -962,8 +801,6 @@ pub fn compile(
         paths,
         db,
         &PlanRequest {
-            scope: opts.scope,
-            project_root: opts.project_root.as_deref(),
             user_home: &opts.user_home,
             target_filter: opts.targets.as_deref(),
             allow_downgrade: opts.allow_downgrade,
@@ -989,46 +826,15 @@ pub fn compile(
     }
     let _preview_cleanup = PreviewCleanup(preview_base.clone());
 
-    let mut all_writes: Vec<PreparedWrite<'_>> = Vec::new();
-    let mut all_stale: Vec<PreparedStaleRemoval> = Vec::new();
-
-    if let Some(ref g) = plan.global {
-        let existing = db.list_deployments(Some("global"), Some(""))?;
-        let (w, s) = prepare_scope_writes(
-            g,
-            &registry,
-            &existing,
-            opts,
-            &preview_base.join("global"),
-            &mut warnings,
-        )?;
-        all_writes.extend(w);
-        all_stale.extend(s);
-    }
-
-    if let Some(ref p) = plan.project {
-        let proj_str = p
-            .project_root
-            .as_deref()
-            .map(|r| r.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let proj_prefix = format!("{}/", proj_str.trim_end_matches('/'));
-        let existing: Vec<DeploymentRecord> = db
-            .list_deployments(Some("project"), None)?
-            .into_iter()
-            .filter(|d| d.project_root == proj_str || d.project_root.starts_with(&proj_prefix))
-            .collect();
-        let (w, s) = prepare_scope_writes(
-            p,
-            &registry,
-            &existing,
-            opts,
-            &preview_base.join("project"),
-            &mut warnings,
-        )?;
-        all_writes.extend(w);
-        all_stale.extend(s);
-    }
+    let existing = db.list_deployments(Some("global"), Some(""))?;
+    let (all_writes, all_stale) = prepare_scope_writes(
+        &plan.global,
+        &registry,
+        &existing,
+        opts,
+        &preview_base.join("global"),
+        &mut warnings,
+    )?;
 
     // Plan Takeover mode unmanaged/legacy cleanup (if requested and not in `--check` mode)
     let takeover_plans = if opts.takeover && !opts.check {
@@ -1120,26 +926,6 @@ pub fn compile(
         }
     }
 
-    // Pre-flight check project AGENTS.md red lines (dry-run check before writing anything)
-    let mut agents_md_preview = Vec::new();
-    if let Some(ref p) = plan.project {
-        if let Some(ref proj_root) = p.project_root {
-            let summaries = collect_anchor_summaries(p);
-            agents_md_preview = sync_agents_md_anchors(
-                proj_root,
-                &p.effective_tools,
-                p.git_strategy,
-                p.agents_md,
-                &summaries,
-                p.tier2_pool_ids.len(),
-                true,
-            )?;
-            for item in &agents_md_preview {
-                warnings.extend(item.warnings.clone());
-            }
-        }
-    }
-
     // ---- `--check` CI drift detection mode (read-only) ----
     if opts.check {
         let mut drift = Vec::new();
@@ -1172,72 +958,8 @@ pub fn compile(
             }
         }
 
-        let mut git_exclude_res = None;
-        let mut lockfile_path = None;
-        if let Some(ref p) = plan.project {
-            if let Some(ref proj_root) = p.project_root {
-                for a in &agents_md_preview {
-                    if a.changed {
-                        drift.push(DriftItem {
-                            kind: "agents_md_drift".to_string(),
-                            path: a.file_path.to_string_lossy().into_owned(),
-                            detail: format!(
-                                "Managed block in '{}' is out of sync with declaration",
-                                a.rel_path
-                            ),
-                        });
-                    }
-                }
-                let exclude_entries = match p.git_strategy {
-                    GitStrategy::LocalExclude => {
-                        collect_project_exclude_entries(p, &agents_md_preview)
-                    }
-                    GitStrategy::RepoCommitted => Vec::new(),
-                };
-                let ge = sync_git_exclude(proj_root, &exclude_entries, true)?;
-                if ge.is_git_repo && ge.changed {
-                    drift.push(DriftItem {
-                        kind: "git_exclude_drift".to_string(),
-                        path: ge
-                            .exclude_file
-                            .as_ref()
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        detail: ".git/info/exclude managed block is out of sync".to_string(),
-                    });
-                }
-                git_exclude_res = Some(ge);
-
-                let lf_path = proj_root.join("skillscene.lock");
-                if lf_path.is_file() {
-                    lockfile_path = Some(lf_path.clone());
-                    let expected_lock = build_lockfile_from_plan(&plan);
-                    match Lockfile::load(&lf_path) {
-                        Ok(current_lock) => {
-                            if current_lock != expected_lock {
-                                drift.push(DriftItem {
-                                    kind: "lockfile_drift".to_string(),
-                                    path: lf_path.to_string_lossy().into_owned(),
-                                    detail: "skillscene.lock differs from current resolved skills"
-                                        .to_string(),
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            drift.push(DriftItem {
-                                kind: "lockfile_drift".to_string(),
-                                path: lf_path.to_string_lossy().into_owned(),
-                                detail: format!("skillscene.lock failed validation: {err}"),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
         let in_sync = drift.is_empty();
         return Ok(CompileReport {
-            scope: opts.scope,
             dry_run: opts.dry_run,
             check: true,
             in_sync,
@@ -1246,10 +968,6 @@ pub fn compile(
             removed: Vec::new(),
             takeover_removed: Vec::new(),
             drift,
-            agents_md_changes: agents_md_preview,
-            git_exclude: git_exclude_res,
-            lockfile_path,
-            lockfile_updated: false,
             kept_copies: Vec::new(),
             warnings,
             next_actions,
@@ -1307,24 +1025,7 @@ pub fn compile(
             })
             .collect();
 
-        let git_exclude_res = if let Some(ref p) = plan.project {
-            if let Some(ref proj_root) = p.project_root {
-                let entries = match p.git_strategy {
-                    GitStrategy::LocalExclude => {
-                        collect_project_exclude_entries(p, &agents_md_preview)
-                    }
-                    GitStrategy::RepoCommitted => Vec::new(),
-                };
-                Some(sync_git_exclude(proj_root, &entries, true)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         return Ok(CompileReport {
-            scope: opts.scope,
             dry_run: true,
             check: false,
             in_sync: false,
@@ -1333,13 +1034,6 @@ pub fn compile(
             removed,
             takeover_removed,
             drift: Vec::new(),
-            agents_md_changes: agents_md_preview,
-            git_exclude: git_exclude_res,
-            lockfile_path: plan
-                .project
-                .as_ref()
-                .and_then(|p| p.project_root.as_ref().map(|r| r.join("skillscene.lock"))),
-            lockfile_updated: false,
             kept_copies: Vec::new(),
             warnings,
             next_actions,
@@ -1355,15 +1049,10 @@ pub fn compile(
         db,
         CreateSnapshotRequest {
             reason: if opts.takeover {
-                format!("pre-compile:takeover:{}", opts.scope.as_str())
+                "pre-compile:takeover:global".to_string()
             } else {
-                format!("pre-compile:{}", opts.scope.as_str())
+                "pre-compile:global".to_string()
             },
-            scope: opts.scope.as_str().to_string(),
-            project_root: plan
-                .project
-                .as_ref()
-                .and_then(|p| p.project_root.clone()),
             kept_copies: Vec::new(),
         },
     )?;
@@ -1468,8 +1157,8 @@ pub fn compile(
         let target_dir_str = w.resolved.skills_dir.to_string_lossy().into_owned();
         for tool in &w.resolved.owner_tools {
             db.upsert_deployment(&DeploymentRecord {
-                scope: w.scope.as_str().to_string(),
-                project_root: w.project_root_str.clone(),
+                scope: "global".to_string(),
+                project_root: String::new(),
                 target_tool: tool.as_str().to_string(),
                 target_dir: target_dir_str.clone(),
                 artifact_name: w.artifact_name.clone(),
@@ -1487,7 +1176,7 @@ pub fn compile(
             &w.artifact_name,
             &w.resolved.owner_tools,
             w.scope,
-            &w.project_root_str,
+            "",
         )?;
 
         actions.push(AppliedAction {
@@ -1509,18 +1198,12 @@ pub fn compile(
     let mut removed = Vec::new();
     let mut stale_groups: BTreeMap<ArtifactGroupKey, Vec<PreparedStaleRemoval>> = BTreeMap::new();
     for stale in all_stale {
-        let key = (
-            stale.scope.as_str().to_string(),
-            stale.project_root_str.clone(),
-            stale.skills_dir.clone(),
-            stale.record.artifact_name.clone(),
-        );
+        let key = (stale.skills_dir.clone(), stale.record.artifact_name.clone());
         stale_groups.entry(key).or_default().push(stale);
     }
 
-    for ((_, _, skills_dir, artifact_name), group) in stale_groups {
+    for ((skills_dir, artifact_name), group) in stale_groups {
         let scope = group[0].scope;
-        let project_root_str = group[0].project_root_str.clone();
         let target_path = group[0].target_path.clone();
         let tier = group[0].record.tier.clone();
         let mode =
@@ -1531,12 +1214,7 @@ pub fn compile(
         let owner_tools: Vec<ToolTarget> = group.iter().map(|s| s.tool.clone()).collect();
 
         for tool in &owner_tools {
-            db.delete_deployment(
-                scope.as_str(),
-                &project_root_str,
-                tool.as_str(),
-                &artifact_name,
-            )?;
+            db.delete_deployment("global", "", tool.as_str(), &artifact_name)?;
         }
 
         let remaining_owners = release_shared_owners_and_refcount(
@@ -1545,7 +1223,7 @@ pub fn compile(
             &artifact_name,
             &owner_tools,
             scope,
-            &project_root_str,
+            "",
         )?;
 
         if remaining_owners > 0 {
@@ -1631,57 +1309,7 @@ pub fn compile(
         fs::write(snap_file, serde_json::to_string_pretty(&snap)?)?;
     }
 
-    // Apply project AGENTS.md, .git/info/exclude, and skillscene.lock
-    let mut agents_md_changes = Vec::new();
-    let mut git_exclude_res = None;
-    let mut lockfile_path = None;
-    let mut lockfile_updated = false;
-
-    if let Some(ref p) = plan.project {
-        if let Some(ref proj_root) = p.project_root {
-            let summaries = collect_anchor_summaries(p);
-            agents_md_changes = sync_agents_md_anchors(
-                proj_root,
-                &p.effective_tools,
-                p.git_strategy,
-                p.agents_md,
-                &summaries,
-                p.tier2_pool_ids.len(),
-                false,
-            )?;
-
-            let exclude_entries = match p.git_strategy {
-                GitStrategy::LocalExclude => collect_project_exclude_entries(p, &agents_md_changes),
-                GitStrategy::RepoCommitted => Vec::new(),
-            };
-            let ge = sync_git_exclude(proj_root, &exclude_entries, false)?;
-            if !ge.is_git_repo && p.git_strategy == GitStrategy::LocalExclude {
-                warnings.push(
-                    "Project root is not a Git repository; skipped updating .git/info/exclude"
-                        .to_string(),
-                );
-            }
-            git_exclude_res = Some(ge);
-
-            if opts.write_lockfile || p.git_strategy == GitStrategy::RepoCommitted {
-                let lf_path = proj_root.join("skillscene.lock");
-                let lock = build_lockfile_from_plan(&plan);
-                let prev = if lf_path.is_file() {
-                    Lockfile::load(&lf_path).ok()
-                } else {
-                    None
-                };
-                if prev.as_ref() != Some(&lock) {
-                    lock.save(&lf_path)?;
-                    lockfile_updated = true;
-                }
-                lockfile_path = Some(lf_path);
-            }
-        }
-    }
-
     Ok(CompileReport {
-        scope: opts.scope,
         dry_run: false,
         check: false,
         in_sync: true,
@@ -1690,18 +1318,14 @@ pub fn compile(
         removed,
         takeover_removed,
         drift: Vec::new(),
-        agents_md_changes,
-        git_exclude: git_exclude_res,
-        lockfile_path,
-        lockfile_updated,
         kept_copies,
         warnings,
         next_actions,
     })
 }
 
-/// Removes managed compiled artifacts for the requested scope and targets, respecting
-/// `ReplacePolicy`, shared-directory ownership reference counts, `AGENTS.md`, and `.git/info/exclude`.
+/// Removes managed compiled artifacts for global targets, respecting
+/// `ReplacePolicy` and shared-directory ownership reference counts.
 pub fn clean(
     paths: &SkillScenePaths,
     db: &mut StateDb,
@@ -1716,56 +1340,31 @@ pub fn clean(
     };
 
     let mut warnings = Vec::new();
-    let mut target_deployments: Vec<(DeployScope, DeploymentRecord)> = Vec::new();
-
-    if opts.scope.includes_global() {
-        for dep in db.list_deployments(Some("global"), Some(""))? {
-            target_deployments.push((DeployScope::Global, dep));
-        }
-    }
-
-    if opts.scope.includes_project() {
-        if let Some(ref proj_root) = opts.project_root {
-            let proj_str = proj_root.to_string_lossy().into_owned();
-            for dep in db.list_deployments(Some("project"), Some(&proj_str))? {
-                target_deployments.push((DeployScope::Project, dep));
-            }
-        } else if opts.scope == CompileScope::Project {
-            return Err(AppError::invalid_config(
-                "Project scope clean requires project_root",
-            ));
-        }
-    }
+    let mut target_deployments: Vec<DeploymentRecord> = db.list_deployments(Some("global"), Some(""))?;
 
     // Apply optional target tool filter
     if let Some(ref filter) = opts.targets {
         if !filter.is_empty() {
             let allowed: BTreeSet<&str> = filter.iter().map(|t| t.as_str()).collect();
-            target_deployments.retain(|(_, d)| allowed.contains(d.target_tool.as_str()));
+            target_deployments.retain(|d| allowed.contains(d.target_tool.as_str()));
         }
     }
 
     // Group deployments by physical artifact path so multi-tool shared clean releases
     // all selected owners in this batch before checking remaining refcount.
     let mut clean_groups: CleanGroupMap = std::collections::BTreeMap::new();
-    for (scope, dep) in target_deployments {
-        let key = (
-            scope.as_str().to_string(),
-            dep.project_root.clone(),
-            PathBuf::from(&dep.target_dir),
-            dep.artifact_name.clone(),
-        );
-        clean_groups.entry(key).or_default().push((scope, dep));
+    for dep in target_deployments {
+        let key = (PathBuf::from(&dep.target_dir), dep.artifact_name.clone());
+        clean_groups.entry(key).or_default().push(dep);
     }
 
     // Pre-flight checks
-    for ((_, _, skills_dir, artifact_name), group) in &clean_groups {
-        let scope = group[0].0;
-        let dep = &group[0].1;
+    for ((skills_dir, artifact_name), group) in &clean_groups {
+        let dep = &group[0];
         let target_path = skills_dir.join(artifact_name);
         if let Some(impact) = check_shared_dir_impact(
             skills_dir,
-            scope,
+            DeployScope::Global,
             Some(artifact_name),
             db,
             !opts.dry_run,
@@ -1781,7 +1380,7 @@ pub fn clean(
         }
         if !opts.dry_run {
             let batch_tools: BTreeSet<&str> =
-                group.iter().map(|(_, d)| d.target_tool.as_str()).collect();
+                group.iter().map(|d| d.target_tool.as_str()).collect();
             let owners = db.list_shared_dir_owners(&dep.target_dir, artifact_name)?;
             let remaining_other_owners = owners
                 .iter()
@@ -1804,9 +1403,7 @@ pub fn clean(
             paths,
             db,
             CreateSnapshotRequest {
-                reason: format!("pre-clean:{}", opts.scope.as_str()),
-                scope: opts.scope.as_str().to_string(),
-                project_root: opts.project_root.clone(),
+                reason: "pre-clean:global".to_string(),
                 kept_copies: Vec::new(),
             },
         )?;
@@ -1819,12 +1416,11 @@ pub fn clean(
     let mut retained_shared = Vec::new();
     let mut kept_copies = Vec::new();
 
-    for ((_, _, skills_dir, artifact_name), group) in clean_groups {
-        let scope = group[0].0;
-        let rep = &group[0].1;
+    for ((skills_dir, artifact_name), group) in clean_groups {
+        let rep = &group[0];
         let owner_tools: Vec<ToolTarget> = group
             .iter()
-            .filter_map(|(_, d)| d.target_tool.parse::<ToolTarget>().ok())
+            .filter_map(|d| d.target_tool.parse::<ToolTarget>().ok())
             .collect();
         if owner_tools.is_empty() {
             continue;
@@ -1834,7 +1430,7 @@ pub fn clean(
 
         let remaining = if opts.dry_run {
             let batch_tools: BTreeSet<&str> =
-                group.iter().map(|(_, d)| d.target_tool.as_str()).collect();
+                group.iter().map(|d| d.target_tool.as_str()).collect();
             let owners = db.list_shared_dir_owners(&rep.target_dir, &artifact_name)?;
             owners
                 .iter()
@@ -1846,26 +1442,21 @@ pub fn clean(
                 .count()
         } else {
             for tool in &owner_tools {
-                db.delete_deployment(
-                    scope.as_str(),
-                    &rep.project_root,
-                    tool.as_str(),
-                    &artifact_name,
-                )?;
+                db.delete_deployment("global", "", tool.as_str(), &artifact_name)?;
             }
             release_shared_owners_and_refcount(
                 db,
                 &skills_dir,
                 &artifact_name,
                 &owner_tools,
-                scope,
-                &rep.project_root,
+                DeployScope::Global,
+                "",
             )?
         };
 
         if remaining > 0 {
             retained_shared.push(AppliedAction {
-                scope,
+                scope: DeployScope::Global,
                 primary_tool: owner_tools[0].clone(),
                 owner_tools,
                 target_path,
@@ -1893,7 +1484,7 @@ pub fn clean(
             kept_copies.push(kc.clone());
         }
         removed.push(AppliedAction {
-            scope,
+            scope: DeployScope::Global,
             primary_tool: owner_tools[0].clone(),
             owner_tools,
             target_path,
@@ -1906,28 +1497,11 @@ pub fn clean(
         });
     }
 
-    // Clean project managed blocks & git exclude when cleaning whole project scope (no partial tool filter)
-    let mut agents_md_changes = Vec::new();
-    let mut git_exclude_res = None;
-    let cleaning_all_project_tools = opts.targets.as_ref().is_none_or(|t| t.is_empty());
-    if opts.scope.includes_project() && cleaning_all_project_tools {
-        if let Some(ref proj_root) = opts.project_root {
-            let strategy = ProjectConfig::load_with_local(proj_root)
-                .map(|l| l.config.git_strategy)
-                .unwrap_or(GitStrategy::LocalExclude);
-            agents_md_changes = clean_agents_md_anchors(proj_root, strategy, opts.dry_run)?;
-            git_exclude_res = Some(sync_git_exclude(proj_root, &[], opts.dry_run)?);
-        }
-    }
-
     Ok(CleanReport {
-        scope: opts.scope,
         dry_run: opts.dry_run,
         snapshot_id,
         removed,
         retained_shared,
-        agents_md_changes,
-        git_exclude: git_exclude_res,
         kept_copies,
         warnings,
     })
@@ -1946,40 +1520,23 @@ pub fn preview_scene(
         paths,
         db,
         &PlanRequest {
-            scope: req.scope,
-            project_root: req.project_root,
             user_home: req.user_home,
             target_filter: target_filter.as_deref(),
             allow_downgrade: req.allow_downgrade,
         },
     )?;
 
-    // Prefer project scope when present and contains the scene; otherwise fall back to global scope.
-    let (scope_plan, scene) = match (plan.project.as_ref(), plan.global.as_ref()) {
-        (Some(p), _) if p.scenes.iter().any(|s| s.scene_id == req.scene_id) => {
-            let sc = p
-                .scenes
-                .iter()
-                .find(|s| s.scene_id == req.scene_id)
-                .unwrap();
-            (p, sc)
-        }
-        (_, Some(g)) if g.scenes.iter().any(|s| s.scene_id == req.scene_id) => {
-            let sc = g
-                .scenes
-                .iter()
-                .find(|s| s.scene_id == req.scene_id)
-                .unwrap();
-            (g, sc)
-        }
-        _ => {
-            return Err(AppError::not_found(format!(
-                "Scene '{}' not found in requested scope ({})",
-                req.scene_id,
-                req.scope.as_str()
-            )));
-        }
-    };
+    let scope_plan = &plan.global;
+    let scene = scope_plan
+        .scenes
+        .iter()
+        .find(|s| s.scene_id == req.scene_id)
+        .ok_or_else(|| {
+            AppError::not_found(format!(
+                "Scene '{}' not found or disabled in scenes.yaml",
+                req.scene_id
+            ))
+        })?;
 
     let resolved = req
         .target
@@ -1997,8 +1554,7 @@ pub fn preview_scene(
         .target
         .clone()
         .unwrap_or_else(|| resolved.primary_tool.clone());
-    let rewrite_target =
-        PathRewriteTarget::from_resolved(scope_plan.scope, resolved, &scene.artifact_name);
+    let rewrite_target = PathRewriteTarget::from_resolved(resolved, &scene.artifact_name);
 
     let (rendered_skill_md, entry_body_bytes) =
         render_scene_entry_skill_md(scene, &rewrite_target, &scope_plan.budget_guard)?;
@@ -2058,46 +1614,11 @@ pub fn preview_scene(
     })
 }
 
-/// Convenience helper re-exported for diagnostics/status commands: resolves write targets for a scope.
-pub fn resolve_scope_targets(
-    scope: DeployScope,
-    user_home: &Path,
-    project_root: Option<&Path>,
-    targets: &[ToolTarget],
-) -> Result<Vec<ResolvedTargetDir>> {
-    match scope {
-        DeployScope::Global => resolve_global_write_targets(user_home, targets),
-        DeployScope::Project => {
-            let root = project_root.ok_or_else(|| {
-                AppError::invalid_config("Project scope requires project_root")
-            })?;
-            resolve_project_write_targets(root, targets)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::ErrorCode;
-    use std::process::Command;
     use tempfile::TempDir;
-    use walkdir::WalkDir;
-
-    fn run_git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 
     fn seed_store_skill(paths: &SkillScenePaths, id: &str, with_script: bool, ref_file: Option<&str>) {
         let dir = paths.skill_dir(id);
@@ -2118,333 +1639,6 @@ mod tests {
             fs::create_dir_all(dir.join("scripts")).unwrap();
             fs::write(dir.join("scripts/run.sh"), "#!/bin/sh\necho ok\n").unwrap();
         }
-    }
-
-    #[test]
-    fn end_to_end_project_compile_dedup_check_and_shared_refcount_clean() {
-        let tmp = TempDir::new().unwrap();
-        let user_home = tmp.path().join("user");
-        let ss_home = user_home.join(".skillscene");
-        let repo = tmp.path().join("repo");
-        fs::create_dir_all(&user_home).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-
-        run_git(&repo, &["init"]);
-        run_git(&repo, &["config", "user.email", "test@skillscene.dev"]);
-        run_git(&repo, &["config", "user.name", "SkillScene Test"]);
-
-        let paths = SkillScenePaths::from_home(&ss_home);
-        paths.ensure_layout().unwrap();
-        let mut db = StateDb::open(&paths.state_db()).unwrap();
-
-        seed_store_skill(&paths, "e2e-tests", true, None);
-        seed_store_skill(&paths, "react-rules", false, Some("references/hooks.md"));
-
-        fs::write(
-            paths.scenes_yaml(),
-            r#"
-version: 1
-defaults:
-  targets: [claude-code, codex, antigravity]
-scenes:
-  frontend:
-    trigger:
-      mode: explicit
-      description: "Frontend React and UI rules."
-      not_for: "Backend APIs"
-    skills:
-      - id: react-rules
-        use_when: "Writing React components"
-"#,
-        )
-        .unwrap();
-
-        fs::write(
-            repo.join(".skillscene.yaml"),
-            r#"
-version: 1
-project: web-app
-extends:
-  - global:frontend
-git_strategy: local-exclude
-targets: [claude-code, codex, antigravity, grok-build, gemini-cli]
-agents_md: off
-direct:
-  add:
-    - id: e2e-tests
-"#,
-        )
-        .unwrap();
-
-        let base_opts = CompileOptions {
-            scope: CompileScope::Project,
-            project_root: Some(repo.clone()),
-            user_home: user_home.clone(),
-            targets: None,
-            dry_run: false,
-            check: false,
-            force: false,
-            shared: false,
-            allow_downgrade: false,
-            write_lockfile: true,
-            takeover: false,
-        };
-
-        // 1. Dry-run succeeds without touching disk and warns about --shared
-        let dry = compile(
-            &paths,
-            &mut db,
-            &CompileOptions {
-                dry_run: true,
-                ..base_opts.clone()
-            },
-        )
-        .unwrap();
-        assert!(dry.dry_run);
-        assert!(!repo.join(".claude/skills").exists());
-        assert!(!repo.join(".agents/skills").exists());
-        assert!(dry.warnings.iter().any(|w| w.contains("--shared")));
-
-        // 2. Real compile without --shared MUST fail with E_SHARED_DIR_IMPACT
-        let err = compile(&paths, &mut db, &base_opts).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::E_SHARED_DIR_IMPACT);
-        assert!(!repo.join(".claude/skills").exists());
-
-        // 3. Real compile with --shared succeeds: deduplicates 4 tools into `.agents/skills` + Claude in `.claude/skills`
-        let res = compile(
-            &paths,
-            &mut db,
-            &CompileOptions {
-                shared: true,
-                ..base_opts.clone()
-            },
-        )
-        .unwrap();
-        assert!(res.snapshot_id.is_some());
-        assert!(res.lockfile_updated);
-        assert!(repo.join("skillscene.lock").is_file());
-        assert!(repo.join(".claude/skills/scene-frontend/SKILL.md").is_file());
-        assert!(repo.join(".agents/skills/scene-frontend/SKILL.md").is_file());
-        // Must NOT create duplicate .cursor/skills or .gemini/skills when deduplicated into .agents/skills
-        assert!(!repo.join(".cursor/skills").exists());
-        assert!(!repo.join(".gemini/skills").exists());
-
-        // Zero nested SKILL.md anywhere under references/
-        for dir in [
-            repo.join(".claude/skills/scene-frontend/references"),
-            repo.join(".agents/skills/scene-frontend/references"),
-        ] {
-            for entry in WalkDir::new(dir) {
-                let entry = entry.unwrap();
-                if entry.file_type().is_file() {
-                    assert!(
-                        !entry
-                            .file_name()
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case("skill.md"),
-                        "nested SKILL.md found at {:?}",
-                        entry.path()
-                    );
-                }
-            }
-        }
-
-        // .git/info/exclude contains managed entries
-        let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-        assert!(exclude.contains(".agents/skills/scene-frontend"));
-        assert!(exclude.contains(".claude/skills/e2e-tests"));
-
-        // 4. CI `--check` reports in_sync == true
-        let chk = compile(
-            &paths,
-            &mut db,
-            &CompileOptions {
-                check: true,
-                shared: true,
-                ..base_opts.clone()
-            },
-        )
-        .unwrap();
-        assert!(chk.in_sync, "unexpected drift: {:?}", chk.drift);
-
-        // Tamper with compiled scene -> `--check` detects drift AND normal compile triggers E_TARGET_CONFLICT
-        fs::write(
-            repo.join(".agents/skills/scene-frontend/LOCAL_EDIT.md"),
-            "tampered",
-        )
-        .unwrap();
-        let chk_drift = compile(
-            &paths,
-            &mut db,
-            &CompileOptions {
-                check: true,
-                shared: true,
-                ..base_opts.clone()
-            },
-        )
-        .unwrap();
-        assert!(!chk_drift.in_sync);
-        assert!(chk_drift
-            .drift
-            .iter()
-            .any(|d| d.kind == "modified_artifact"));
-
-        let conflict = compile(
-            &paths,
-            &mut db,
-            &CompileOptions {
-                shared: true,
-                ..base_opts.clone()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(conflict.code(), ErrorCode::E_TARGET_CONFLICT);
-
-        // `--force` backs up to kept-copies/ and restores clean state
-        let forced = compile(
-            &paths,
-            &mut db,
-            &CompileOptions {
-                shared: true,
-                force: true,
-                ..base_opts.clone()
-            },
-        )
-        .unwrap();
-        assert_eq!(forced.kept_copies.len(), 1);
-        assert!(Path::new(&forced.kept_copies[0].backup_path)
-            .join("LOCAL_EDIT.md")
-            .is_file());
-
-        // 5. Partial clean for `codex` alone MUST retain `.agents/skills/scene-frontend` because other tools still own it!
-        let partial_clean = clean(
-            &paths,
-            &mut db,
-            &CleanOptions {
-                scope: CompileScope::Project,
-                project_root: Some(repo.clone()),
-                user_home: user_home.clone(),
-                targets: Some(vec![ToolTarget::codex()]),
-                dry_run: false,
-                force: false,
-                shared: true,
-            },
-        )
-        .unwrap();
-        assert!(!partial_clean.retained_shared.is_empty());
-        assert!(repo.join(".agents/skills/scene-frontend/SKILL.md").is_file());
-
-        // Full project clean removes everything and clears .git/info/exclude
-        let full_clean = clean(
-            &paths,
-            &mut db,
-            &CleanOptions {
-                scope: CompileScope::Project,
-                project_root: Some(repo.clone()),
-                user_home,
-                targets: None,
-                dry_run: false,
-                force: false,
-                shared: true,
-            },
-        )
-        .unwrap();
-        assert!(full_clean.retained_shared.is_empty());
-        assert!(!repo.join(".agents/skills/scene-frontend").exists());
-        assert!(!repo.join(".claude/skills/e2e-tests").exists());
-        let exclude_after = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-        assert!(!exclude_after.contains(GIT_EXCLUDE_BEGIN));
-    }
-
-    #[test]
-    fn repo_committed_forces_physical_copy_and_allows_tracked_agents_md_managed_block() {
-        let tmp = TempDir::new().unwrap();
-        let user_home = tmp.path().join("user");
-        let ss_home = user_home.join(".skillscene");
-        let repo = tmp.path().join("repo");
-        fs::create_dir_all(&user_home).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-
-        run_git(&repo, &["init"]);
-        run_git(&repo, &["config", "user.email", "test@skillscene.dev"]);
-        run_git(&repo, &["config", "user.name", "SkillScene Test"]);
-        fs::write(repo.join("AGENTS.md"), "# Existing Team Rules\n").unwrap();
-        run_git(&repo, &["add", "AGENTS.md"]);
-        run_git(&repo, &["commit", "-m", "init"]);
-
-        let paths = SkillScenePaths::from_home(&ss_home);
-        paths.ensure_layout().unwrap();
-        let mut db = StateDb::open(&paths.state_db()).unwrap();
-        seed_store_skill(&paths, "git-workflow", false, None);
-        seed_store_skill(&paths, "react-rules", false, None);
-
-        fs::write(
-            paths.scenes_yaml(),
-            r#"
-version: 1
-scenes:
-  frontend:
-    trigger:
-      mode: agents_md
-      description: "Frontend craft rules."
-    skills:
-      - id: react-rules
-"#,
-        )
-        .unwrap();
-
-        fs::write(
-            repo.join(".skillscene.yaml"),
-            r#"
-version: 1
-project: team-app
-extends:
-  - global:frontend
-git_strategy: repo-committed
-targets: [claude-code, codex]
-agents_md: managed-block
-direct:
-  add:
-    - id: git-workflow
-"#,
-        )
-        .unwrap();
-
-        let res = compile(
-            &paths,
-            &mut db,
-            &CompileOptions {
-                scope: CompileScope::Project,
-                project_root: Some(repo.clone()),
-                user_home,
-                targets: None,
-                dry_run: false,
-                check: false,
-                force: false,
-                shared: true,
-                allow_downgrade: false,
-                write_lockfile: false,
-                takeover: false,
-            },
-        )
-        .unwrap();
-
-        // Tier 0 MUST be physical copy (not symlink) in repo-committed mode
-        assert!(!fs::symlink_metadata(repo.join(".claude/skills/git-workflow"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert!(!fs::symlink_metadata(repo.join(".agents/skills/git-workflow"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert!(res.lockfile_updated);
-
-        let agents_md = fs::read_to_string(repo.join("AGENTS.md")).unwrap();
-        assert!(agents_md.starts_with("# Existing Team Rules\n"));
-        assert!(agents_md.contains(MANAGED_BLOCK_BEGIN_PREFIX));
-        assert!(agents_md.contains("scene-frontend"));
-        assert!(!repo.join(FORBIDDEN_CODEX_OVERRIDE_FILE).exists());
     }
 
     #[test]
@@ -2487,17 +1681,8 @@ scenes:
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: user_home.clone(),
-                targets: None,
-                dry_run: false,
-                check: false,
-                force: false,
-                shared: false,
-                allow_downgrade: false,
-                write_lockfile: false,
-                takeover: false,
+                ..CompileOptions::default()
             },
         )
         .unwrap();
@@ -2545,17 +1730,8 @@ scenes: {}
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: user_home.clone(),
-                targets: None,
-                dry_run: false,
-                check: false,
-                force: false,
-                shared: false,
-                allow_downgrade: false,
-                write_lockfile: false,
-                takeover: false,
+                ..CompileOptions::default()
             },
         )
         .unwrap();
@@ -2594,17 +1770,8 @@ scenes: {}
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: user_home.clone(),
-                targets: None,
-                dry_run: false,
-                check: false,
-                force: false,
-                shared: false,
-                allow_downgrade: false,
-                write_lockfile: false,
-                takeover: false,
+                ..CompileOptions::default()
             },
         )
         .unwrap();
@@ -2615,90 +1782,11 @@ scenes: {}
     }
 
     #[test]
-    fn shared_agents_dir_honors_antigravity_copy_requirement_even_when_codex_is_first() {
-        let tmp = TempDir::new().unwrap();
-        let user_home = tmp.path().join("fake-home");
-        let ss_home = user_home.join(".skillscene");
-        let repo = tmp.path().join("repo");
-        fs::create_dir_all(&user_home).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-
-        let paths = SkillScenePaths::from_home(&ss_home);
-        paths.ensure_layout().unwrap();
-        let mut db = StateDb::open(&paths.state_db()).unwrap();
-
-        seed_store_skill(&paths, "playwright-e2e", true, None);
-        fs::write(
-            paths.scenes_yaml(),
-            "version: 1\ndefaults:\n  targets: [codex, antigravity]\n  sync_mode: auto\n",
-        )
-        .unwrap();
-
-        // Codex is listed BEFORE Antigravity, so primary_tool is Codex while owner_tools includes Antigravity.
-        fs::write(
-            repo.join(".skillscene.yaml"),
-            r#"
-version: 1
-project: web-app
-git_strategy: local-exclude
-targets: [codex, antigravity]
-agents_md: off
-direct:
-  add:
-    - id: playwright-e2e
-"#,
-        )
-        .unwrap();
-
-        let res = compile(
-            &paths,
-            &mut db,
-            &CompileOptions {
-                scope: CompileScope::Project,
-                project_root: Some(repo.clone()),
-                user_home,
-                targets: None,
-                dry_run: false,
-                check: false,
-                force: false,
-                shared: true,
-                allow_downgrade: false,
-                write_lockfile: false,
-                takeover: false,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(res.actions.len(), 1);
-        assert_eq!(res.actions[0].primary_tool, ToolTarget::codex());
-        assert_eq!(
-            res.actions[0].owner_tools,
-            vec![ToolTarget::codex(), ToolTarget::antigravity()]
-        );
-        assert_eq!(res.actions[0].sync_mode, EffectiveSyncMode::Copy);
-
-        let deployed = repo.join(".agents/skills/playwright-e2e");
-        let meta = fs::symlink_metadata(&deployed).unwrap();
-        assert!(
-            !meta.file_type().is_symlink(),
-            ".agents/skills/playwright-e2e must be a real directory copy when Antigravity shares .agents/skills"
-        );
-        assert!(meta.is_dir());
-        assert!(deployed.join("SKILL.md").is_file());
-    }
-
-    #[test]
     fn tier0_stub_end_to_end_compile_dedup_direct_precedence_preview_check_and_clean() {
         let tmp = TempDir::new().unwrap();
         let user_home = tmp.path().join("fake-home");
         let ss_home = user_home.join(".skillscene");
-        let repo = tmp.path().join("repo");
         fs::create_dir_all(&user_home).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-
-        run_git(&repo, &["init"]);
-        run_git(&repo, &["config", "user.email", "test@skillscene.dev"]);
-        run_git(&repo, &["config", "user.name", "SkillScene Test"]);
 
         let paths = SkillScenePaths::from_home(&ss_home);
         paths.ensure_layout().unwrap();
@@ -2727,6 +1815,8 @@ direct:
 version: 1
 defaults:
   targets: [claude-code, codex, antigravity]
+direct:
+  - id: git-workflow
 scenes:
   frontend:
     trigger:
@@ -2750,32 +1840,12 @@ scenes:
         )
         .unwrap();
 
-        fs::write(
-            repo.join(".skillscene.yaml"),
-            r#"
-version: 1
-project: web-app
-extends:
-  - global:frontend
-  - global:qa
-git_strategy: local-exclude
-targets: [claude-code, codex, antigravity]
-agents_md: off
-direct:
-  add:
-    - id: git-workflow
-"#,
-        )
-        .unwrap();
-
         // Preview scene BEFORE compile -> must match compiled output byte-for-byte
         let preview = preview_scene(
             &paths,
             &db,
             &ScenePreviewRequest {
                 scene_id: "frontend",
-                scope: CompileScope::Project,
-                project_root: Some(&repo),
                 user_home: &user_home,
                 target: Some(ToolTarget::codex()),
                 allow_downgrade: false,
@@ -2798,22 +1868,13 @@ direct:
             Some("Via scene-frontend, scene-qa")
         );
 
-        // Compile project scope with --shared
+        // Compile global scope
         let res = compile(
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Project,
-                project_root: Some(repo.clone()),
                 user_home: user_home.clone(),
-                targets: None,
-                dry_run: false,
-                check: false,
-                force: false,
-                shared: true,
-                allow_downgrade: false,
-                write_lockfile: true,
-                takeover: false,
+                ..CompileOptions::default()
             },
         )
         .unwrap();
@@ -2825,8 +1886,8 @@ direct:
             original_fork_md
         );
 
-        // 2. Top-level Tier 0-Stub materialized as physical Copy (NOT symlink) in both `.claude/skills` and `.agents/skills`
-        for base in [repo.join(".claude/skills"), repo.join(".agents/skills")] {
+        // 2. Top-level Tier 0-Stub materialized as physical Copy (NOT symlink) in both `.claude/skills` and `.codex/skills`
+        for base in [user_home.join(".claude/skills"), user_home.join(".codex/skills")] {
             let stub_dir = base.join("playwright-runner");
             let meta = fs::symlink_metadata(&stub_dir).unwrap();
             assert!(!meta.file_type().is_symlink(), "Tier 0-Stub must be Copy");
@@ -2862,37 +1923,20 @@ direct:
             );
         }
 
-        // Preview rendered SKILL.md matches compiled `.agents/skills/scene-frontend/SKILL.md` byte-for-byte
+        // Preview rendered SKILL.md matches compiled `.codex/skills/scene-frontend/SKILL.md` byte-for-byte
         assert_eq!(
-            fs::read_to_string(repo.join(".agents/skills/scene-frontend/SKILL.md")).unwrap(),
+            fs::read_to_string(user_home.join(".codex/skills/scene-frontend/SKILL.md")).unwrap(),
             preview.rendered_skill_md
         );
-
-        // .git/info/exclude includes Tier 0-Stub entries and git status is clean
-        let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
-        assert!(exclude.contains(".agents/skills/playwright-runner"));
-        assert!(exclude.contains(".claude/skills/playwright-runner"));
-
-        // Lockfile includes Tier 0-Stub
-        let lock = Lockfile::load(&repo.join("skillscene.lock")).unwrap();
-        assert!(lock.skills.contains_key("playwright-runner"));
 
         // `--check` reports in_sync == true
         let chk = compile(
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Project,
-                project_root: Some(repo.clone()),
                 user_home: user_home.clone(),
-                targets: None,
-                dry_run: false,
                 check: true,
-                force: false,
-                shared: true,
-                allow_downgrade: false,
-                write_lockfile: false,
-                takeover: false,
+                ..CompileOptions::default()
             },
         )
         .unwrap();
@@ -2903,9 +1947,7 @@ direct:
             &paths,
             &mut db,
             &CleanOptions {
-                scope: CompileScope::Project,
-                project_root: Some(repo.clone()),
-                user_home,
+                user_home: user_home.clone(),
                 targets: None,
                 dry_run: false,
                 force: false,
@@ -2914,8 +1956,8 @@ direct:
         )
         .unwrap();
         assert!(cleaned.retained_shared.is_empty());
-        assert!(!repo.join(".agents/skills/playwright-runner").exists());
-        assert!(!repo.join(".claude/skills/playwright-runner").exists());
+        assert!(!user_home.join(".codex/skills/playwright-runner").exists());
+        assert!(!user_home.join(".claude/skills/playwright-runner").exists());
     }
 
     fn create_test_dir_symlink(src: &Path, dst: &Path) {
@@ -2984,7 +2026,6 @@ scenes: {}
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 targets: Some(vec![ToolTarget::codex()]),
                 dry_run: true,
@@ -3133,7 +2174,6 @@ scenes:
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 targets: Some(vec![ToolTarget::codex()]),
                 takeover: true,
@@ -3266,7 +2306,6 @@ scenes: {}
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 targets: Some(vec![ToolTarget::codex()]),
                 takeover: true,
@@ -3330,7 +2369,6 @@ scenes: {}
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 ..CompileOptions::default()
             },
@@ -3368,7 +2406,6 @@ scenes: {}
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 force: false,
                 ..CompileOptions::default()
@@ -3429,7 +2466,6 @@ custom_tools:
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 ..CompileOptions::default()
             },
@@ -3474,8 +2510,6 @@ custom_tools:
             &paths,
             &mut db,
             &CleanOptions {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: user_home.clone(),
                 targets: Some(vec![ToolTarget::parse("my-custom-bot").unwrap()]),
                 dry_run: false,
@@ -3521,7 +2555,6 @@ scenes: {}
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 shared: false,
                 ..CompileOptions::default()
@@ -3536,7 +2569,6 @@ scenes: {}
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 shared: true,
                 ..CompileOptions::default()
@@ -3607,7 +2639,6 @@ scenes:
             &paths,
             &mut db,
             &CompileOptions {
-                scope: CompileScope::Global,
                 user_home: user_home.clone(),
                 shared: true,
                 force: true,
@@ -3634,7 +2665,6 @@ scenes:
                         &paths,
                         &mut local_db,
                         &CompileOptions {
-                            scope: CompileScope::Global,
                             user_home: user_home.clone(),
                             dry_run: true,
                             check: true,

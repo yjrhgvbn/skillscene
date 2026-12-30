@@ -59,7 +59,9 @@ function parseHashRoute(hash: string): AppRoute {
 }
 
 function routeToHash(route: AppRoute): string {
-  if (route.kind === 'scene') return `#/scene/${encodeURIComponent(route.sceneId)}`;
+  if (route.kind === 'scene') {
+    return `#/scene/${encodeURIComponent(route.sceneId)}`;
+  }
   if (route.tab === 'layer1') return '#/';
   return `#/${route.tab}`;
 }
@@ -167,7 +169,9 @@ function StudioShell({
   );
 
   const openScenePage = useCallback(
-    (sceneId: string) => navigateRoute({ kind: 'scene', sceneId }),
+    (sceneId: string) => {
+      navigateRoute({ kind: 'scene', sceneId });
+    },
     [navigateRoute],
   );
 
@@ -282,9 +286,9 @@ function StudioShell({
               ) : (
                 <div
                   className="truncate font-mono text-[11px] text-ink-muted"
-                  title={data.project_root}
+                  title={data.home}
                 >
-                  {basenameOf(data.project_root)}
+                  ~/.skillscene
                 </div>
               )}
             </div>
@@ -506,7 +510,6 @@ function StudioShell({
           <SceneDetailView
             scene={currentScene}
             library={data.library}
-            autoSync={data.settings.auto_sync}
             globalForceSceneSubdir={Boolean(data.force_scene_subdir)}
             onBack={() => navigateTab('layer1')}
             onMutated={onRefresh}
@@ -521,7 +524,6 @@ function StudioShell({
         ) : activeNavTab === 'layer1' ? (
           <Layer1View
             data={data}
-            autoSync={data.settings.auto_sync}
             onToggleDirect={onToggleDirect}
             onToggleSceneEnabled={onToggleSceneEnabled}
             onUpdateSingleSkill={onUpdateSingle}
@@ -537,7 +539,6 @@ function StudioShell({
         ) : activeNavTab === 'skills' ? (
           <SkillsView
             data={data}
-            autoSync={data.settings.auto_sync}
             checkingUpdates={checkingUpdates}
             updatingAll={updatingAll}
             onCheckUpdates={onCheckUpdates}
@@ -557,7 +558,6 @@ function StudioShell({
         ) : activeNavTab === 'discover' ? (
           <DiscoverView
             allScenes={data.layer1.scenes}
-            autoSync={data.settings.auto_sync}
             onMutated={onRefresh}
             onOpenImport={() => setImportOpen(true)}
           />
@@ -582,7 +582,6 @@ function StudioShell({
         onClose={() => setDrawer({ open: false })}
         allScenes={data.layer1.scenes}
         libraryById={libraryById}
-        autoSync={data.settings.auto_sync}
         onMutated={onRefresh}
         onQuickCreateScene={onQuickCreateScene}
         onUpdateSingleSkill={onUpdateSingle}
@@ -594,7 +593,6 @@ function StudioShell({
         open={importOpen}
         onClose={() => setImportOpen(false)}
         canPickFolder={data.can_pick_folder}
-        autoSync={data.settings.auto_sync}
         onMutated={onRefresh}
       />
     </div>
@@ -702,7 +700,7 @@ function AppController() {
 
   const runPeriodicCheckIfDue = useCallback(
     (snapshot: BootstrapData) => {
-      if (!snapshot.settings.auto_check_updates || autoCheckRunningRef.current) return;
+      if (snapshot.settings.update_mode === 'manual' || autoCheckRunningRef.current) return;
       const intervalHours = snapshot.settings.update_interval_hours || 24;
       const cliDue = isIntervalElapsed(
         snapshot.settings.cli_update_checked_at,
@@ -770,7 +768,7 @@ function AppController() {
 
   // Keep long-running Web UI tabs fresh by checking once every 15 minutes whether the interval elapsed
   useEffect(() => {
-    if (!data || !data.settings.auto_check_updates) return;
+    if (!data || data.settings.update_mode === 'manual') return;
     const poll = window.setInterval(() => {
       runPeriodicCheckIfDue(data);
     }, 15 * 60 * 1000);
@@ -831,7 +829,7 @@ function AppController() {
           method: 'POST',
           body: {
             allow_removals: true,
-            auto_sync: data?.settings.auto_sync ?? true,
+            auto_sync: true,
           },
         },
       );
@@ -879,7 +877,7 @@ function AppController() {
     } finally {
       setUpdatingAll(false);
     }
-  }, [data?.settings.auto_sync, formatSyncFailure, lang, notify, refreshAll]);
+  }, [formatSyncFailure, lang, notify, refreshAll]);
 
   const handleUpdateSingle = useCallback(
     async (skillId: string) => {
@@ -891,7 +889,7 @@ function AppController() {
             body: {
               skill_ids: [skillId],
               allow_removals: true,
-              auto_sync: data?.settings.auto_sync ?? true,
+              auto_sync: true,
             },
           },
         );
@@ -932,7 +930,7 @@ function AppController() {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, formatSyncFailure, lang, notify, refreshAll],
+    [formatSyncFailure, lang, notify, refreshAll],
   );
 
   // Batch update all outdated (or all remote) skills inside a scene in 1 click!
@@ -959,7 +957,7 @@ function AppController() {
             body: {
               skill_ids: targetIds,
               allow_removals: true,
-              auto_sync: data?.settings.auto_sync ?? true,
+              auto_sync: true,
             },
           },
         );
@@ -1008,7 +1006,7 @@ function AppController() {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, formatSyncFailure, lang, notify, refreshAll],
+    [formatSyncFailure, lang, notify, refreshAll],
   );
 
   const handleToggleDirect = useCallback(
@@ -1020,8 +1018,7 @@ function AppController() {
             method: 'PUT',
             body: {
               direct: next,
-              scope: 'global',
-              auto_sync: data?.settings.auto_sync ?? true,
+              auto_sync: true,
             },
           },
         );
@@ -1032,7 +1029,7 @@ function AppController() {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, formatSyncFailure, notify, refreshAll],
+    [formatSyncFailure, notify, refreshAll],
   );
 
   const handleToggleSceneEnabled = useCallback(
@@ -1044,8 +1041,7 @@ function AppController() {
             method: 'PUT',
             body: {
               enabled: next,
-              scope: 'global',
-              auto_sync: data?.settings.auto_sync ?? true,
+              auto_sync: true,
             },
           },
         );
@@ -1056,7 +1052,7 @@ function AppController() {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, formatSyncFailure, notify, refreshAll],
+    [formatSyncFailure, notify, refreshAll],
   );
 
   const handleToggleMemberEnabled = useCallback(
@@ -1068,8 +1064,7 @@ function AppController() {
             method: 'PUT',
             body: {
               enabled: next,
-              scope: 'global',
-              auto_sync: data?.settings.auto_sync ?? true,
+              auto_sync: true,
             },
           },
         );
@@ -1080,7 +1075,7 @@ function AppController() {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, formatSyncFailure, notify, refreshAll],
+    [formatSyncFailure, notify, refreshAll],
   );
 
   const handleSaveSkillScenes = useCallback(
@@ -1092,8 +1087,7 @@ function AppController() {
             method: 'PUT',
             body: {
               scenes: nextScenes,
-              scope: 'global',
-              auto_sync: data?.settings.auto_sync ?? true,
+              auto_sync: true,
             },
           },
         );
@@ -1111,7 +1105,7 @@ function AppController() {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [data?.settings.auto_sync, formatSyncFailure, lang, notify, refreshAll],
+    [formatSyncFailure, lang, notify, refreshAll],
   );
 
   const handleQuickCreateScene = useCallback(async (sceneId: string) => {
@@ -1121,7 +1115,6 @@ function AppController() {
         id: sceneId,
         description: `Skills for ${sceneId}`,
         mode: 'implicit',
-        scope: 'global',
       },
     });
   }, []);

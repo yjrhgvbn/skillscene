@@ -11,7 +11,6 @@ interface ImportLocalModalProps {
   open: boolean;
   onClose: () => void;
   canPickFolder: boolean;
-  autoSync: boolean;
   onMutated: () => Promise<void>;
 }
 
@@ -19,7 +18,6 @@ export function ImportLocalModal({
   open,
   onClose,
   canPickFolder,
-  autoSync,
   onMutated,
 }: ImportLocalModalProps) {
   const { t } = useI18n();
@@ -63,7 +61,7 @@ export function ImportLocalModal({
         body: { targets: Array.from(selectedAdopt), overwrite: false },
       });
       const count = res.data?.adopted?.length ?? selectedAdopt.size;
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -131,7 +129,7 @@ export function ImportLocalModal({
         },
       });
       const count = res.data?.installed?.length ?? selectedImport.size;
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {

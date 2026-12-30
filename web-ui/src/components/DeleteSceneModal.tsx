@@ -8,14 +8,12 @@ import { useToast } from './ui/ToastProvider';
 
 interface DeleteSceneModalProps {
   sceneId: string | null;
-  autoSync: boolean;
   onClose: () => void;
   onDeleted: (deletedSceneId: string) => Promise<void>;
 }
 
 export function DeleteSceneModal({
   sceneId,
-  autoSync,
   onClose,
   onDeleted,
 }: DeleteSceneModalProps) {
@@ -34,7 +32,7 @@ export function DeleteSceneModal({
     let cancelled = false;
     setLoading(true);
     apiRequest<SceneDeleteInfo>(
-      `/api/scenes/${encodeURIComponent(sceneId)}/delete-info?scope=global`,
+      `/api/scenes/${encodeURIComponent(sceneId)}/delete-info`,
     )
       .then((res) => {
         if (!cancelled) setDeleteInfo(res.data ?? null);
@@ -58,7 +56,7 @@ export function DeleteSceneModal({
     const exclusiveCount = deleteInfo?.exclusive_skills.length ?? 0;
     try {
       const res = await apiRequest<SyncResultFields>(
-        `/api/scenes/${encodeURIComponent(sceneId)}?scope=global&delete_exclusive_skills=${deleteExclusive ? 'true' : 'false'}&auto_sync=${autoSync ? 'true' : 'false'}`,
+        `/api/scenes/${encodeURIComponent(sceneId)}?delete_exclusive_skills=${deleteExclusive ? 'true' : 'false'}&auto_sync=true`,
         { method: 'DELETE' },
       );
       const syncError = getSyncError(res);

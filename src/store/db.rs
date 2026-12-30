@@ -9,7 +9,49 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::schema::{RiskLevel, SkillCapability, TierRestriction};
 
-const DB_SCHEMA_VERSION: i32 = 4;
+const DB_SCHEMA_VERSION: i32 = 6;
+
+/// Skill & CLI update strategy stored in `app_settings.update_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Never automatically check or apply updates; user runs checks manually.
+    Manual,
+    /// Periodically check for updates in the background and notify when newer versions exist.
+    #[default]
+    Notify,
+    /// Periodically check for updates and automatically apply + sync newer skill versions.
+    Auto,
+}
+
+impl UpdateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Notify => "notify",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "manual" => Some(Self::Manual),
+            "notify" => Some(Self::Notify),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// Whether periodic background checks and cached runtime update notices are enabled.
+    pub fn checks_enabled(self) -> bool {
+        !matches!(self, Self::Manual)
+    }
+
+    /// Whether detected skill updates are downloaded and applied automatically.
+    pub fn auto_applies(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
 
 /// Persistent user application preferences stored in local SQLite (`app_settings`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,12 +60,9 @@ pub struct AppSettings {
     pub ui_lang: String,
     /// Installed `manage-skillscene` meta-skill language code.
     pub meta_skill_lang: String,
-    /// Whether UI/CLI edits/installs immediately sync to enabled AI tools (default: true).
-    pub auto_sync: bool,
-    /// Whether to check for CLI & skill updates in the background periodically (default: true).
-    pub auto_check_updates: bool,
-    /// Whether to automatically download & apply updates when newer versions are found.
-    pub auto_update: bool,
+    /// Unified update mode: `"manual"`, `"notify"` (default), or `"auto"`.
+    #[serde(default)]
+    pub update_mode: UpdateMode,
     /// Periodic check/update interval in hours (default: 24, range 1..=720).
     #[serde(default = "default_update_interval_hours")]
     pub update_interval_hours: u32,
@@ -55,9 +94,7 @@ impl Default for AppSettings {
         Self {
             ui_lang: "zh-CN".to_string(),
             meta_skill_lang: "zh-CN".to_string(),
-            auto_sync: true,
-            auto_check_updates: true,
-            auto_update: false,
+            update_mode: UpdateMode::Notify,
             update_interval_hours: crate::store::mirror::DEFAULT_UPDATE_INTERVAL_HOURS,
             github_mirror: None,
             theme: "light".to_string(),
@@ -321,6 +358,10 @@ impl StateDb {
                 message TEXT,
                 checked_at TEXT NOT NULL
             );
+
+            DROP TABLE IF EXISTS known_projects;
+            DELETE FROM deployments WHERE scope = 'project';
+            DELETE FROM shared_dir_owners WHERE scope = 'project';
             ",
         )?;
 
@@ -937,6 +978,10 @@ impl StateDb {
 
     pub fn get_app_settings(&self) -> Result<AppSettings> {
         let mut settings = AppSettings::default();
+        let mut explicit_update_mode: Option<UpdateMode> = None;
+        let mut legacy_auto_check: Option<bool> = None;
+        let mut legacy_auto_update: Option<bool> = None;
+
         let mut stmt = self
             .conn
             .prepare("SELECT key, value FROM app_settings")?;
@@ -946,9 +991,9 @@ impl StateDb {
             match k.as_str() {
                 "ui_lang" => settings.ui_lang = v,
                 "meta_skill_lang" => settings.meta_skill_lang = v,
-                "auto_sync" => settings.auto_sync = v == "true" || v == "1",
-                "auto_check_updates" => settings.auto_check_updates = v == "true" || v == "1",
-                "auto_update" => settings.auto_update = v == "true" || v == "1",
+                "update_mode" => explicit_update_mode = UpdateMode::from_db_str(&v),
+                "auto_check_updates" => legacy_auto_check = Some(v == "true" || v == "1"),
+                "auto_update" => legacy_auto_update = Some(v == "true" || v == "1"),
                 "update_interval_hours" => {
                     if let Ok(hours) = v.trim().parse::<u32>() {
                         if (crate::store::mirror::MIN_UPDATE_INTERVAL_HOURS
@@ -977,21 +1022,21 @@ impl StateDb {
                 _ => {}
             }
         }
+        settings.update_mode = match explicit_update_mode {
+            Some(mode) => mode,
+            None => match (legacy_auto_check, legacy_auto_update) {
+                (Some(false), _) => UpdateMode::Manual,
+                (_, Some(true)) => UpdateMode::Auto,
+                _ => UpdateMode::Notify,
+            },
+        };
         Ok(settings)
     }
 
     pub fn save_app_settings(&self, settings: &AppSettings) -> Result<()> {
         self.set_app_setting("ui_lang", &settings.ui_lang)?;
         self.set_app_setting("meta_skill_lang", &settings.meta_skill_lang)?;
-        self.set_app_setting("auto_sync", if settings.auto_sync { "true" } else { "false" })?;
-        self.set_app_setting(
-            "auto_check_updates",
-            if settings.auto_check_updates { "true" } else { "false" },
-        )?;
-        self.set_app_setting(
-            "auto_update",
-            if settings.auto_update { "true" } else { "false" },
-        )?;
+        self.set_app_setting("update_mode", settings.update_mode.as_str())?;
         self.set_app_setting(
             "update_interval_hours",
             &settings.update_interval_hours.to_string(),
@@ -1004,6 +1049,10 @@ impl StateDb {
         if let Some(ref ts) = settings.last_update_check_at {
             self.set_app_setting("last_update_check_at", ts)?;
         }
+        self.conn.execute(
+            "DELETE FROM app_settings WHERE key IN ('auto_sync', 'auto_check_updates', 'auto_update')",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1230,5 +1279,32 @@ mod tests {
         db.set_skill_note("react-tips", "Keep before delete").unwrap();
         assert!(db.delete_skill("react-tips").unwrap());
         assert!(db.get_skill_note("react-tips").unwrap().is_none());
+    }
+
+    #[test]
+    fn app_settings_update_mode_and_legacy_key_migration() {
+        let db = StateDb::open_in_memory().unwrap();
+        // Default is `notify`
+        assert_eq!(db.get_app_settings().unwrap().update_mode, UpdateMode::Notify);
+
+        // Legacy: auto_check_updates = false -> Manual (even if auto_update = true)
+        db.set_app_setting("auto_check_updates", "false").unwrap();
+        db.set_app_setting("auto_update", "true").unwrap();
+        assert_eq!(db.get_app_settings().unwrap().update_mode, UpdateMode::Manual);
+
+        // Legacy: auto_check_updates = true + auto_update = true -> Auto
+        db.set_app_setting("auto_check_updates", "true").unwrap();
+        assert_eq!(db.get_app_settings().unwrap().update_mode, UpdateMode::Auto);
+
+        // Explicit `update_mode` takes precedence and `save_app_settings` removes legacy keys
+        let mut settings = db.get_app_settings().unwrap();
+        settings.update_mode = UpdateMode::Notify;
+        db.save_app_settings(&settings).unwrap();
+
+        assert_eq!(db.get_app_settings().unwrap().update_mode, UpdateMode::Notify);
+        assert!(db.get_app_setting("auto_sync").unwrap().is_none());
+        assert!(db.get_app_setting("auto_check_updates").unwrap().is_none());
+        assert!(db.get_app_setting("auto_update").unwrap().is_none());
+        assert_eq!(db.get_app_setting("update_mode").unwrap().as_deref(), Some("notify"));
     }
 }

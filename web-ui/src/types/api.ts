@@ -1,16 +1,14 @@
 export type LangCode = 'zh-CN' | 'en';
 export type NavView = 'layer1' | 'skills' | 'discover' | 'settings';
-export type SubdirMode = 'auto' | 'force';
 export type TriggerMode = 'explicit' | 'implicit' | 'agents_md';
 export type SceneMemberPlacementMode = 'auto' | 'force_subdir' | 'stub';
 export type ResolvedMemberPlacement = 'subdir' | 'stub' | 'standalone';
+export type UpdateMode = 'manual' | 'notify' | 'auto';
 
 export interface AppSettings {
   ui_lang: LangCode;
   meta_skill_lang: LangCode;
-  auto_sync: boolean;
-  auto_check_updates: boolean;
-  auto_update: boolean;
+  update_mode: UpdateMode;
   update_interval_hours: number;
   github_mirror?: string | null;
   theme: 'light' | 'dark' | 'system';
@@ -43,7 +41,7 @@ export interface ScheduleStatus {
 
 export interface SkillSceneMountRef {
   scene_id: string;
-  scope: 'global' | 'project';
+  scope: string;
   mount: 'auto' | 'inline' | 'stub';
   resolved_mode: string;
 }
@@ -81,13 +79,14 @@ export interface LibrarySkill {
   note_updated_at?: string | null;
   mounts: SkillMountsInfo;
   update_status?: SkillUpdateStatus | null;
+  customized?: boolean;
+  can_reset?: boolean;
 }
 
 export interface Layer1DirectSkill {
   id: string;
   name: string;
   description: string;
-  scope: 'global' | 'project';
   reason?: string | null;
   in_scenes: string[];
   note?: string | null;
@@ -116,7 +115,6 @@ export interface Layer1SceneMember {
 export interface Layer1Scene {
   scene_id: string;
   artifact_name: string;
-  scope: 'global' | 'project';
   enabled: boolean;
   force_subdir?: boolean | null;
   effective_force_subdir?: boolean;
@@ -140,7 +138,6 @@ export interface DetectedToolInfo {
   detected_path?: string | null;
   global_skills_dir: string;
   resolved_global_skills_dir: string;
-  project_skills_dir?: string | null;
   supports_shared_agents_dir: boolean;
   supports_symlink: boolean;
 }
@@ -151,36 +148,12 @@ export interface ToolsListOutput {
   custom_total: number;
   detected_count: number;
   global_targets: string[];
-  project_targets?: string[] | null;
   tools: DetectedToolInfo[];
-}
-
-export interface SubdirPlacementRule {
-  path: string;
-  mode: SubdirMode;
-  skills: string[];
-  scenes: string[];
-}
-
-export interface DetectedSubdirInfo {
-  path: string;
-  hints: string[];
-}
-
-export interface ProjectSubdirsInfo {
-  project_root: string;
-  has_project: boolean;
-  subdir_mode: SubdirMode;
-  rules: SubdirPlacementRule[];
-  detected_subdirs: DetectedSubdirInfo[];
 }
 
 export interface BootstrapData {
   version: string;
   home: string;
-  project_root: string;
-  has_project: boolean;
-  has_local_override: boolean;
   can_pick_folder: boolean;
   force_scene_subdir?: boolean;
   settings: AppSettings;
@@ -213,23 +186,11 @@ export interface BootstrapData {
         }
       >;
     };
-    project?: {
-      project: string;
-      git_strategy: 'local-exclude' | 'repo-committed';
-      agents_md: 'off' | 'managed-block';
-      targets: string[];
-      subdir_mode?: SubdirMode;
-      subdirectories?: SubdirPlacementRule[];
-    } | null;
   };
   tools: ToolsListOutput;
   updates_summary: {
     outdated_count: number;
     last_checked_at?: string | null;
-  };
-  subdirs: {
-    subdir_mode: SubdirMode;
-    rules: SubdirPlacementRule[];
   };
 }
 
@@ -299,10 +260,11 @@ export interface SkillDetailData {
   file_entries?: SkillFileEntry[];
   mounts: SkillMountsInfo;
   skill_root: string;
+  customized?: boolean;
+  can_reset?: boolean;
 }
 
 export interface SceneDeleteInfo {
-  scope: string;
   scene_id: string;
   member_skills: string[];
   exclusive_skills: string[];

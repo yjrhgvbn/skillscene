@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::adapters::{DeployScope, ResolvedTargetDir};
+use crate::adapters::ResolvedTargetDir;
 use crate::compiler::planner::{
     PlannedScene, PlannedSceneMember, PlannedTier0Stub, ResolvedMountMode,
 };
@@ -34,35 +34,17 @@ pub struct ManagedManifest {
 pub enum PathRewriteTarget {
     /// Claude Code: `${CLAUDE_SKILL_DIR}/references/<sub-skill>/<rel>`
     ClaudeSkillDir,
-    /// Non-Claude project scope: `<rel_skills_dir>/<artifact_name>/references/<sub-skill>/<rel>`
-    ProjectRelative {
-        rel_skills_dir: String,
-        artifact_name: String,
-    },
     /// Non-Claude global scope: `references/<sub-skill>/<rel>` (with absolute hint in header)
     GlobalRelative { abs_scene_dir: PathBuf },
 }
 
 impl PathRewriteTarget {
-    pub fn from_resolved(
-        scope: DeployScope,
-        resolved: &ResolvedTargetDir,
-        artifact_name: &str,
-    ) -> Self {
+    pub fn from_resolved(resolved: &ResolvedTargetDir, artifact_name: &str) -> Self {
         if resolved.primary_tool.is_claude_code()
             && resolved.owner_tools.len() == 1
             && resolved.owner_tools[0].is_claude_code()
         {
             Self::ClaudeSkillDir
-        } else if scope == DeployScope::Project {
-            let rel_skills_dir = resolved
-                .rel_skills_dir
-                .clone()
-                .unwrap_or_else(|| ".agents/skills".to_string());
-            Self::ProjectRelative {
-                rel_skills_dir,
-                artifact_name: artifact_name.to_string(),
-            }
         } else {
             Self::GlobalRelative {
                 abs_scene_dir: resolved.skills_dir.join(artifact_name),
@@ -73,10 +55,6 @@ impl PathRewriteTarget {
     pub fn sub_skill_prefix(&self, sub_skill_id: &str) -> String {
         match self {
             Self::ClaudeSkillDir => format!("${{CLAUDE_SKILL_DIR}}/references/{sub_skill_id}/"),
-            Self::ProjectRelative {
-                rel_skills_dir,
-                artifact_name,
-            } => format!("{rel_skills_dir}/{artifact_name}/references/{sub_skill_id}/"),
             Self::GlobalRelative { .. } => format!("references/{sub_skill_id}/"),
         }
     }
@@ -89,9 +67,6 @@ impl PathRewriteTarget {
     pub fn native_skill_md_path(&self, skill_id: &str) -> String {
         match self {
             Self::ClaudeSkillDir => format!("${{CLAUDE_SKILL_DIR}}/../{skill_id}/SKILL.md"),
-            Self::ProjectRelative { rel_skills_dir, .. } => {
-                format!("{rel_skills_dir}/{skill_id}/SKILL.md")
-            }
             Self::GlobalRelative { abs_scene_dir } => abs_scene_dir
                 .parent()
                 .map(|p| p.join(skill_id).join("SKILL.md").to_string_lossy().into_owned())
@@ -102,12 +77,6 @@ impl PathRewriteTarget {
     pub fn sub_skill_root_display(&self, sub_skill_id: &str) -> String {
         match self {
             Self::ClaudeSkillDir => format!("`${{CLAUDE_SKILL_DIR}}/references/{sub_skill_id}/`"),
-            Self::ProjectRelative {
-                rel_skills_dir,
-                artifact_name,
-            } => format!(
-                "`{rel_skills_dir}/{artifact_name}/references/{sub_skill_id}/` (project-relative)"
-            ),
             Self::GlobalRelative { abs_scene_dir } => format!(
                 "`{}` (or relative `references/{sub_skill_id}/`)",
                 abs_scene_dir
@@ -1060,14 +1029,13 @@ See [Hooks](./references/hooks.md) and edit `./src/App.tsx`.
             members: vec![member],
         };
 
-        // 1. Non-Claude project target (.agents/skills)
+        // 1. Non-Claude global target (e.g. ~/.agents/skills)
         let staging_agents = tmp.path().join("out-agents/scene-frontend-craft");
         let res = materialize_scene_into(
             &staging_agents,
             &scene,
-            &PathRewriteTarget::ProjectRelative {
-                rel_skills_dir: ".agents/skills".to_string(),
-                artifact_name: "scene-frontend-craft".to_string(),
+            &PathRewriteTarget::GlobalRelative {
+                abs_scene_dir: staging_agents.clone(),
             },
             &BudgetGuard::default(),
         )
@@ -1088,15 +1056,13 @@ See [Hooks](./references/hooks.md) and edit `./src/App.tsx`.
         let guide = fs::read_to_string(staging_agents.join("references/react-rules/guide.md")).unwrap();
         assert!(guide.contains("Sub-skill Root"));
         assert!(guide.contains("Scene Override Note"));
-        assert!(guide.contains(
-            ".agents/skills/scene-frontend-craft/references/react-rules/references/hooks.md"
-        ));
+        assert!(guide.contains("references/react-rules/references/hooks.md"));
         assert!(guide.contains("`./src/App.tsx`"));
 
         let entry = fs::read_to_string(staging_agents.join("SKILL.md")).unwrap();
         assert!(entry.contains("Mandatory Two-Hop Protocol"));
         assert!(entry.contains("Backend APIs"));
-        assert!(entry.contains(".agents/skills/scene-frontend-craft/references/react-rules/guide.md"));
+        assert!(entry.contains("references/react-rules/guide.md"));
 
         // Manifest is deterministic
         let manifest: ManagedManifest =

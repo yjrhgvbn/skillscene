@@ -29,7 +29,6 @@ import { MarkdownView } from '../components/ui/MarkdownView';
 
 interface DiscoverViewProps {
   allScenes: Layer1Scene[];
-  autoSync: boolean;
   onMutated: () => Promise<void>;
   onOpenImport: () => void;
 }
@@ -50,7 +49,6 @@ const TOPICS: { query: string; labelKey: TranslationKey }[] = [
 
 export function DiscoverView({
   allScenes,
-  autoSync,
   onMutated,
   onOpenImport,
 }: DiscoverViewProps) {
@@ -150,7 +148,7 @@ export function DiscoverView({
           overwrite: true,
           enable_direct: opts.enableDirect,
           scenes: opts.scenes,
-          auto_sync: autoSync,
+          auto_sync: true,
         },
       });
       setItems((prev) =>

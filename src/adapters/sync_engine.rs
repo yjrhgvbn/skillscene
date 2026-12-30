@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::error::{AppError, Result};
-use crate::schema::{GitStrategy, SyncMode, ToolTarget};
+use crate::schema::{SyncMode, ToolTarget};
 use crate::store::{
     copy_skill_dir_safely, hash_directory, KeptCopyRef, SkillScenePaths,
 };
@@ -33,19 +33,17 @@ impl ArtifactTier {
     }
 }
 
-/// Deployment scope (global user directory vs project repository).
+/// Deployment scope (global user directory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeployScope {
     Global,
-    Project,
 }
 
 impl DeployScope {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Global => "global",
-            Self::Project => "project",
         }
     }
 }
@@ -105,9 +103,7 @@ pub enum ReplacePolicy {
 pub struct SyncModeContext {
     pub tier: ArtifactTier,
     pub target: ToolTarget,
-    pub scope: DeployScope,
     pub configured_mode: SyncMode,
-    pub git_strategy: GitStrategy,
     pub strict_sandbox: bool,
     pub has_escaping_internal_symlinks: bool,
     pub is_windows: bool,
@@ -210,11 +206,6 @@ pub fn decide_sync_mode(ctx: &SyncModeContext) -> EffectiveSyncMode {
         return EffectiveSyncMode::Copy;
     }
 
-    // Repo-committed project skills must be physical copies for Git & Cloud Agents.
-    if ctx.scope == DeployScope::Project && ctx.git_strategy == GitStrategy::RepoCommitted {
-        return EffectiveSyncMode::Copy;
-    }
-
     // Strict sandbox mode forces physical Copy across all hosts.
     if ctx.strict_sandbox {
         return EffectiveSyncMode::Copy;
@@ -237,11 +228,10 @@ pub fn decide_sync_mode(ctx: &SyncModeContext) -> EffectiveSyncMode {
     }
 
     // Antigravity special rules (#653, #762):
-    // - Project `.agents/skills` does not load symlinks pointing outside workspace -> Copy
     // - Windows skips directory junctions -> Copy
     // - macOS/Linux global Auto defaults to Copy (only explicit Symlink overrides)
     if ctx.target.is_antigravity() {
-        if ctx.scope == DeployScope::Project || ctx.is_windows {
+        if ctx.is_windows {
             return EffectiveSyncMode::Copy;
         }
         return match ctx.configured_mode {
@@ -1040,9 +1030,7 @@ mod tests {
         let base = SyncModeContext {
             tier: ArtifactTier::Tier0,
             target: ToolTarget::claude_code(),
-            scope: DeployScope::Project,
             configured_mode: SyncMode::Auto,
-            git_strategy: GitStrategy::LocalExclude,
             strict_sandbox: false,
             has_escaping_internal_symlinks: false,
             is_windows: false,
@@ -1070,15 +1058,6 @@ mod tests {
         );
         assert_eq!(ArtifactTier::Tier0Stub.as_str(), "tier0_stub");
 
-        // Repo-committed project is ALWAYS Copy
-        assert_eq!(
-            decide_sync_mode(&SyncModeContext {
-                git_strategy: GitStrategy::RepoCommitted,
-                ..base.clone()
-            }),
-            EffectiveSyncMode::Copy
-        );
-
         // strict_sandbox forces Copy
         assert_eq!(
             decide_sync_mode(&SyncModeContext {
@@ -1088,19 +1067,10 @@ mod tests {
             EffectiveSyncMode::Copy
         );
 
-        // Antigravity project and Windows global force Copy
+        // Antigravity Windows global forces Copy
         assert_eq!(
             decide_sync_mode(&SyncModeContext {
                 target: ToolTarget::antigravity(),
-                scope: DeployScope::Project,
-                ..base.clone()
-            }),
-            EffectiveSyncMode::Copy
-        );
-        assert_eq!(
-            decide_sync_mode(&SyncModeContext {
-                target: ToolTarget::antigravity(),
-                scope: DeployScope::Global,
                 configured_mode: SyncMode::Symlink,
                 is_windows: true,
                 ..base.clone()

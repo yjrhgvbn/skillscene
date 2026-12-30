@@ -25,6 +25,20 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
+/// Computes the exact same directory SHA-256 hash as [`hash_directory`] for a directory
+/// containing a single regular file at `rel_posix` (e.g. `"SKILL.md"`), without touching disk.
+pub fn hash_single_file_dir(rel_posix: &str, bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"F\0");
+    hasher.update(rel_posix.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(bytes);
+    hasher.update(b"\0");
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
 /// Computes a deterministic SHA-256 content hash over a directory tree,
 /// excluding `.git` and `.DS_Store` and sorting all normalized relative POSIX paths.
 pub fn hash_directory(root: &Path) -> Result<String> {
@@ -171,6 +185,17 @@ mod tests {
         fs::write(dir_b.path().join("references/a.md"), "beta").unwrap();
         let h_c = hash_directory(dir_b.path()).unwrap();
         assert_ne!(h_a, h_c);
+    }
+
+    #[test]
+    fn hash_single_file_dir_matches_hash_directory() {
+        let dir = TempDir::new().unwrap();
+        let body = "---\nname: skillscene\ndescription: test\n---\n# Body\n";
+        fs::write(dir.path().join("SKILL.md"), body).unwrap();
+        assert_eq!(
+            hash_single_file_dir("SKILL.md", body.as_bytes()),
+            hash_directory(dir.path()).unwrap()
+        );
     }
 
     #[test]

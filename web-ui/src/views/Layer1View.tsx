@@ -45,7 +45,6 @@ type WorkbenchEntry =
 
 interface Layer1ViewProps {
   data: BootstrapData;
-  autoSync: boolean;
   onToggleDirect: (skillId: string, next: boolean) => Promise<void>;
   onToggleSceneEnabled: (sceneId: string, next: boolean) => Promise<void>;
   onUpdateSingleSkill: (skillId: string) => Promise<void>;
@@ -59,7 +58,6 @@ interface Layer1ViewProps {
 
 export function Layer1View({
   data,
-  autoSync,
   onToggleDirect,
   onToggleSceneEnabled,
   onUpdateSingleSkill,
@@ -88,7 +86,7 @@ export function Layer1View({
     id: string;
     name: string;
   } | null>(null);
-  const [deleteSceneId, setDeleteSceneId] = useState<string | null>(null);
+  const [deleteSceneTarget, setDeleteSceneTarget] = useState<string | null>(null);
 
   // Multi-Select state
   const [selectMode, setSelectMode] = useState(false);
@@ -109,14 +107,15 @@ export function Layer1View({
 
   const scenes = data.layer1.scenes;
 
-  // Option 1 (Desktop Folder Model):
-  // Workbench shows ALL Scenes (enabled & disabled) + standalone skills (directly enabled OR not inside any scene).
+  // Desktop Folder Model:
+  // Workbench shows ALL Scenes (enabled & disabled) + standalone skills
+  // (directly enabled OR not inside any scene).
   const allEntries = useMemo<WorkbenchEntry[]>(() => {
     const standaloneSkills: WorkbenchEntry[] = data.library
       .filter((sk) => {
         const isDirect = sk.mounts.direct_scopes.includes('global');
-        const inAnyScene = sk.mounts.scenes.some((m) => m.scope === 'global');
-        return isDirect || !inAnyScene;
+        const inScene = sk.mounts.scenes.length > 0;
+        return isDirect || !inScene;
       })
       .map((skill) => ({
         key: `skill:${skill.id}`,
@@ -255,7 +254,7 @@ export function Layer1View({
             `/api/library/${encodeURIComponent(entry.skill.id)}/placement`,
             {
               method: 'PUT',
-              body: { direct: nextEnabled, scope: 'global', auto_sync: false },
+              body: { direct: nextEnabled, auto_sync: false },
             },
           );
         } else {
@@ -263,12 +262,12 @@ export function Layer1View({
             `/api/scenes/${encodeURIComponent(entry.scene.scene_id)}/enabled`,
             {
               method: 'PUT',
-              body: { enabled: nextEnabled, scope: 'global', auto_sync: false },
+              body: { enabled: nextEnabled, auto_sync: false },
             },
           );
         }
       }
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -305,7 +304,7 @@ export function Layer1View({
         '/api/updates/apply',
         {
           method: 'POST',
-          body: { skill_ids: ids, allow_removals: true, auto_sync: autoSync },
+          body: { skill_ids: ids, allow_removals: true, auto_sync: true },
         },
       );
       const n = res.data?.result?.updated?.length ?? 0;
@@ -347,12 +346,12 @@ export function Layer1View({
           );
         } else {
           await apiRequest(
-            `/api/scenes/${encodeURIComponent(entry.scene.scene_id)}?scope=global&delete_exclusive_skills=false&auto_sync=false`,
+            `/api/scenes/${encodeURIComponent(entry.scene.scene_id)}?delete_exclusive_skills=false&auto_sync=false`,
             { method: 'DELETE' },
           );
         }
       }
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -544,6 +543,8 @@ export function Layer1View({
             if (entry.kind === 'skill') {
               const sk = entry.skill;
               const isDirect = entry.enabled;
+              const isBundled = sk.source_type === 'bundled';
+              const isCustomized = Boolean(sk.customized);
               const hasUpdate = Boolean(sk.update_status?.update_available);
               const canUpdate =
                 sk.source_type === 'git' || sk.source_type === 'local';
@@ -562,8 +563,12 @@ export function Layer1View({
                     checked
                       ? 'border-accent bg-accent-soft/25 ring-1 ring-accent/30'
                       : isDirect
-                        ? 'border-border bg-surface hover:border-border-strong'
-                        : 'border-border/70 bg-surface opacity-75 hover:border-border-strong hover:opacity-100'
+                        ? isBundled
+                          ? 'border-accent/35 bg-accent-soft/15 hover:border-accent/60'
+                          : 'border-border bg-surface hover:border-border-strong'
+                        : isBundled
+                          ? 'border-accent/25 bg-accent-soft/10 opacity-75 hover:border-accent/50 hover:opacity-100'
+                          : 'border-border/70 bg-surface opacity-75 hover:border-border-strong hover:opacity-100'
                   }`}
                 >
                   <div>
@@ -589,11 +594,17 @@ export function Layer1View({
                           <span
                             className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
                               isDirect
-                                ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                                ? isBundled
+                                  ? 'bg-accent-soft text-accent'
+                                  : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
                                 : 'bg-surface-subtle text-ink-muted'
                             }`}
                           >
-                            <Zap className="h-3.5 w-3.5" />
+                            {isBundled ? (
+                              <Sparkles className="h-3.5 w-3.5" />
+                            ) : (
+                              <Zap className="h-3.5 w-3.5" />
+                            )}
                           </span>
                         )}
                         <span className="min-w-0 truncate text-sm font-semibold text-ink group-hover:text-accent">
@@ -628,9 +639,21 @@ export function Layer1View({
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-medium text-ink-secondary">
-                        {t('typeSkill')}
-                      </span>
+                      {isBundled ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded border border-accent/25 bg-accent-soft px-1.5 py-0.5 font-medium text-accent">
+                          <Sparkles className="h-2.5 w-2.5" />
+                          {t('skillsSourceBundled')}
+                        </span>
+                      ) : (
+                        <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-medium text-ink-secondary">
+                          {t('typeSkill')}
+                        </span>
+                      )}
+                      {isCustomized && (
+                        <span className="shrink-0 rounded border border-amber-300/70 bg-amber-50 px-1.5 py-0.5 font-medium text-amber-700 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-300">
+                          {t('skillsCustomizedBadge')}
+                        </span>
+                      )}
                       {sk.mounts.scenes.length > 0 && (
                         <span className="truncate text-ink-muted">
                           · {t('layer1AlsoInScenes', { n: sk.mounts.scenes.length })}
@@ -859,7 +882,7 @@ export function Layer1View({
 
                     <button
                       type="button"
-                      onClick={() => setDeleteSceneId(sc.scene_id)}
+                      onClick={() => setDeleteSceneTarget(sc.scene_id)}
                       className="pressable rounded-lg p-1.5 text-ink-muted hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/30 dark:hover:text-rose-400"
                       title={t('scenesDeleteBtn')}
                       aria-label={t('scenesDeleteBtn')}
@@ -991,7 +1014,6 @@ export function Layer1View({
         open={createSceneOpen}
         onClose={() => setCreateSceneOpen(false)}
         initialSkillIds={createSceneInitialSkills}
-        autoSync={autoSync}
         onCreated={async (sceneId) => {
           clearSelection();
           await onMutated();
@@ -1070,14 +1092,12 @@ export function Layer1View({
       {/* Single Item Safe Delete Modals */}
       <DeleteSkillModal
         target={deleteSkillTarget}
-        autoSync={autoSync}
         onClose={() => setDeleteSkillTarget(null)}
         onDeleted={onMutated}
       />
       <DeleteSceneModal
-        sceneId={deleteSceneId}
-        autoSync={autoSync}
-        onClose={() => setDeleteSceneId(null)}
+        sceneId={deleteSceneTarget}
+        onClose={() => setDeleteSceneTarget(null)}
         onDeleted={async () => {
           await onMutated();
         }}

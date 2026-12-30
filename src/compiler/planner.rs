@@ -1,63 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::{DeployScope, ResolvedTargetDir, ToolRegistry};
 use crate::error::{AppError, ErrorCode, Result};
 use crate::schema::{
-    is_claude_reserved_name, scan_skill_dir, validate_extends_entry, validate_skill_id,
-    validate_subdir_path, AgentsMdMode, BudgetGuard, CustomToolConfig, GitStrategy, GlobalConfig,
-    LockedSkill, Lockfile, ProjectConfig, SceneConfig, SceneMountMode, SceneTrigger, SkillAnalysis,
-    SkillCapability, SubdirMode, SyncMode, Tier1CapabilityPolicy, ToolTarget, TriggerMode,
-    CLAUDE_COMBINED_DESC_LIMIT_CHARS,
+    is_claude_reserved_name, scan_skill_dir, BudgetGuard, CustomToolConfig, GlobalConfig,
+    SceneConfig, SceneMountMode, SceneTrigger, SkillAnalysis, SkillCapability, SyncMode,
+    Tier1CapabilityPolicy, ToolTarget, TriggerMode, CLAUDE_COMBINED_DESC_LIMIT_CHARS,
 };
 use crate::store::{hash_directory, SkillRecord, SkillScenePaths, StateDb};
-
-/// Scope selector for `compile` and `clean`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CompileScope {
-    Global,
-    Project,
-    #[default]
-    All,
-}
-
-impl CompileScope {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Global => "global",
-            Self::Project => "project",
-            Self::All => "all",
-        }
-    }
-
-    pub const fn includes_global(self) -> bool {
-        matches!(self, Self::Global | Self::All)
-    }
-
-    pub const fn includes_project(self) -> bool {
-        matches!(self, Self::Project | Self::All)
-    }
-}
-
-impl FromStr for CompileScope {
-    type Err = AppError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "global" => Ok(Self::Global),
-            "project" => Ok(Self::Project),
-            "all" => Ok(Self::All),
-            other => Err(AppError::invalid_config(format!(
-                "Unknown compile scope '{}'. Valid values: global, project, all",
-                other
-            ))),
-        }
-    }
-}
 
 /// Origin of a resolved skill directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,23 +24,18 @@ pub enum PlannedSkillSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_commit: Option<String>,
     },
-    ProjectLocal {
-        ref_id: String,
-        dir: PathBuf,
-    },
 }
 
 impl PlannedSkillSource {
     pub fn dir(&self) -> &Path {
         match self {
-            Self::CentralStore { dir, .. } | Self::ProjectLocal { dir, .. } => dir,
+            Self::CentralStore { dir, .. } => dir,
         }
     }
 
     pub fn skill_id(&self) -> Option<&str> {
         match self {
             Self::CentralStore { skill_id, .. } => Some(skill_id.as_str()),
-            Self::ProjectLocal { .. } => None,
         }
     }
 }
@@ -169,28 +117,10 @@ pub struct PlannedScene {
     pub members: Vec<PlannedSceneMember>,
 }
 
-/// Resolved subdirectory-scoped deployment plan (`<project>/<rel_path>/<tool_skills_dir>/`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlannedSubdirScope {
-    pub rel_path: String,
-    pub mode: SubdirMode,
-    pub subdir_root: PathBuf,
-    pub targets: Vec<ResolvedTargetDir>,
-    pub direct_skills: Vec<PlannedDirectSkill>,
-    #[serde(default)]
-    pub tier0_stubs: Vec<PlannedTier0Stub>,
-    pub scenes: Vec<PlannedScene>,
-}
-
-/// Complete compilation plan for one scope (global or project).
+/// Complete global compilation plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScopePlan {
     pub scope: DeployScope,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_root: Option<PathBuf>,
-    pub git_strategy: GitStrategy,
-    pub agents_md: AgentsMdMode,
-    pub has_local_override: bool,
     pub sync_mode: SyncMode,
     pub strict_sandbox: bool,
     pub budget_guard: BudgetGuard,
@@ -201,29 +131,21 @@ pub struct ScopePlan {
     pub tier0_stubs: Vec<PlannedTier0Stub>,
     pub scenes: Vec<PlannedScene>,
     pub tier2_pool_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subdir_plans: Vec<PlannedSubdirScope>,
 }
 
-/// Combined compilation plan spanning global and/or project scopes.
+/// Compilation plan returned by `build_compile_plan`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompilePlan {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub global: Option<ScopePlan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<ScopePlan>,
+    pub global: ScopePlan,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_tools: BTreeMap<String, CustomToolConfig>,
     pub warnings: Vec<String>,
     pub next_actions: Vec<String>,
-    pub lockfile_entries: BTreeMap<String, LockedSkill>,
 }
 
-/// Parameters controlling how `build_compile_plan` resolves configs and enforces gates.
+/// Parameters controlling how `build_compile_plan` resolves `scenes.yaml` and enforces gates.
 #[derive(Debug, Clone)]
 pub struct PlanRequest<'a> {
-    pub scope: CompileScope,
-    pub project_root: Option<&'a Path>,
     pub user_home: &'a Path,
     pub target_filter: Option<&'a [ToolTarget]>,
     pub allow_downgrade: bool,
@@ -253,39 +175,6 @@ fn resolve_central_skill(
     let analysis = scan_skill_dir(&dir)?;
     let content_sha256 = hash_directory(&dir)?;
     Ok((dir, record, analysis, content_sha256))
-}
-
-fn resolve_project_local_skill(
-    project_root: &Path,
-    ref_id: &str,
-) -> Result<(String, PathBuf, SkillAnalysis, String)> {
-    let rel = ref_id.strip_prefix("./").ok_or_else(|| {
-        AppError::invalid_config(format!(
-            "Expected relative project skill reference starting with './', got '{}'",
-            ref_id
-        ))
-    })?;
-    let dir = project_root.join(rel);
-    if !dir.is_dir() {
-        return Err(AppError::not_found(format!(
-            "Project-local skill directory '{}' does not exist",
-            dir.display()
-        )));
-    }
-    let analysis = scan_skill_dir(&dir)?;
-    let artifact_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            AppError::invalid_config(format!(
-                "Project-local skill path '{}' has no valid directory name",
-                ref_id
-            ))
-        })?
-        .to_string();
-    validate_skill_id(&artifact_name)?;
-    let content_sha256 = hash_directory(&dir)?;
-    Ok((artifact_name, dir, analysis, content_sha256))
 }
 
 fn claude_when_to_use_len(analysis: &SkillAnalysis) -> usize {
@@ -486,7 +375,6 @@ fn resolve_scene_members(
     scene: &SceneConfig,
     stub_acc: &mut BTreeMap<String, StubAccumulator>,
     warnings: &mut Vec<String>,
-    lock_entries: &mut BTreeMap<String, LockedSkill>,
 ) -> Result<Vec<PlannedSceneMember>> {
     let mut members = Vec::with_capacity(scene.skills.len());
     let scene_force_subdir = scene.force_subdir.unwrap_or(ctx.global_force_scene_subdir);
@@ -496,7 +384,7 @@ fn resolve_scene_members(
             continue;
         }
         let member_force_subdir = entry.force_subdir || scene_force_subdir;
-        let (dir, record, analysis, content_sha256) =
+        let (dir, _record, analysis, content_sha256) =
             resolve_central_skill(ctx.paths, ctx.db, &entry.id)?;
 
         let blocking_caps: Vec<SkillCapability> = analysis
@@ -635,10 +523,6 @@ fn resolve_scene_members(
             }
         };
 
-        lock_entries.entry(entry.id.clone()).or_insert_with(|| {
-            build_locked_skill(&record, &dir, &content_sha256, &analysis)
-        });
-
         members.push(PlannedSceneMember {
             skill_id: entry.id.clone(),
             source_dir: dir,
@@ -654,33 +538,6 @@ fn resolve_scene_members(
     }
 
     Ok(members)
-}
-
-fn build_locked_skill(
-    record: &Option<SkillRecord>,
-    dir: &Path,
-    content_sha256: &str,
-    analysis: &SkillAnalysis,
-) -> LockedSkill {
-    let (source, resolved_commit) = match record {
-        Some(r) => (
-            if r.source_uri.is_empty() {
-                format!("{}:{}", r.source_type, r.id)
-            } else {
-                r.source_uri.clone()
-            },
-            r.resolved_commit.clone(),
-        ),
-        None => (format!("local:{}", dir.display()), None),
-    };
-    LockedSkill {
-        source,
-        resolved_commit,
-        content_sha256: content_sha256.to_string(),
-        capabilities: analysis.capabilities.clone(),
-        risk_level: analysis.risk_level,
-        tier_restriction: analysis.tier_restriction,
-    }
 }
 
 fn compute_tier2_pool(
@@ -733,8 +590,8 @@ fn filter_targets(configured: &[ToolTarget], filter: Option<&[ToolTarget]>) -> R
     }
 }
 
-/// Builds a deterministic compilation plan from `scenes.yaml`, optional `.skillscene.yaml` (+ `.skillscene.local.yaml`),
-/// central store contents, and `StateDb`, validating capability gates, budgets, and inheritance rules.
+/// Builds a deterministic global compilation plan from `scenes.yaml`,
+/// central store contents, and `StateDb`, validating capability gates and budgets.
 pub fn build_compile_plan(
     paths: &SkillScenePaths,
     db: &StateDb,
@@ -743,544 +600,104 @@ pub fn build_compile_plan(
     let global_cfg = GlobalConfig::load_or_default(&paths.scenes_yaml())?;
     let registry = ToolRegistry::with_custom(&global_cfg.custom_tools);
     let mut warnings = global_cfg.validate()?;
-    let mut next_actions = Vec::new();
-    let mut lockfile_entries = BTreeMap::new();
+    let next_actions = Vec::new();
 
-    // ---- Global scope plan ----
-    let global_plan = if req.scope.includes_global() {
-        let effective_tools = filter_targets(&global_cfg.defaults.targets, req.target_filter)?;
-        registry.validate_targets(&effective_tools)?;
-        let targets = registry.resolve_global_write_targets(req.user_home, &effective_tools)?;
-        let budget_guard = global_cfg.defaults.budget_guard.clone();
+    let effective_tools = filter_targets(&global_cfg.defaults.targets, req.target_filter)?;
+    registry.validate_targets(&effective_tools)?;
+    let targets = registry.resolve_global_write_targets(req.user_home, &effective_tools)?;
+    let budget_guard = global_cfg.defaults.budget_guard.clone();
 
-        let mut direct_skills = Vec::new();
-        for entry in &global_cfg.direct {
-            let (dir, record, analysis, content_sha256) =
-                resolve_central_skill(paths, db, &entry.id)?;
-            let planned = PlannedDirectSkill {
-                artifact_name: entry.id.clone(),
-                source: PlannedSkillSource::CentralStore {
-                    skill_id: entry.id.clone(),
-                    dir,
-                    source_uri: record.as_ref().map(|r| r.source_uri.clone()),
-                    resolved_commit: record.as_ref().and_then(|r| r.resolved_commit.clone()),
-                },
-                analysis,
-                content_sha256,
-                reason: entry.reason.clone(),
-            };
-            check_direct_budgets(&planned, &effective_tools, &budget_guard, &mut warnings)?;
-            direct_skills.push(planned);
-        }
-
-        let direct_ids: BTreeSet<String> = direct_skills
-            .iter()
-            .map(|d| d.artifact_name.clone())
-            .collect();
-
-        let mut scenes = Vec::new();
-        let mut global_locks = BTreeMap::new();
-        let mut global_stubs = BTreeMap::new();
-        let resolve_ctx = SceneResolveCtx {
-            paths,
-            db,
-            budget_guard: &budget_guard,
-            effective_tools: &effective_tools,
-            direct_ids: &direct_ids,
-            allow_downgrade: req.allow_downgrade,
-            global_force_scene_subdir: global_cfg.defaults.force_scene_subdir,
+    let mut direct_skills = Vec::new();
+    for entry in &global_cfg.direct {
+        let (dir, record, analysis, content_sha256) =
+            resolve_central_skill(paths, db, &entry.id)?;
+        let planned = PlannedDirectSkill {
+            artifact_name: entry.id.clone(),
+            source: PlannedSkillSource::CentralStore {
+                skill_id: entry.id.clone(),
+                dir,
+                source_uri: record.as_ref().map(|r| r.source_uri.clone()),
+                resolved_commit: record.as_ref().and_then(|r| r.resolved_commit.clone()),
+            },
+            analysis,
+            content_sha256,
+            reason: entry.reason.clone(),
         };
-        for (scene_id, scene_cfg) in &global_cfg.scenes {
-            if !scene_cfg.enabled {
-                continue;
-            }
-            check_scene_budgets(
-                scene_id,
-                &scene_cfg.trigger,
-                scene_cfg.skills.len(),
-                &effective_tools,
-                &budget_guard,
-                &mut warnings,
-            )?;
-            let members = resolve_scene_members(
-                &resolve_ctx,
-                scene_id,
-                scene_cfg,
-                &mut global_stubs,
-                &mut warnings,
-                &mut global_locks,
-            )?;
-            scenes.push(PlannedScene {
-                scene_id: scene_id.clone(),
-                artifact_name: format!("scene-{scene_id}"),
-                trigger: scene_cfg.trigger.clone(),
-                members,
-            });
-        }
+        check_direct_budgets(&planned, &effective_tools, &budget_guard, &mut warnings)?;
+        direct_skills.push(planned);
+    }
 
-        let tier0_stubs = finalize_tier0_stubs(
-            global_stubs,
-            "Global",
-            direct_skills.len(),
+    let direct_ids: BTreeSet<String> = direct_skills
+        .iter()
+        .map(|d| d.artifact_name.clone())
+        .collect();
+
+    let mut scenes = Vec::new();
+    let mut global_stubs = BTreeMap::new();
+    let resolve_ctx = SceneResolveCtx {
+        paths,
+        db,
+        budget_guard: &budget_guard,
+        effective_tools: &effective_tools,
+        direct_ids: &direct_ids,
+        allow_downgrade: req.allow_downgrade,
+        global_force_scene_subdir: global_cfg.defaults.force_scene_subdir,
+    };
+    for (scene_id, scene_cfg) in &global_cfg.scenes {
+        if !scene_cfg.enabled {
+            continue;
+        }
+        check_scene_budgets(
+            scene_id,
+            &scene_cfg.trigger,
+            scene_cfg.skills.len(),
+            &effective_tools,
             &budget_guard,
             &mut warnings,
-        );
-        let tier2_pool_ids = compute_tier2_pool(db, &global_cfg, &direct_skills, &scenes)?;
+        )?;
+        let members = resolve_scene_members(
+            &resolve_ctx,
+            scene_id,
+            scene_cfg,
+            &mut global_stubs,
+            &mut warnings,
+        )?;
+        scenes.push(PlannedScene {
+            scene_id: scene_id.clone(),
+            artifact_name: format!("scene-{scene_id}"),
+            trigger: scene_cfg.trigger.clone(),
+            members,
+        });
+    }
 
-        Some(ScopePlan {
-            scope: DeployScope::Global,
-            project_root: None,
-            git_strategy: GitStrategy::LocalExclude,
-            agents_md: AgentsMdMode::Off,
-            has_local_override: false,
-            sync_mode: global_cfg.defaults.sync_mode,
-            strict_sandbox: global_cfg.defaults.strict_sandbox,
-            budget_guard,
-            effective_tools,
-            targets,
-            direct_skills,
-            tier0_stubs,
-            scenes,
-            tier2_pool_ids,
-            subdir_plans: Vec::new(),
-        })
-    } else {
-        None
-    };
+    let tier0_stubs = finalize_tier0_stubs(
+        global_stubs,
+        "Global",
+        direct_skills.len(),
+        &budget_guard,
+        &mut warnings,
+    );
+    let tier2_pool_ids = compute_tier2_pool(db, &global_cfg, &direct_skills, &scenes)?;
 
-    // ---- Project scope plan ----
-    let project_plan = if req.scope.includes_project() {
-        let project_root = match req.project_root {
-            Some(p) => p.to_path_buf(),
-            None if req.scope == CompileScope::Project => {
-                return Err(AppError::invalid_config(
-                    "Project scope compile requires a project_root directory containing .skillscene.yaml",
-                ));
-            }
-            None => PathBuf::new(),
-        };
-
-        let should_load_project = !project_root.as_os_str().is_empty()
-            && (req.scope == CompileScope::Project
-                || project_root.join(".skillscene.yaml").is_file());
-
-        if should_load_project {
-            let loaded = ProjectConfig::load_with_local(&project_root)?;
-            warnings.extend(loaded.warnings);
-            let proj_cfg = loaded.config;
-            let effective_tools = filter_targets(&proj_cfg.targets, req.target_filter)?;
-            registry.validate_targets(&effective_tools)?;
-            for tool in &effective_tools {
-                if registry
-                    .get(tool)
-                    .is_some_and(|spec| spec.project_skills_dir.is_none())
-                {
-                    warnings.push(format!(
-                        "Custom tool '{}' has no project_skills_dir configured; skipped for project scope",
-                        tool.as_str()
-                    ));
-                }
-            }
-            let targets = registry.resolve_project_write_targets(&project_root, &effective_tools)?;
-            let budget_guard = global_cfg.defaults.budget_guard.clone();
-
-            // 1. Resolve `extends: [global:<scene-id>]`
-            let mut effective_scenes: BTreeMap<String, SceneConfig> = BTreeMap::new();
-            let mut inherited_skill_ids: BTreeSet<String> = BTreeSet::new();
-            for ext in &proj_cfg.extends {
-                let scene_id = validate_extends_entry(ext)?;
-                let Some(global_scene) = global_cfg.scenes.get(&scene_id) else {
-                    return Err(AppError::with_hint(
-                        ErrorCode::E_NOT_FOUND,
-                        format!(
-                            "Project extends 'global:{}', but scene '{}' does not exist in global scenes.yaml",
-                            scene_id, scene_id
-                        ),
-                        format!("Create the scene globally with `skillscene scene create {}` or remove it from extends.", scene_id),
-                    ));
-                };
-                for s in &global_scene.skills {
-                    inherited_skill_ids.insert(s.id.clone());
-                }
-                effective_scenes.insert(scene_id, global_scene.clone());
-            }
-
-            // 2. Apply project scene patches (override trigger, remove, add/update skills)
-            for (scene_id, patch) in &proj_cfg.scenes {
-                let entry = match effective_scenes.get_mut(scene_id) {
-                    Some(existing) => existing,
-                    None => {
-                        let Some(trigger) = patch.trigger.clone() else {
-                            return Err(AppError::with_hint(
-                                ErrorCode::E_INVALID_CONFIG,
-                                format!(
-                                    "Project scene '{}' is not in `extends` and does not define a `trigger`",
-                                    scene_id
-                                ),
-                                format!(
-                                    "Add `global:{}` to `extends` or provide a `trigger` block under `scenes.{}`.",
-                                    scene_id, scene_id
-                                ),
-                            ));
-                        };
-                        effective_scenes.insert(
-                            scene_id.clone(),
-                            SceneConfig {
-                                enabled: true,
-                                force_subdir: None,
-                                trigger,
-                                skills: Vec::new(),
-                            },
-                        );
-                        effective_scenes.get_mut(scene_id).expect("just inserted")
-                    }
-                };
-
-                if let Some(ref trigger) = patch.trigger {
-                    entry.trigger = trigger.clone();
-                }
-
-                let remove_set: BTreeSet<&str> = patch.remove.iter().map(String::as_str).collect();
-                entry
-                    .skills
-                    .retain(|s| !remove_set.contains(s.id.as_str()));
-
-                for add_skill in &patch.add {
-                    if let Some(existing) = entry.skills.iter_mut().find(|s| s.id == add_skill.id) {
-                        *existing = add_skill.clone();
-                    } else {
-                        entry.skills.push(add_skill.clone());
-                    }
-                }
-            }
-
-            // 3. Enforce `direct.exclude` semantic boundary (ONLY filters extends-inherited items; cannot mask global direct)
-            let global_direct_ids: BTreeSet<&str> =
-                global_cfg.direct.iter().map(|d| d.id.as_str()).collect();
-            let direct_exclude_set: BTreeSet<&str> =
-                proj_cfg.direct.exclude.iter().map(String::as_str).collect();
-            for ex in &proj_cfg.direct.exclude {
-                if global_direct_ids.contains(ex.as_str()) && !inherited_skill_ids.contains(ex) {
-                    warnings.push(format!(
-                        "Project direct.exclude '{}' cannot mask a globally deployed Tier 0 skill; direct.exclude only filters extends-inherited items",
-                        ex
-                    ));
-                }
-            }
-
-            // 4. Resolve project Tier 0 `direct.add` (supporting both central IDs and `./local-skills/...`)
-            let mut direct_skills = Vec::new();
-            let mut seen_artifacts = BTreeSet::new();
-            for entry in &proj_cfg.direct.add {
-                if direct_exclude_set.contains(entry.id.as_str()) {
-                    continue;
-                }
-                let planned = if entry.id.starts_with("./") {
-                    let (artifact_name, dir, analysis, content_sha256) =
-                        resolve_project_local_skill(&project_root, &entry.id)?;
-                    lockfile_entries.insert(
-                        artifact_name.clone(),
-                        LockedSkill {
-                            source: format!("project:{}", entry.id),
-                            resolved_commit: None,
-                            content_sha256: content_sha256.clone(),
-                            capabilities: analysis.capabilities.clone(),
-                            risk_level: analysis.risk_level,
-                            tier_restriction: analysis.tier_restriction,
-                        },
-                    );
-                    PlannedDirectSkill {
-                        artifact_name,
-                        source: PlannedSkillSource::ProjectLocal {
-                            ref_id: entry.id.clone(),
-                            dir,
-                        },
-                        analysis,
-                        content_sha256,
-                        reason: entry.reason.clone(),
-                    }
-                } else {
-                    let (dir, record, analysis, content_sha256) =
-                        resolve_central_skill(paths, db, &entry.id)?;
-                    lockfile_entries.insert(
-                        entry.id.clone(),
-                        build_locked_skill(&record, &dir, &content_sha256, &analysis),
-                    );
-                    PlannedDirectSkill {
-                        artifact_name: entry.id.clone(),
-                        source: PlannedSkillSource::CentralStore {
-                            skill_id: entry.id.clone(),
-                            dir,
-                            source_uri: record.as_ref().map(|r| r.source_uri.clone()),
-                            resolved_commit: record
-                                .as_ref()
-                                .and_then(|r| r.resolved_commit.clone()),
-                        },
-                        analysis,
-                        content_sha256,
-                        reason: entry.reason.clone(),
-                    }
-                };
-
-                if !seen_artifacts.insert(planned.artifact_name.clone()) {
-                    return Err(AppError::invalid_config(format!(
-                        "Duplicate project Tier 0 artifact name '{}'",
-                        planned.artifact_name
-                    )));
-                }
-                check_direct_budgets(&planned, &effective_tools, &budget_guard, &mut warnings)?;
-                direct_skills.push(planned);
-            }
-
-            if direct_skills.len() > 15 {
-                warnings.push(format!(
-                    "Project Tier 0 direct list has {} skills (recommended <= 15)",
-                    direct_skills.len()
-                ));
-            }
-
-            // 5. Resolve project Tier 1 scenes (with Tier 0-Stub / capability gate & budgets)
-            let direct_ids: BTreeSet<String> = direct_skills
-                .iter()
-                .map(|d| d.artifact_name.clone())
-                .collect();
-            let mut scenes = Vec::new();
-            let mut project_stubs = BTreeMap::new();
-            let resolve_ctx = SceneResolveCtx {
-                paths,
-                db,
-                budget_guard: &budget_guard,
-                effective_tools: &effective_tools,
-                direct_ids: &direct_ids,
-                allow_downgrade: req.allow_downgrade,
-                global_force_scene_subdir: global_cfg.defaults.force_scene_subdir,
-            };
-            for (scene_id, scene_cfg) in &effective_scenes {
-                if !scene_cfg.enabled {
-                    continue;
-                }
-                check_scene_budgets(
-                    scene_id,
-                    &scene_cfg.trigger,
-                    scene_cfg.skills.len(),
-                    &effective_tools,
-                    &budget_guard,
-                    &mut warnings,
-                )?;
-                let members = resolve_scene_members(
-                    &resolve_ctx,
-                    scene_id,
-                    scene_cfg,
-                    &mut project_stubs,
-                    &mut warnings,
-                    &mut lockfile_entries,
-                )?;
-                scenes.push(PlannedScene {
-                    scene_id: scene_id.clone(),
-                    artifact_name: format!("scene-{scene_id}"),
-                    trigger: scene_cfg.trigger.clone(),
-                    members,
-                });
-            }
-
-            let tier0_stubs = finalize_tier0_stubs(
-                project_stubs,
-                "Project",
-                direct_skills.len(),
-                &budget_guard,
-                &mut warnings,
-            );
-            // Ensure every project Tier 0-Stub is captured in skillscene.lock
-            for stub in &tier0_stubs {
-                lockfile_entries.entry(stub.skill_id.clone()).or_insert_with(|| {
-                    let record = db.get_skill(&stub.skill_id).ok().flatten();
-                    build_locked_skill(
-                        &record,
-                        &stub.source_dir,
-                        &stub.content_sha256,
-                        &stub.analysis,
-                    )
-                });
-            }
-
-            let tier2_pool_ids = compute_tier2_pool(db, &global_cfg, &direct_skills, &scenes)?;
-
-            // 6. Resolve subdirectory-scoped placement rules (`<project>/<subdir>/<tool_skills_dir>/`)
-            let mut subdir_plans = Vec::new();
-            for rule in &proj_cfg.subdirectories {
-                if rule.skills.is_empty() && rule.scenes.is_empty() {
-                    continue;
-                }
-                let norm_rel = validate_subdir_path(&rule.path)?;
-                let subdir_root = project_root.join(&norm_rel);
-                let mut sub_targets =
-                    registry.resolve_project_write_targets(&subdir_root, &effective_tools)?;
-                for t in &mut sub_targets {
-                    if let Some(ref rel) = t.rel_skills_dir {
-                        t.rel_skills_dir = Some(format!("{norm_rel}/{rel}"));
-                    }
-                }
-
-                let mut sub_direct = Vec::new();
-                let mut sub_seen = BTreeSet::new();
-                for skill_ref in &rule.skills {
-                    let planned = if skill_ref.starts_with("./") {
-                        let (artifact_name, dir, analysis, content_sha256) =
-                            resolve_project_local_skill(&project_root, skill_ref)?;
-                        PlannedDirectSkill {
-                            artifact_name,
-                            source: PlannedSkillSource::ProjectLocal {
-                                ref_id: skill_ref.clone(),
-                                dir,
-                            },
-                            analysis,
-                            content_sha256,
-                            reason: Some(format!("subdir:{norm_rel}")),
-                        }
-                    } else {
-                        let (dir, record, analysis, content_sha256) =
-                            resolve_central_skill(paths, db, skill_ref)?;
-                        lockfile_entries.entry(skill_ref.clone()).or_insert_with(|| {
-                            build_locked_skill(&record, &dir, &content_sha256, &analysis)
-                        });
-                        PlannedDirectSkill {
-                            artifact_name: skill_ref.clone(),
-                            source: PlannedSkillSource::CentralStore {
-                                skill_id: skill_ref.clone(),
-                                dir,
-                                source_uri: record.as_ref().map(|r| r.source_uri.clone()),
-                                resolved_commit: record
-                                    .as_ref()
-                                    .and_then(|r| r.resolved_commit.clone()),
-                            },
-                            analysis,
-                            content_sha256,
-                            reason: Some(format!("subdir:{norm_rel}")),
-                        }
-                    };
-                    if sub_seen.insert(planned.artifact_name.clone()) {
-                        check_direct_budgets(&planned, &effective_tools, &budget_guard, &mut warnings)?;
-                        sub_direct.push(planned);
-                    }
-                }
-
-                let sub_direct_ids: BTreeSet<String> = sub_direct
-                    .iter()
-                    .map(|d| d.artifact_name.clone())
-                    .collect();
-                let mut sub_scenes = Vec::new();
-                let mut sub_stubs_acc = BTreeMap::new();
-                let sub_resolve_ctx = SceneResolveCtx {
-                    paths,
-                    db,
-                    budget_guard: &budget_guard,
-                    effective_tools: &effective_tools,
-                    direct_ids: &sub_direct_ids,
-                    allow_downgrade: req.allow_downgrade,
-                    global_force_scene_subdir: global_cfg.defaults.force_scene_subdir,
-                };
-                for scene_id in &rule.scenes {
-                    let Some(scene_cfg) = effective_scenes
-                        .get(scene_id)
-                        .or_else(|| global_cfg.scenes.get(scene_id))
-                    else {
-                        warnings.push(format!(
-                            "Subdirectory rule '{}' references unknown scene '{}'",
-                            norm_rel, scene_id
-                        ));
-                        continue;
-                    };
-                    check_scene_budgets(
-                        scene_id,
-                        &scene_cfg.trigger,
-                        scene_cfg.skills.len(),
-                        &effective_tools,
-                        &budget_guard,
-                        &mut warnings,
-                    )?;
-                    let members = resolve_scene_members(
-                        &sub_resolve_ctx,
-                        scene_id,
-                        scene_cfg,
-                        &mut sub_stubs_acc,
-                        &mut warnings,
-                        &mut lockfile_entries,
-                    )?;
-                    sub_scenes.push(PlannedScene {
-                        scene_id: scene_id.clone(),
-                        artifact_name: format!("scene-{scene_id}"),
-                        trigger: scene_cfg.trigger.clone(),
-                        members,
-                    });
-                }
-                let sub_stubs = finalize_tier0_stubs(
-                    sub_stubs_acc,
-                    &format!("Subdir({norm_rel})"),
-                    sub_direct.len(),
-                    &budget_guard,
-                    &mut warnings,
-                );
-
-                subdir_plans.push(PlannedSubdirScope {
-                    rel_path: norm_rel,
-                    mode: rule.mode,
-                    subdir_root,
-                    targets: sub_targets,
-                    direct_skills: sub_direct,
-                    tier0_stubs: sub_stubs,
-                    scenes: sub_scenes,
-                });
-            }
-
-            if proj_cfg.git_strategy == GitStrategy::LocalExclude
-                && proj_cfg.agents_md == AgentsMdMode::ManagedBlock
-                && effective_tools.iter().any(|t| !t.is_claude_code())
-            {
-                next_actions.push(
-                    "Note: under git_strategy=local-exclude, tracked AGENTS.md files will not be mutated."
-                        .to_string(),
-                );
-            }
-
-            Some(ScopePlan {
-                scope: DeployScope::Project,
-                project_root: Some(project_root),
-                git_strategy: proj_cfg.git_strategy,
-                agents_md: proj_cfg.agents_md,
-                has_local_override: loaded.has_local_override,
-                sync_mode: global_cfg.defaults.sync_mode,
-                strict_sandbox: global_cfg.defaults.strict_sandbox,
-                budget_guard,
-                effective_tools,
-                targets,
-                direct_skills,
-                tier0_stubs,
-                scenes,
-                tier2_pool_ids,
-                subdir_plans,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
+    let global = ScopePlan {
+        scope: DeployScope::Global,
+        sync_mode: global_cfg.defaults.sync_mode,
+        strict_sandbox: global_cfg.defaults.strict_sandbox,
+        budget_guard,
+        effective_tools,
+        targets,
+        direct_skills,
+        tier0_stubs,
+        scenes,
+        tier2_pool_ids,
     };
 
     Ok(CompilePlan {
-        global: global_plan,
-        project: project_plan,
+        global,
         custom_tools: global_cfg.custom_tools,
         warnings,
         next_actions,
-        lockfile_entries,
     })
-}
-
-/// Constructs a deterministic `skillscene.lock` from a computed `CompilePlan`.
-pub fn build_lockfile_from_plan(plan: &CompilePlan) -> Lockfile {
-    let mut lock = Lockfile::new(env!("CARGO_PKG_VERSION"));
-    lock.skills = plan.lockfile_entries.clone();
-    lock
 }
 
 #[cfg(test)]
@@ -1334,15 +751,13 @@ scenes:
             &paths,
             &db,
             &PlanRequest {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: tmp.path(),
                 target_filter: None,
                 allow_downgrade: false,
             },
         )
         .unwrap();
-        let global = stub_plan.global.as_ref().unwrap();
+        let global = &stub_plan.global;
         assert_eq!(global.scenes[0].members[0].resolved_mount, ResolvedMountMode::Stub);
         assert_eq!(global.tier0_stubs.len(), 1);
         assert_eq!(global.tier0_stubs[0].skill_id, "e2e-runner");
@@ -1368,8 +783,6 @@ scenes:
             &paths,
             &db,
             &PlanRequest {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: tmp.path(),
                 target_filter: None,
                 allow_downgrade: false,
@@ -1399,8 +812,6 @@ scenes:
             &paths,
             &db,
             &PlanRequest {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: tmp.path(),
                 target_filter: None,
                 allow_downgrade: false,
@@ -1418,15 +829,13 @@ scenes:
             &paths,
             &db,
             &PlanRequest {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: tmp.path(),
                 target_filter: None,
                 allow_downgrade: true,
             },
         )
         .unwrap();
-        let member = &plan.global.unwrap().scenes[0].members[0];
+        let member = &plan.global.scenes[0].members[0];
         assert_eq!(member.resolved_mount, ResolvedMountMode::Inline);
         assert!(member
             .downgraded_capabilities
@@ -1478,8 +887,6 @@ scenes:
             &paths,
             &db,
             &PlanRequest {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: tmp.path(),
                 target_filter: None,
                 allow_downgrade: false,
@@ -1487,7 +894,7 @@ scenes:
         )
         .unwrap();
 
-        let global = plan.global.as_ref().unwrap();
+        let global = &plan.global;
         // direct-skill is DirectReference (NOT turned into a stub!)
         let beta = global.scenes.iter().find(|s| s.scene_id == "beta").unwrap();
         let direct_member = beta
@@ -1518,97 +925,6 @@ scenes:
     }
 
     #[test]
-    fn resolves_project_extends_local_skills_and_warns_on_global_direct_exclude() {
-        let tmp = TempDir::new().unwrap();
-        let paths = SkillScenePaths::from_home(tmp.path().join("home"));
-        paths.ensure_layout().unwrap();
-        let db = StateDb::open_in_memory().unwrap();
-
-        write_store_skill(&paths, "git-workflow", "", false);
-        write_store_skill(&paths, "react-rules", "", false);
-        write_store_skill(&paths, "css-rules", "", false);
-        write_store_skill(&paths, "tailwind-v4", "", false);
-
-        fs::write(
-            paths.scenes_yaml(),
-            r#"
-version: 1
-direct:
-  - id: git-workflow
-scenes:
-  frontend:
-    trigger:
-      mode: explicit
-      description: "Frontend craft rules."
-    skills:
-      - id: react-rules
-      - id: css-rules
-"#,
-        )
-        .unwrap();
-
-        let repo = tmp.path().join("repo");
-        let local_skill = repo.join("local-skills/checkout-domain");
-        fs::create_dir_all(&local_skill).unwrap();
-        fs::write(
-            local_skill.join("SKILL.md"),
-            "---\nname: checkout-domain\ndescription: Checkout rules.\n---\nBody\n",
-        )
-        .unwrap();
-
-        fs::write(
-            repo.join(".skillscene.yaml"),
-            r#"
-version: 1
-project: checkout
-extends:
-  - global:frontend
-targets: [claude-code, codex, antigravity]
-direct:
-  add:
-    - id: ./local-skills/checkout-domain
-  exclude: [git-workflow]
-scenes:
-  frontend:
-    add:
-      - id: tailwind-v4
-    remove: [css-rules]
-"#,
-        )
-        .unwrap();
-
-        let plan = build_compile_plan(
-            &paths,
-            &db,
-            &PlanRequest {
-                scope: CompileScope::Project,
-                project_root: Some(&repo),
-                user_home: tmp.path(),
-                target_filter: None,
-                allow_downgrade: false,
-            },
-        )
-        .unwrap();
-
-        let proj = plan.project.as_ref().unwrap();
-        assert_eq!(proj.direct_skills.len(), 1);
-        assert_eq!(proj.direct_skills[0].artifact_name, "checkout-domain");
-        assert_eq!(proj.scenes.len(), 1);
-        let member_ids: Vec<&str> = proj.scenes[0]
-            .members
-            .iter()
-            .map(|m| m.skill_id.as_str())
-            .collect();
-        assert_eq!(member_ids, vec!["react-rules", "tailwind-v4"]);
-        assert!(plan
-            .warnings
-            .iter()
-            .any(|w| w.contains("cannot mask a globally deployed Tier 0 skill")));
-        assert!(plan.lockfile_entries.contains_key("checkout-domain"));
-        assert!(plan.lockfile_entries.contains_key("react-rules"));
-    }
-
-    #[test]
     fn enforces_claude_reserved_name_and_combined_desc_limit() {
         let tmp = TempDir::new().unwrap();
         let paths = SkillScenePaths::from_home(tmp.path().join("home"));
@@ -1626,8 +942,6 @@ scenes:
             &paths,
             &db,
             &PlanRequest {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: tmp.path(),
                 target_filter: None,
                 allow_downgrade: false,
@@ -1653,8 +967,6 @@ scenes:
             &paths,
             &db,
             &PlanRequest {
-                scope: CompileScope::Global,
-                project_root: None,
                 user_home: tmp.path(),
                 target_filter: None,
                 allow_downgrade: false,

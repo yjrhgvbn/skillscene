@@ -18,8 +18,10 @@ import {
   Layers,
   Loader2,
   Pencil,
+  RotateCcw,
   Save,
   Search,
+  Sparkles,
   StickyNote,
   Trash2,
   Type,
@@ -55,7 +57,6 @@ interface SkillEditorDrawerProps {
   onClose: () => void;
   allScenes: Layer1Scene[];
   libraryById: Map<string, LibrarySkill>;
-  autoSync: boolean;
   onMutated: () => Promise<void>;
   onQuickCreateScene: (sceneId: string) => Promise<void>;
   onUpdateSingleSkill: (skillId: string) => Promise<void>;
@@ -167,7 +168,6 @@ export function SkillEditorDrawer({
   onClose,
   allScenes,
   libraryById,
-  autoSync,
   onMutated,
   onQuickCreateScene,
   onUpdateSingleSkill,
@@ -214,6 +214,7 @@ export function SkillEditorDrawer({
   const [saving, setSaving] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [detaching, setDetaching] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const isCreate = state.open && state.mode === 'create';
@@ -334,7 +335,7 @@ export function SkillEditorDrawer({
               raw_skill_md: cRaw,
               enable_direct: cDirect,
               scenes: cScenes,
-              auto_sync: autoSync,
+              auto_sync: true,
             }
           : {
               id: cId.trim() || undefined,
@@ -343,7 +344,7 @@ export function SkillEditorDrawer({
               body: cBody,
               enable_direct: cDirect,
               scenes: cScenes,
-              auto_sync: autoSync,
+              auto_sync: true,
             };
 
       const res = await apiRequest<{ record: LibrarySkill } & SyncResultFields>(
@@ -377,8 +378,8 @@ export function SkillEditorDrawer({
     try {
       const bodyPayload =
         editMode === 'raw'
-          ? { raw_skill_md: eRaw, auto_sync: autoSync }
-          : { name: eName.trim(), description: eDesc.trim(), body: eBody, auto_sync: autoSync };
+          ? { raw_skill_md: eRaw, auto_sync: true }
+          : { name: eName.trim(), description: eDesc.trim(), body: eBody, auto_sync: true };
 
       const res = await apiRequest<SyncResultFields>(
         `/api/library/${encodeURIComponent(editSkillId)}/content`,
@@ -425,7 +426,7 @@ export function SkillEditorDrawer({
           body: {
             resource_path: targetPath,
             resource_content: fileContent,
-            auto_sync: autoSync,
+            auto_sync: true,
           },
         },
       );
@@ -477,7 +478,7 @@ export function SkillEditorDrawer({
         `/api/library/${encodeURIComponent(editSkillId)}/placement`,
         {
           method: 'PUT',
-          body: { direct: next, auto_sync: autoSync },
+          body: { direct: next, auto_sync: true },
         },
       );
       const syncError = getSyncError(res);
@@ -499,7 +500,7 @@ export function SkillEditorDrawer({
         `/api/library/${encodeURIComponent(editSkillId)}/placement`,
         {
           method: 'PUT',
-          body: { scenes: nextScenes, auto_sync: autoSync },
+          body: { scenes: nextScenes, auto_sync: true },
         },
       );
       const syncError = getSyncError(res);
@@ -524,7 +525,7 @@ export function SkillEditorDrawer({
     try {
       const name = detail?.record.name || cachedSkill?.name || editSkillId;
       const res = await apiRequest<SyncResultFields>(
-        `/api/library/${encodeURIComponent(editSkillId)}?prune_refs=true&auto_sync=${autoSync ? 'true' : 'false'}`,
+        `/api/library/${encodeURIComponent(editSkillId)}?prune_refs=true&auto_sync=true`,
         { method: 'DELETE' },
       );
       const syncError = getSyncError(res);
@@ -590,6 +591,41 @@ export function SkillEditorDrawer({
     }
   }
 
+  async function handleResetDefault() {
+    if (!editSkillId) return;
+    setResetting(true);
+    try {
+      const res = await apiRequest<SyncResultFields>(
+        `/api/library/${encodeURIComponent(editSkillId)}/reset`,
+        { method: 'POST', body: { auto_sync: true } },
+      );
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('drawerResetDoneToast'), 'success');
+      }
+      await onMutated();
+      const fresh = await apiRequest<SkillDetailData>(
+        `/api/library/${encodeURIComponent(editSkillId)}`,
+      );
+      if (fresh.data) {
+        setDetail(fresh.data);
+        setEName(fresh.data.record.name || fresh.data.record.id);
+        setEDesc(fresh.data.record.description || '');
+        setEBody(fresh.data.body || '');
+        setERaw(fresh.data.raw_skill_md || '');
+        setSelectedFile(null);
+        setCreatingNewFile(false);
+        setNewFilePath('');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setResetting(false);
+    }
+  }
+
   function copyAbsolutePath(relPath: string) {
     const full = detail?.skill_root ? `${detail.skill_root}/${relPath}` : relPath;
     navigator.clipboard?.writeText(full).then(() => notify(t('copied'), 'info'));
@@ -606,6 +642,10 @@ export function SkillEditorDrawer({
   )
     .filter((s) => s.scope === 'global')
     .map((s) => s.scene_id);
+  const sourceType = detail?.record.source_type ?? cachedSkill?.source_type;
+  const isBundled = sourceType === 'bundled';
+  const isCustomized = Boolean(detail?.customized ?? cachedSkill?.customized);
+  const canReset = Boolean(detail?.can_reset ?? cachedSkill?.can_reset);
   const updateAvail = Boolean(cachedSkill?.update_status?.update_available);
   const isSourceMissing = cachedSkill?.update_status?.status === 'source_missing';
   const sourceRepoUrl = isSourceMissing
@@ -841,18 +881,26 @@ export function SkillEditorDrawer({
                       <Dialog.Title className="truncate text-lg font-semibold tracking-tight text-ink">
                         {detail?.record.name || cachedSkill?.name || editSkillId}
                       </Dialog.Title>
-                      {cachedSkill && (
-                        <span className="rounded-md bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-ink-muted">
-                          {cachedSkill.source_type === 'git'
-                            ? t('skillsSourceGit')
-                            : cachedSkill.source_type === 'bundled'
-                              ? t('skillsSourceBundled')
-                              : cachedSkill.source_type === 'manual'
+                      {sourceType &&
+                        (isBundled ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-accent/25 bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
+                            <Sparkles className="h-3 w-3" />
+                            {t('skillsSourceBundled')}
+                          </span>
+                        ) : (
+                          <span className="rounded-md bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-ink-muted">
+                            {sourceType === 'git'
+                              ? t('skillsSourceGit')
+                              : sourceType === 'manual'
                                 ? t('skillsSourceManual')
-                                : cachedSkill.source_type === 'adopt' ||
-                                    cachedSkill.source_type === 'adopted'
+                                : sourceType === 'adopt' || sourceType === 'adopted'
                                   ? t('skillsSourceAdopt')
                                   : t('skillsSourceLocal')}
+                          </span>
+                        ))}
+                      {isCustomized && (
+                        <span className="rounded-md border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-300">
+                          {t('skillsCustomizedBadge')}
                         </span>
                       )}
                       {cachedSkill && (
@@ -915,6 +963,22 @@ export function SkillEditorDrawer({
                   </div>
 
                   <div className="ml-auto flex items-center gap-2">
+                    {canReset && (
+                      <button
+                        type="button"
+                        disabled={resetting}
+                        onClick={handleResetDefault}
+                        title={t('drawerResetBtnHint')}
+                        className="pressable inline-flex items-center gap-1.5 rounded-lg border border-amber-300/80 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-60 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
+                      >
+                        {resetting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        )}
+                        <span>{resetting ? t('drawerResetting') : t('drawerResetBtn')}</span>
+                      </button>
+                    )}
                     {updateAvail && (
                       <button
                         type="button"

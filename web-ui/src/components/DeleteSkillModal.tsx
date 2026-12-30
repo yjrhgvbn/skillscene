@@ -7,14 +7,12 @@ import { useToast } from './ui/ToastProvider';
 
 interface DeleteSkillModalProps {
   target: { id: string; name: string } | null;
-  autoSync: boolean;
   onClose: () => void;
   onDeleted: () => Promise<void>;
 }
 
 export function DeleteSkillModal({
   target,
-  autoSync,
   onClose,
   onDeleted,
 }: DeleteSkillModalProps) {
@@ -27,7 +25,7 @@ export function DeleteSkillModal({
     setDeleting(true);
     try {
       const res = await apiRequest<SyncResultFields>(
-        `/api/library/${encodeURIComponent(target.id)}?prune_refs=true&auto_sync=${autoSync ? 'true' : 'false'}`,
+        `/api/library/${encodeURIComponent(target.id)}?prune_refs=true&auto_sync=true`,
         { method: 'DELETE' },
       );
       const syncError = getSyncError(res);

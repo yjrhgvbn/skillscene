@@ -1,22 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::ToolRegistry;
 use crate::cli::{AuditArgs, CliContext, CommandOutput, StatusArgs};
-use crate::compiler::planner::{build_compile_plan, CompileScope, PlanRequest, ResolvedMountMode};
+use crate::compiler::planner::{build_compile_plan, PlanRequest, ResolvedMountMode};
 use crate::compiler::tier1::{render_scene_entry_skill_md, PathRewriteTarget};
 use crate::compiler::{compile, CompileOptions};
 use crate::error::Result;
 use crate::schema::{
-    is_claude_reserved_name, scan_skill_dir_lenient, validate_extends_entry, GlobalConfig,
-    ProjectConfig, SceneMountMode, Tier1CapabilityPolicy, TriggerMode,
-    CLAUDE_COMBINED_DESC_LIMIT_CHARS,
+    is_claude_reserved_name, scan_skill_dir_lenient, GlobalConfig, SceneMountMode, SkillCapability,
+    Tier1CapabilityPolicy, TriggerMode, CLAUDE_COMBINED_DESC_LIMIT_CHARS,
 };
 use crate::search::preprocess_search_tokens;
-use crate::store::{BridgeStatus, DeploymentRecord, StateDb, Tier2LoadStat};
+use crate::store::{
+    scan_tools, tool_roots_for_home, BridgeStatus, BrokenSymlinkEntry, DeploymentRecord, StateDb,
+    Tier2LoadStat,
+};
 
 const DEFAULT_CLAUDE_BUDGET_CHARS: usize = 16_000;
 const DEFAULT_CODEX_BUDGET_BYTES: usize = 8_000;
@@ -52,19 +53,78 @@ pub struct StubStatusEntry {
     pub stub_description: String,
     pub description_bytes: usize,
     pub referenced_by_scenes: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<SkillCapability>,
+    #[serde(default)]
+    pub body_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScopeStatusSummary {
     pub scope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_root: Option<String>,
     pub declared_direct: Vec<String>,
     pub declared_stubs: Vec<StubStatusEntry>,
     pub tier0_stub_count: usize,
     pub declared_scenes: Vec<SceneStatusEntry>,
+    pub deployed_count: usize,
     pub deployed: Vec<DeploymentRecord>,
     pub host_budgets: Vec<HostBudgetSummary>,
+}
+
+/// Resolves effective mount mode string for a member skill inside a scene.
+pub fn resolve_member_mount_label(
+    is_pure: bool,
+    is_direct: bool,
+    mount: SceneMountMode,
+    policy: Option<Tier1CapabilityPolicy>,
+) -> &'static str {
+    if is_direct {
+        return "direct_reference";
+    }
+    match mount {
+        SceneMountMode::Stub => "stub",
+        SceneMountMode::Inline => {
+            if !is_pure && policy.is_some() {
+                "blocked"
+            } else {
+                "inline"
+            }
+        }
+        SceneMountMode::Auto => {
+            if is_pure {
+                "inline"
+            } else {
+                match policy {
+                    Some(Tier1CapabilityPolicy::Stub) => "stub",
+                    Some(Tier1CapabilityPolicy::Block) => "blocked",
+                    None => "inline",
+                }
+            }
+        }
+    }
+}
+
+/// Scans active target global roots + `~/.agents/skills` for broken symlinks (fast, bounded).
+pub fn scan_active_broken_symlinks(
+    ctx: &CliContext,
+    db: &StateDb,
+    global_cfg: &GlobalConfig,
+) -> Vec<BrokenSymlinkEntry> {
+    let active_keys: BTreeSet<&str> = global_cfg
+        .defaults
+        .targets
+        .iter()
+        .map(|t| t.as_str())
+        .collect();
+    let all_roots = tool_roots_for_home(&ctx.user_home, &global_cfg.custom_tools);
+    let filtered: Vec<_> = all_roots
+        .into_iter()
+        .filter(|r| r.is_shared || active_keys.contains(r.tool.as_str()))
+        .collect();
+    match scan_tools(&ctx.paths, db, &filtered) {
+        Ok(rep) => rep.broken_symlinks,
+        Err(_) => Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,8 +149,6 @@ pub struct StatusReport {
     pub tier2_pool_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global: Option<ScopeStatusSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<ScopeStatusSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,16 +336,15 @@ fn summarize_scope_from_plan(
             stub_description: st.stub_description.clone(),
             description_bytes: st.stub_description.len(),
             referenced_by_scenes: st.referenced_by_scenes.clone(),
+            capabilities: st.analysis.capabilities.clone(),
+            body_bytes: st.analysis.body_bytes,
         })
         .collect();
     let tier0_stub_count = declared_stubs.len();
+    let deployed_count = deployed.len();
 
     ScopeStatusSummary {
         scope: scope_plan.scope.as_str().to_string(),
-        project_root: scope_plan
-            .project_root
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
         declared_direct: scope_plan
             .direct_skills
             .iter()
@@ -327,6 +384,7 @@ fn summarize_scope_from_plan(
                 }
             })
             .collect(),
+        deployed_count,
         deployed,
         host_budgets,
     }
@@ -346,9 +404,8 @@ pub struct HealthBundle {
     pub warnings: Vec<String>,
 }
 
-/// Computes status, doctor, audit, sync drift, and max scene body bytes in a SINGLE pass
-/// (1 compile plan + 1 read-only check instead of 8+ redundant full scans).
-pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<HealthBundle> {
+/// Computes status, doctor, audit, sync drift, and max scene body bytes in a SINGLE pass.
+pub fn compute_health_bundle(ctx: &CliContext) -> Result<HealthBundle> {
     let mut db = open_readonly_db(ctx)?;
     let bridge_status = ctx.paths.check_bridge_status(env!("CARGO_PKG_VERSION"))?;
     let all_skills = db.list_skills()?;
@@ -361,17 +418,9 @@ pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<He
         .max(crate::schema::DEFAULT_MAX_SCENE_BODY_KB)
         * 1000;
 
-    let project_exists = ctx.project_root.join(".skillscene.yaml").is_file();
-    let project_arg = if project_exists || scope == CompileScope::Project {
-        Some(ctx.project_root.as_path())
-    } else {
-        None
-    };
-
     // 1. Build CompilePlan ONCE
     let mut warnings = Vec::new();
     let mut global_summary = None;
-    let mut project_summary = None;
     let mut tier2_pool_count = library_total;
     let mut max_scene_body_bytes = 0usize;
 
@@ -379,15 +428,13 @@ pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<He
         &ctx.paths,
         &db,
         &PlanRequest {
-            scope,
-            project_root: project_arg,
             user_home: &ctx.user_home,
             target_filter: None,
             allow_downgrade: true,
         },
     );
 
-    let all_deployments = db.list_deployments(None, None)?;
+    let all_deployments = db.list_deployments(Some("global"), Some(""))?;
     let skill_map: BTreeMap<&str, _> = all_skills.iter().map(|s| (s.id.as_str(), s)).collect();
     let mut mounted_ids = BTreeSet::new();
     let mut static_items = Vec::new();
@@ -429,149 +476,113 @@ pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<He
             let registry = ToolRegistry::with_custom(&plan.custom_tools);
             warnings.extend(plan.warnings.clone());
 
-            if let Some(ref g) = plan.global {
-                tier2_pool_count = g.tier2_pool_ids.len();
-                let deployed: Vec<_> = all_deployments
+            let sp = &plan.global;
+            tier2_pool_count = sp.tier2_pool_ids.len();
+            global_summary = Some(summarize_scope_from_plan(
+                sp,
+                &registry,
+                all_deployments.clone(),
+            ));
+
+            for d in &sp.direct_skills {
+                tier0_count += 1;
+                if let Some(id) = d.source.skill_id() {
+                    mounted_ids.insert(id.to_string());
+                }
+                let deployed_tools: Vec<String> = all_deployments
                     .iter()
-                    .filter(|d| d.scope == "global" && d.project_root.is_empty())
-                    .cloned()
+                    .filter(|dep| dep.artifact_name == d.artifact_name)
+                    .map(|dep| dep.target_tool.clone())
                     .collect();
-                global_summary = Some(summarize_scope_from_plan(g, &registry, deployed));
+                let rec = d.source.skill_id().and_then(|id| skill_map.get(id));
+                static_items.push(StaticTierItem {
+                    scope: "global".to_string(),
+                    tier: "tier0".to_string(),
+                    id: d.artifact_name.clone(),
+                    description_bytes: d.analysis.description_bytes,
+                    capabilities: d
+                        .analysis
+                        .capabilities
+                        .iter()
+                        .map(|c| c.as_str().to_string())
+                        .collect(),
+                    deployed_tools,
+                    updated_at: rec.map(|r| r.updated_at.clone()),
+                    referenced_by_scenes: Vec::new(),
+                });
             }
-            if let Some(ref p) = plan.project {
-                let pr_str = ctx.project_root.to_string_lossy().into_owned();
-                let deployed: Vec<_> = all_deployments
+
+            for st in &sp.tier0_stubs {
+                tier0_stub_count += 1;
+                mounted_ids.insert(st.skill_id.clone());
+                let deployed_tools: Vec<String> = all_deployments
                     .iter()
-                    .filter(|d| d.scope == "project" && d.project_root == pr_str)
-                    .cloned()
+                    .filter(|dep| {
+                        dep.artifact_name == st.artifact_name && dep.tier == "tier0_stub"
+                    })
+                    .map(|dep| dep.target_tool.clone())
                     .collect();
-                if global_summary.is_none() {
-                    tier2_pool_count = p.tier2_pool_ids.len();
-                }
-                project_summary = Some(summarize_scope_from_plan(p, &registry, deployed));
+                let rec = skill_map.get(st.skill_id.as_str());
+                static_items.push(StaticTierItem {
+                    scope: "global".to_string(),
+                    tier: "tier0_stub".to_string(),
+                    id: st.artifact_name.clone(),
+                    description_bytes: st.stub_description.len(),
+                    capabilities: st
+                        .analysis
+                        .capabilities
+                        .iter()
+                        .map(|c| c.as_str().to_string())
+                        .collect(),
+                    deployed_tools,
+                    updated_at: rec.map(|r| r.updated_at.clone()),
+                    referenced_by_scenes: st.referenced_by_scenes.clone(),
+                });
             }
 
-            // Compute static audit items, scene body bytes, and overlap checks from the SAME plan!
-            for sp in [&plan.global, &plan.project].into_iter().flatten() {
-                let scope_str = sp.scope.as_str();
-                let pr_str = sp
-                    .project_root
-                    .as_deref()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-
-                for d in &sp.direct_skills {
-                    tier0_count += 1;
-                    if let Some(id) = d.source.skill_id() {
-                        mounted_ids.insert(id.to_string());
+            for sc in &sp.scenes {
+                tier1_scene_count += 1;
+                scene_descs
+                    .entry(sc.scene_id.clone())
+                    .or_insert_with(|| sc.trigger.description.trim().to_string());
+                for m in &sc.members {
+                    mounted_ids.insert(m.skill_id.clone());
+                }
+                match render_scene_entry_skill_md(
+                    sc,
+                    &PathRewriteTarget::ClaudeSkillDir,
+                    &sp.budget_guard,
+                ) {
+                    Ok((_, body_bytes)) => {
+                        max_scene_body_bytes = max_scene_body_bytes.max(body_bytes);
                     }
-                    let deployed_tools: Vec<String> = all_deployments
-                        .iter()
-                        .filter(|dep| {
-                            dep.scope == scope_str
-                                && dep.project_root == pr_str
-                                && dep.artifact_name == d.artifact_name
-                        })
-                        .map(|dep| dep.target_tool.clone())
-                        .collect();
-                    let rec = d.source.skill_id().and_then(|id| skill_map.get(id));
-                    static_items.push(StaticTierItem {
-                        scope: scope_str.to_string(),
-                        tier: "tier0".to_string(),
-                        id: d.artifact_name.clone(),
-                        description_bytes: d.analysis.description_bytes,
-                        capabilities: d
-                            .analysis
-                            .capabilities
-                            .iter()
-                            .map(|c| c.as_str().to_string())
-                            .collect(),
-                        deployed_tools,
-                        updated_at: rec.map(|r| r.updated_at.clone()),
-                        referenced_by_scenes: Vec::new(),
-                    });
+                    Err(err) => {
+                        findings.push(DoctorFinding {
+                            severity: "error".to_string(),
+                            category: "scene_body_budget".to_string(),
+                            code: Some(err.code().as_str().to_string()),
+                            subject: sc.artifact_name.clone(),
+                            message: err.to_string(),
+                            hint: err.hint().map(ToString::to_string),
+                        });
+                    }
                 }
 
-                for st in &sp.tier0_stubs {
-                    tier0_stub_count += 1;
-                    mounted_ids.insert(st.skill_id.clone());
-                    let deployed_tools: Vec<String> = all_deployments
-                        .iter()
-                        .filter(|dep| {
-                            dep.scope == scope_str
-                                && dep.project_root == pr_str
-                                && dep.artifact_name == st.artifact_name
-                                && dep.tier == "tier0_stub"
-                        })
-                        .map(|dep| dep.target_tool.clone())
-                        .collect();
-                    let rec = skill_map.get(st.skill_id.as_str());
-                    static_items.push(StaticTierItem {
-                        scope: scope_str.to_string(),
-                        tier: "tier0_stub".to_string(),
-                        id: st.artifact_name.clone(),
-                        description_bytes: st.stub_description.len(),
-                        capabilities: st
-                            .analysis
-                            .capabilities
-                            .iter()
-                            .map(|c| c.as_str().to_string())
-                            .collect(),
-                        deployed_tools,
-                        updated_at: rec.map(|r| r.updated_at.clone()),
-                        referenced_by_scenes: st.referenced_by_scenes.clone(),
-                    });
-                }
-
-                for sc in &sp.scenes {
-                    tier1_scene_count += 1;
-                    scene_descs
-                        .entry(sc.scene_id.clone())
-                        .or_insert_with(|| sc.trigger.description.trim().to_string());
-                    for m in &sc.members {
-                        mounted_ids.insert(m.skill_id.clone());
-                    }
-                    // Render entry SKILL.md purely in-memory (0 disk I/O!)
-                    match render_scene_entry_skill_md(
-                        sc,
-                        &PathRewriteTarget::ClaudeSkillDir,
-                        &sp.budget_guard,
-                    ) {
-                        Ok((_, body_bytes)) => {
-                            max_scene_body_bytes = max_scene_body_bytes.max(body_bytes);
-                        }
-                        Err(err) => {
-                            findings.push(DoctorFinding {
-                                severity: "error".to_string(),
-                                category: "scene_body_budget".to_string(),
-                                code: Some(err.code().as_str().to_string()),
-                                subject: sc.artifact_name.clone(),
-                                message: err.to_string(),
-                                hint: err.hint().map(ToString::to_string),
-                            });
-                        }
-                    }
-
-                    let deployed_tools: Vec<String> = all_deployments
-                        .iter()
-                        .filter(|dep| {
-                            dep.scope == scope_str
-                                && dep.project_root == pr_str
-                                && dep.artifact_name == sc.artifact_name
-                        })
-                        .map(|dep| dep.target_tool.clone())
-                        .collect();
-                    static_items.push(StaticTierItem {
-                        scope: scope_str.to_string(),
-                        tier: "tier1".to_string(),
-                        id: sc.artifact_name.clone(),
-                        description_bytes: sc.trigger.description.trim().len(),
-                        capabilities: vec!["pure_knowledge".to_string()],
-                        deployed_tools,
-                        updated_at: None,
-                        referenced_by_scenes: Vec::new(),
-                    });
-                }
+                let deployed_tools: Vec<String> = all_deployments
+                    .iter()
+                    .filter(|dep| dep.artifact_name == sc.artifact_name)
+                    .map(|dep| dep.target_tool.clone())
+                    .collect();
+                static_items.push(StaticTierItem {
+                    scope: "global".to_string(),
+                    tier: "tier1".to_string(),
+                    id: sc.artifact_name.clone(),
+                    description_bytes: sc.trigger.description.trim().len(),
+                    capabilities: vec!["pure_knowledge".to_string()],
+                    deployed_tools,
+                    updated_at: None,
+                    referenced_by_scenes: Vec::new(),
+                });
             }
             check_scene_overlaps(&scene_descs, &mut findings);
         }
@@ -593,12 +604,6 @@ pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<He
         &ctx.paths,
         &mut db,
         &CompileOptions {
-            scope: if project_exists {
-                CompileScope::All
-            } else {
-                CompileScope::Global
-            },
-            project_root: project_exists.then(|| ctx.project_root.clone()),
             user_home: ctx.user_home.clone(),
             targets: None,
             dry_run: true,
@@ -606,7 +611,6 @@ pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<He
             force: false,
             shared: true,
             allow_downgrade: true,
-            write_lockfile: false,
             takeover: false,
         },
     );
@@ -707,7 +711,6 @@ pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<He
         library_total,
         tier2_pool_count,
         global: global_summary,
-        project: project_summary,
     };
 
     Ok(HealthBundle {
@@ -723,31 +726,20 @@ pub fn compute_health_bundle(ctx: &CliContext, scope: CompileScope) -> Result<He
     })
 }
 
-/// Computes read-only status across requested scopes (shared by CLI `status` and Web UI `/api/overview`).
-pub fn compute_status(ctx: &CliContext, scope: CompileScope) -> Result<(StatusReport, Vec<String>)> {
+/// Computes read-only status (shared by CLI `status` and Web UI `/api/overview`).
+pub fn compute_status(ctx: &CliContext) -> Result<(StatusReport, Vec<String>)> {
     let db = open_readonly_db(ctx)?;
     let bridge_status = ctx.paths.check_bridge_status(env!("CARGO_PKG_VERSION"))?;
     let all_skills = db.list_skills()?;
     let library_total = all_skills.len();
 
-    let project_exists = ctx.project_root.join(".skillscene.yaml").is_file();
-    let project_arg = if project_exists || scope == CompileScope::Project {
-        Some(ctx.project_root.as_path())
-    } else {
-        None
-    };
-
     let mut warnings = Vec::new();
-    let mut global_summary = None;
-    let mut project_summary = None;
     let mut tier2_pool_count = library_total;
 
-    match build_compile_plan(
+    let global_summary = match build_compile_plan(
         &ctx.paths,
         &db,
         &PlanRequest {
-            scope,
-            project_root: project_arg,
             user_home: &ctx.user_home,
             target_filter: None,
             allow_downgrade: true,
@@ -756,56 +748,30 @@ pub fn compute_status(ctx: &CliContext, scope: CompileScope) -> Result<(StatusRe
         Ok(plan) => {
             let registry = ToolRegistry::with_custom(&plan.custom_tools);
             warnings.extend(plan.warnings);
-            if let Some(ref g) = plan.global {
-                tier2_pool_count = g.tier2_pool_ids.len();
-                let deployed = db.list_deployments(Some("global"), Some(""))?;
-                global_summary = Some(summarize_scope_from_plan(g, &registry, deployed));
-            }
-            if let Some(ref p) = plan.project {
-                let pr_str = ctx.project_root.to_string_lossy().into_owned();
-                let deployed = db.list_deployments(Some("project"), Some(&pr_str))?;
-                if global_summary.is_none() {
-                    tier2_pool_count = p.tier2_pool_ids.len();
-                }
-                project_summary = Some(summarize_scope_from_plan(p, &registry, deployed));
-            }
+            tier2_pool_count = plan.global.tier2_pool_ids.len();
+            let deployed = db.list_deployments(Some("global"), Some(""))?;
+            Some(summarize_scope_from_plan(&plan.global, &registry, deployed))
         }
         Err(err) => {
             warnings.push(format!(
                 "Could not build full compile plan for status ({}): showing persisted deployments only",
                 err
             ));
-            if scope.includes_global() {
-                let deployed = db.list_deployments(Some("global"), Some(""))?;
-                let stub_count = deployed.iter().filter(|d| d.tier == "tier0_stub").count();
-                global_summary = Some(ScopeStatusSummary {
-                    scope: "global".to_string(),
-                    project_root: None,
-                    declared_direct: Vec::new(),
-                    declared_stubs: Vec::new(),
-                    tier0_stub_count: stub_count,
-                    declared_scenes: Vec::new(),
-                    deployed,
-                    host_budgets: Vec::new(),
-                });
-            }
-            if scope.includes_project() && project_exists {
-                let pr_str = ctx.project_root.to_string_lossy().into_owned();
-                let deployed = db.list_deployments(Some("project"), Some(&pr_str))?;
-                let stub_count = deployed.iter().filter(|d| d.tier == "tier0_stub").count();
-                project_summary = Some(ScopeStatusSummary {
-                    scope: "project".to_string(),
-                    project_root: Some(pr_str),
-                    declared_direct: Vec::new(),
-                    declared_stubs: Vec::new(),
-                    tier0_stub_count: stub_count,
-                    declared_scenes: Vec::new(),
-                    deployed,
-                    host_budgets: Vec::new(),
-                });
-            }
+            let deployed = db.list_deployments(Some("global"), Some(""))?;
+            let deployed_count = deployed.len();
+            let stub_count = deployed.iter().filter(|d| d.tier == "tier0_stub").count();
+            Some(ScopeStatusSummary {
+                scope: "global".to_string(),
+                declared_direct: Vec::new(),
+                declared_stubs: Vec::new(),
+                tier0_stub_count: stub_count,
+                declared_scenes: Vec::new(),
+                deployed_count,
+                deployed,
+                host_budgets: Vec::new(),
+            })
         }
-    }
+    };
 
     let report = StatusReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -814,14 +780,13 @@ pub fn compute_status(ctx: &CliContext, scope: CompileScope) -> Result<(StatusRe
         library_total,
         tier2_pool_count,
         global: global_summary,
-        project: project_summary,
     };
     Ok((report, warnings))
 }
 
 /// Implements `skillscene status`.
 pub fn handle_status(ctx: &CliContext, args: StatusArgs) -> Result<CommandOutput> {
-    let (report, warnings) = compute_status(ctx, args.scope.into())?;
+    let (report, warnings) = compute_status(ctx)?;
 
     let mut lines = Vec::new();
     lines.push(format!(
@@ -830,12 +795,9 @@ pub fn handle_status(ctx: &CliContext, args: StatusArgs) -> Result<CommandOutput
     ));
     lines.push(format!("CLI bridge: {:?}", report.bridge_status));
 
-    for sec in [&report.global, &report.project].into_iter().flatten() {
+    if let Some(sec) = &report.global {
         lines.push(String::new());
-        match &sec.project_root {
-            Some(pr) => lines.push(format!("== Scope: {} ({}) ==", sec.scope, pr)),
-            None => lines.push(format!("== Scope: {} ==", sec.scope)),
-        }
+        lines.push("== Global ==".to_string());
         lines.push(format!(
             "  Tier 0 direct ({}): {}",
             sec.declared_direct.len(),
@@ -850,9 +812,15 @@ pub fn handle_status(ctx: &CliContext, args: StatusArgs) -> Result<CommandOutput
         } else {
             lines.push(format!("  Tier 0-Stub ({}):", sec.declared_stubs.len()));
             for st in &sec.declared_stubs {
+                let caps_tag = if st.capabilities.is_empty() {
+                    String::new()
+                } else {
+                    let cs: Vec<&str> = st.capabilities.iter().map(|c| c.as_str()).collect();
+                    format!(" [{}]", cs.join(", "))
+                };
                 lines.push(format!(
-                    "    - {} ({}, {}B)",
-                    st.artifact_name, st.stub_description, st.description_bytes
+                    "    - {} ({}, {}B){}",
+                    st.artifact_name, st.stub_description, st.description_bytes, caps_tag
                 ));
             }
         }
@@ -906,7 +874,16 @@ pub fn handle_status(ctx: &CliContext, args: StatusArgs) -> Result<CommandOutput
         }
     }
 
-    Ok(CommandOutput::ok(&report, lines.join("\n"))?.with_warnings(warnings))
+    let mut json_val = serde_json::to_value(&report)?;
+    if args.compact {
+        if let Some(sec) = json_val
+            .get_mut("global")
+            .and_then(|v| v.as_object_mut())
+        {
+            sec.remove("deployed");
+        }
+    }
+    Ok(CommandOutput::ok(&json_val, lines.join("\n"))?.with_warnings(warnings))
 }
 
 fn keyword_set(text: &str) -> BTreeSet<String> {
@@ -1255,60 +1232,95 @@ fn inspect_config_health(
     }
 
     // Check rendered Tier 1 SKILL.md 24 KB ceiling and Tier 0 + Tier 0-Stub noise budget
-    let project_opt = if ctx.project_root.join(".skillscene.yaml").is_file() {
-        Some(ctx.project_root.as_path())
-    } else {
-        None
-    };
     if let Ok(plan) = build_compile_plan(
         &ctx.paths,
         db,
         &PlanRequest {
-            scope: CompileScope::All,
-            project_root: project_opt,
             user_home: &ctx.user_home,
             target_filter: None,
             allow_downgrade: true,
         },
     ) {
-        for sp in [&plan.global, &plan.project].into_iter().flatten() {
-            let total_native = sp.direct_skills.len() + sp.tier0_stubs.len();
-            if total_native > sp.budget_guard.max_stub_entries_warn {
+        let sp = &plan.global;
+        let total_native = sp.direct_skills.len() + sp.tier0_stubs.len();
+        if total_native > sp.budget_guard.max_stub_entries_warn {
+            findings.push(DoctorFinding {
+                severity: "warning".to_string(),
+                category: "stub_noise".to_string(),
+                code: None,
+                subject: "global.tier0_stubs".to_string(),
+                message: format!(
+                    "Global scope has {} native entries ({} direct + {} stubs), exceeding max_stub_entries_warn ({}) — increases Codex ENTRY_TOKENS=100 catalog overhead",
+                    total_native,
+                    sp.direct_skills.len(),
+                    sp.tier0_stubs.len(),
+                    sp.budget_guard.max_stub_entries_warn
+                ),
+                hint: Some(
+                    "Unpin standalone skills (`skillscene lib unpin <id>`) or enable `force-subdir` on scenes."
+                        .to_string(),
+                ),
+            });
+        }
+
+        for scene in &sp.scenes {
+            scene_descs
+                .entry(scene.scene_id.clone())
+                .or_insert_with(|| scene.trigger.description.trim().to_string());
+            let target = PathRewriteTarget::ClaudeSkillDir;
+            if let Err(err) = render_scene_entry_skill_md(scene, &target, &sp.budget_guard) {
                 findings.push(DoctorFinding {
-                    severity: "warning".to_string(),
-                    category: "stub_noise".to_string(),
-                    code: None,
-                    subject: format!("{}.tier0_stubs", sp.scope.as_str()),
-                    message: format!(
-                        "Scope '{}' has {} native entries ({} direct + {} stubs), exceeding max_stub_entries_warn ({}) — increases Codex ENTRY_TOKENS=100 catalog overhead",
-                        sp.scope.as_str(),
-                        total_native,
-                        sp.direct_skills.len(),
-                        sp.tier0_stubs.len(),
-                        sp.budget_guard.max_stub_entries_warn
-                    ),
-                    hint: Some(
-                        "Demote rarely used skills to Tier 2 (`skillscene scene demote <id> --to tier2`)."
-                            .to_string(),
-                    ),
+                    severity: "error".to_string(),
+                    category: "scene_body_budget".to_string(),
+                    code: Some(err.code().as_str().to_string()),
+                    subject: scene.artifact_name.clone(),
+                    message: err.to_string(),
+                    hint: err.hint().map(ToString::to_string),
                 });
             }
+        }
+    }
 
-            for scene in &sp.scenes {
-                scene_descs
-                    .entry(scene.scene_id.clone())
-                    .or_insert_with(|| scene.trigger.description.trim().to_string());
-                let target = PathRewriteTarget::ClaudeSkillDir;
-                if let Err(err) = render_scene_entry_skill_md(scene, &target, &sp.budget_guard) {
-                    findings.push(DoctorFinding {
-                        severity: "error".to_string(),
-                        category: "scene_body_budget".to_string(),
-                        code: Some(err.code().as_str().to_string()),
-                        subject: scene.artifact_name.clone(),
-                        message: err.to_string(),
-                        hint: err.hint().map(ToString::to_string),
-                    });
+    // Info advisory for scene members missing `role` or `use_when` routing metadata
+    for (scene_id, scene) in &global_cfg.scenes {
+        if !scene.enabled {
+            continue;
+        }
+        for m in &scene.skills {
+            if !m.enabled {
+                continue;
+            }
+            let missing_role = m.role.as_deref().map(str::trim).unwrap_or("").is_empty();
+            let missing_uw = m
+                .use_when
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
+            if missing_role || missing_uw {
+                let mut parts = Vec::new();
+                if missing_role {
+                    parts.push("role");
                 }
+                if missing_uw {
+                    parts.push("use_when");
+                }
+                findings.push(DoctorFinding {
+                    severity: "info".to_string(),
+                    category: "routing_metadata".to_string(),
+                    code: None,
+                    subject: format!("{scene_id}/{}", m.id),
+                    message: format!(
+                        "Scene member '{}' in '{}' is missing {} (routing table falls back to raw description)",
+                        m.id,
+                        scene_id,
+                        parts.join(" and ")
+                    ),
+                    hint: Some(format!(
+                        "Run `skillscene scene edit-skill {} {} --role <role> --use-when \"...\"`.",
+                        scene_id, m.id
+                    )),
+                });
             }
         }
     }
@@ -1370,67 +1382,8 @@ pub fn compute_doctor(ctx: &CliContext) -> Result<DoctorReport> {
         }
     };
 
-    // 3. Project config check if present (including project scene member capability checks)
-    let project_yaml = ctx.project_root.join(".skillscene.yaml");
-    let has_project = project_yaml.is_file();
-    if has_project {
-        match ProjectConfig::load_with_local(&ctx.project_root) {
-            Ok(loaded_proj) => {
-                if let Some(ref gcfg) = loaded_global {
-                    let policy = gcfg.defaults.budget_guard.effective_tier1_policy();
-                    let proj_direct_ids: BTreeSet<&str> = loaded_proj
-                        .config
-                        .direct
-                        .add
-                        .iter()
-                        .map(|d| d.id.as_str())
-                        .collect();
-                    for (scene_id, patch) in &loaded_proj.config.scenes {
-                        let scene_force_subdir = gcfg
-                            .scenes
-                            .get(scene_id)
-                            .and_then(|s| s.force_subdir)
-                            .unwrap_or(gcfg.defaults.force_scene_subdir);
-                        for member in &patch.add {
-                            inspect_scene_member_capability(
-                                ctx,
-                                &db,
-                                scene_id,
-                                scene_force_subdir,
-                                member,
-                                &proj_direct_ids,
-                                policy,
-                                &mut findings,
-                            )?;
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                findings.push(DoctorFinding {
-                    severity: "error".to_string(),
-                    category: "project_config".to_string(),
-                    code: Some(err.code().as_str().to_string()),
-                    subject: project_yaml.to_string_lossy().into_owned(),
-                    message: err.to_string(),
-                    hint: err.hint().map(ToString::to_string),
-                });
-            }
-        }
-    }
-
-    // 4. Read-only compile `--check` drift audit
+    // 3. Read-only compile `--check` drift audit
     let check_opts = CompileOptions {
-        scope: if has_project {
-            CompileScope::All
-        } else {
-            CompileScope::Global
-        },
-        project_root: if has_project {
-            Some(ctx.project_root.clone())
-        } else {
-            None
-        },
         user_home: ctx.user_home.clone(),
         targets: None,
         dry_run: true,
@@ -1438,7 +1391,6 @@ pub fn compute_doctor(ctx: &CliContext) -> Result<DoctorReport> {
         force: false,
         shared: true,
         allow_downgrade: true,
-        write_lockfile: false,
         takeover: false,
     };
     if let Ok(check_report) = compile(&ctx.paths, &mut db, &check_opts) {
@@ -1450,6 +1402,56 @@ pub fn compute_doctor(ctx: &CliContext) -> Result<DoctorReport> {
                 subject: drift.path,
                 message: format!("[{}] {}", drift.kind, drift.detail),
                 hint: Some("Run `skillscene compile --dry-run` to review reconciliation.".to_string()),
+            });
+        }
+    }
+
+    // 4. Cached upstream source_missing check (0 network overhead)
+    if let (Ok(all_skills), Ok(upd_map)) = (db.list_skills(), db.list_skill_update_statuses()) {
+        let existing_ids: BTreeSet<&str> = all_skills.iter().map(|s| s.id.as_str()).collect();
+        for (skill_id, rec) in upd_map {
+            if !existing_ids.contains(skill_id.as_str()) {
+                continue;
+            }
+            if rec.status == "source_missing" {
+                findings.push(DoctorFinding {
+                    severity: "warning".to_string(),
+                    category: "upstream_missing".to_string(),
+                    code: None,
+                    subject: skill_id.clone(),
+                    message: rec.message.unwrap_or_else(|| {
+                        format!(
+                            "Skill '{}' is missing from its upstream repository (last checked {})",
+                            skill_id, rec.checked_at
+                        )
+                    }),
+                    hint: Some(format!(
+                        "Run `skillscene lib detach-source {}` to keep it as local-only, or `skillscene lib remove {} --prune-refs`.",
+                        skill_id, skill_id
+                    )),
+                });
+            }
+        }
+    }
+
+    // 5. Active target broken symlinks check
+    if let Some(ref gcfg) = loaded_global {
+        for broken in scan_active_broken_symlinks(ctx, &db, gcfg) {
+            let target_str = broken
+                .target
+                .as_ref()
+                .map(|p| format!(" -> {}", p.display()))
+                .unwrap_or_default();
+            findings.push(DoctorFinding {
+                severity: "warning".to_string(),
+                category: "broken_symlink".to_string(),
+                code: None,
+                subject: broken.path.to_string_lossy().into_owned(),
+                message: format!(
+                    "Dangling symlink '{}' in {} directory{}",
+                    broken.name, broken.tool, target_str
+                ),
+                hint: Some("Remove the stale symlink or run `skillscene lib scan` to inspect.".to_string()),
             });
         }
     }
@@ -1515,8 +1517,7 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
 
     let all_skills = db.list_skills()?;
     let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
-    let all_deployments = db.list_deployments(None, None)?;
+    let all_deployments = db.list_deployments(Some("global"), Some(""))?;
     let skill_map: BTreeMap<&str, _> = all_skills.iter().map(|s| (s.id.as_str(), s)).collect();
 
     let mut mounted_ids = BTreeSet::new();
@@ -1529,16 +1530,6 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
         &ctx.paths,
         &db,
         &PlanRequest {
-            scope: if has_project {
-                CompileScope::All
-            } else {
-                CompileScope::Global
-            },
-            project_root: if has_project {
-                Some(ctx.project_root.as_path())
-            } else {
-                None
-            },
             user_home: &ctx.user_home,
             target_filter: None,
             allow_downgrade: true,
@@ -1546,102 +1537,81 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
     );
 
     if let Ok(plan) = plan_res {
-        for sp in [&plan.global, &plan.project].into_iter().flatten() {
-            let scope_str = sp.scope.as_str();
-            let pr_str = sp
-                .project_root
-                .as_deref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-
-            for d in &sp.direct_skills {
-                tier0_count += 1;
-                if let Some(id) = d.source.skill_id() {
-                    mounted_ids.insert(id.to_string());
-                }
-                let deployed_tools: Vec<String> = all_deployments
-                    .iter()
-                    .filter(|dep| {
-                        dep.scope == scope_str
-                            && dep.project_root == pr_str
-                            && dep.artifact_name == d.artifact_name
-                    })
-                    .map(|dep| dep.target_tool.clone())
-                    .collect();
-                let rec = d.source.skill_id().and_then(|id| skill_map.get(id));
-                static_items.push(StaticTierItem {
-                    scope: scope_str.to_string(),
-                    tier: "tier0".to_string(),
-                    id: d.artifact_name.clone(),
-                    description_bytes: d.analysis.description_bytes,
-                    capabilities: d
-                        .analysis
-                        .capabilities
-                        .iter()
-                        .map(|c| c.as_str().to_string())
-                        .collect(),
-                    deployed_tools,
-                    updated_at: rec.map(|r| r.updated_at.clone()),
-                    referenced_by_scenes: Vec::new(),
-                });
+        let sp = &plan.global;
+        for d in &sp.direct_skills {
+            tier0_count += 1;
+            if let Some(id) = d.source.skill_id() {
+                mounted_ids.insert(id.to_string());
             }
-
-            for st in &sp.tier0_stubs {
-                tier0_stub_count += 1;
-                mounted_ids.insert(st.skill_id.clone());
-                let deployed_tools: Vec<String> = all_deployments
+            let deployed_tools: Vec<String> = all_deployments
+                .iter()
+                .filter(|dep| dep.artifact_name == d.artifact_name)
+                .map(|dep| dep.target_tool.clone())
+                .collect();
+            let rec = d.source.skill_id().and_then(|id| skill_map.get(id));
+            static_items.push(StaticTierItem {
+                scope: "global".to_string(),
+                tier: "tier0".to_string(),
+                id: d.artifact_name.clone(),
+                description_bytes: d.analysis.description_bytes,
+                capabilities: d
+                    .analysis
+                    .capabilities
                     .iter()
-                    .filter(|dep| {
-                        dep.scope == scope_str
-                            && dep.project_root == pr_str
-                            && dep.artifact_name == st.artifact_name
-                            && dep.tier == "tier0_stub"
-                    })
-                    .map(|dep| dep.target_tool.clone())
-                    .collect();
-                let rec = skill_map.get(st.skill_id.as_str());
-                static_items.push(StaticTierItem {
-                    scope: scope_str.to_string(),
-                    tier: "tier0_stub".to_string(),
-                    id: st.artifact_name.clone(),
-                    description_bytes: st.stub_description.len(),
-                    capabilities: st
-                        .analysis
-                        .capabilities
-                        .iter()
-                        .map(|c| c.as_str().to_string())
-                        .collect(),
-                    deployed_tools,
-                    updated_at: rec.map(|r| r.updated_at.clone()),
-                    referenced_by_scenes: st.referenced_by_scenes.clone(),
-                });
-            }
+                    .map(|c| c.as_str().to_string())
+                    .collect(),
+                deployed_tools,
+                updated_at: rec.map(|r| r.updated_at.clone()),
+                referenced_by_scenes: Vec::new(),
+            });
+        }
 
-            for sc in &sp.scenes {
-                tier1_scene_count += 1;
-                for m in &sc.members {
-                    mounted_ids.insert(m.skill_id.clone());
-                }
-                let deployed_tools: Vec<String> = all_deployments
+        for st in &sp.tier0_stubs {
+            tier0_stub_count += 1;
+            mounted_ids.insert(st.skill_id.clone());
+            let deployed_tools: Vec<String> = all_deployments
+                .iter()
+                .filter(|dep| dep.artifact_name == st.artifact_name && dep.tier == "tier0_stub")
+                .map(|dep| dep.target_tool.clone())
+                .collect();
+            let rec = skill_map.get(st.skill_id.as_str());
+            static_items.push(StaticTierItem {
+                scope: "global".to_string(),
+                tier: "tier0_stub".to_string(),
+                id: st.artifact_name.clone(),
+                description_bytes: st.stub_description.len(),
+                capabilities: st
+                    .analysis
+                    .capabilities
                     .iter()
-                    .filter(|dep| {
-                        dep.scope == scope_str
-                            && dep.project_root == pr_str
-                            && dep.artifact_name == sc.artifact_name
-                    })
-                    .map(|dep| dep.target_tool.clone())
-                    .collect();
-                static_items.push(StaticTierItem {
-                    scope: scope_str.to_string(),
-                    tier: "tier1".to_string(),
-                    id: sc.artifact_name.clone(),
-                    description_bytes: sc.trigger.description.trim().len(),
-                    capabilities: vec!["pure_knowledge".to_string()],
-                    deployed_tools,
-                    updated_at: None,
-                    referenced_by_scenes: Vec::new(),
-                });
+                    .map(|c| c.as_str().to_string())
+                    .collect(),
+                deployed_tools,
+                updated_at: rec.map(|r| r.updated_at.clone()),
+                referenced_by_scenes: st.referenced_by_scenes.clone(),
+            });
+        }
+
+        for sc in &sp.scenes {
+            tier1_scene_count += 1;
+            for m in &sc.members {
+                mounted_ids.insert(m.skill_id.clone());
             }
+            let deployed_tools: Vec<String> = all_deployments
+                .iter()
+                .filter(|dep| dep.artifact_name == sc.artifact_name)
+                .map(|dep| dep.target_tool.clone())
+                .collect();
+            static_items.push(StaticTierItem {
+                scope: "global".to_string(),
+                tier: "tier1".to_string(),
+                id: sc.artifact_name.clone(),
+                description_bytes: sc.trigger.description.trim().len(),
+                capabilities: vec!["pure_knowledge".to_string()],
+                deployed_tools,
+                updated_at: None,
+                referenced_by_scenes: Vec::new(),
+            });
         }
     } else {
         // Fallback when compile plan cannot resolve (e.g. declared skill missing from store)
@@ -1651,7 +1621,7 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
             let rec = skill_map.get(d.id.as_str());
             let deployed_tools: Vec<String> = all_deployments
                 .iter()
-                .filter(|dep| dep.scope == "global" && dep.artifact_name == d.id)
+                .filter(|dep| dep.artifact_name == d.id)
                 .map(|dep| dep.target_tool.clone())
                 .collect();
             static_items.push(StaticTierItem {
@@ -1676,7 +1646,7 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
             let artifact = format!("scene-{scene_id}");
             let deployed_tools: Vec<String> = all_deployments
                 .iter()
-                .filter(|dep| dep.scope == "global" && dep.artifact_name == artifact)
+                .filter(|dep| dep.artifact_name == artifact)
                 .map(|dep| dep.target_tool.clone())
                 .collect();
             static_items.push(StaticTierItem {
@@ -1689,108 +1659,6 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
                 updated_at: None,
                 referenced_by_scenes: Vec::new(),
             });
-        }
-
-        if has_project {
-            if let Ok(loaded) = ProjectConfig::load_with_local(&ctx.project_root) {
-                let pr_str = ctx.project_root.to_string_lossy().into_owned();
-                let direct_excluded: BTreeSet<&str> = loaded
-                    .config
-                    .direct
-                    .exclude
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                for d in &loaded.config.direct.add {
-                    if direct_excluded.contains(d.id.as_str()) {
-                        continue;
-                    }
-                    tier0_count += 1;
-                    if !d.id.starts_with("./") {
-                        mounted_ids.insert(d.id.clone());
-                    }
-                    let artifact = if let Some(rel) = d.id.strip_prefix("./") {
-                        Path::new(rel)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&d.id)
-                            .to_string()
-                    } else {
-                        d.id.clone()
-                    };
-                    let rec = skill_map.get(d.id.as_str());
-                    let deployed_tools: Vec<String> = all_deployments
-                        .iter()
-                        .filter(|dep| {
-                            dep.scope == "project"
-                                && dep.project_root == pr_str
-                                && dep.artifact_name == artifact
-                        })
-                        .map(|dep| dep.target_tool.clone())
-                        .collect();
-                    static_items.push(StaticTierItem {
-                        scope: "project".to_string(),
-                        tier: "tier0".to_string(),
-                        id: artifact,
-                        description_bytes: rec.map(|r| r.description.len()).unwrap_or(0),
-                        capabilities: rec
-                            .map(|r| r.capabilities.iter().map(|c| c.as_str().to_string()).collect())
-                            .unwrap_or_default(),
-                        deployed_tools,
-                        updated_at: rec.map(|r| r.updated_at.clone()),
-                        referenced_by_scenes: Vec::new(),
-                    });
-                }
-
-                let mut proj_scenes: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
-                for ext in &loaded.config.extends {
-                    if let Ok(sid) = validate_extends_entry(ext) {
-                        if let Some(gsc) = global_cfg.scenes.get(&sid) {
-                            let members: BTreeSet<String> =
-                                gsc.skills.iter().map(|m| m.id.clone()).collect();
-                            proj_scenes.insert(sid, (gsc.trigger.description.trim().len(), members));
-                        }
-                    }
-                }
-                for (sid, patch) in &loaded.config.scenes {
-                    let entry = proj_scenes
-                        .entry(sid.clone())
-                        .or_insert_with(|| (0, BTreeSet::new()));
-                    if let Some(ref trig) = patch.trigger {
-                        entry.0 = trig.description.trim().len();
-                    }
-                    for rem in &patch.remove {
-                        entry.1.remove(rem);
-                    }
-                    for add in &patch.add {
-                        entry.1.insert(add.id.clone());
-                    }
-                }
-                for (sid, (desc_bytes, members)) in proj_scenes {
-                    tier1_scene_count += 1;
-                    mounted_ids.extend(members);
-                    let artifact = format!("scene-{sid}");
-                    let deployed_tools: Vec<String> = all_deployments
-                        .iter()
-                        .filter(|dep| {
-                            dep.scope == "project"
-                                && dep.project_root == pr_str
-                                && dep.artifact_name == artifact
-                        })
-                        .map(|dep| dep.target_tool.clone())
-                        .collect();
-                    static_items.push(StaticTierItem {
-                        scope: "project".to_string(),
-                        tier: "tier1".to_string(),
-                        id: artifact,
-                        description_bytes: desc_bytes,
-                        capabilities: vec!["pure_knowledge".to_string()],
-                        deployed_tools,
-                        updated_at: None,
-                        referenced_by_scenes: Vec::new(),
-                    });
-                }
-            }
         }
     }
 
@@ -1835,16 +1703,6 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
         &ctx.paths,
         &mut db,
         &CompileOptions {
-            scope: if has_project {
-                CompileScope::All
-            } else {
-                CompileScope::Global
-            },
-            project_root: if has_project {
-                Some(ctx.project_root.clone())
-            } else {
-                None
-            },
             user_home: ctx.user_home.clone(),
             targets: None,
             dry_run: true,
@@ -1852,7 +1710,6 @@ pub fn compute_audit(ctx: &CliContext, days_raw: i64) -> Result<AuditReport> {
             force: false,
             shared: true,
             allow_downgrade: true,
-            write_lockfile: false,
             takeover: false,
         },
     )

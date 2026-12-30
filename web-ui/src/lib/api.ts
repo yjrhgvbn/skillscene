@@ -61,8 +61,7 @@ export function getSyncError(
   return typeof err === 'string' && err.trim().length > 0 ? err.trim() : null;
 }
 
-export async function triggerAutoSync(enabled: boolean): Promise<string | null> {
-  if (!enabled) return null;
+export async function triggerAutoSync(): Promise<string | null> {
   try {
     await apiRequest('/api/sync', { method: 'POST' });
     return null;

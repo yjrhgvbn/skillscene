@@ -15,12 +15,12 @@ use crate::adapters::ToolRegistry;
 use crate::cli::commands::{
     add_custom_tool_impl, add_skill_to_scene_impl, bundled_meta_skill_for_lang,
     compute_scene_delete_info, create_scene_impl, delete_scene_impl, demote_skill_impl,
-    discover_project_subdirs_impl, edit_scene_impl, handle_clean, handle_compile, handle_lib,
+    edit_scene_impl, edit_scene_skill_impl, handle_clean, handle_compile, handle_lib,
     list_tools_impl, promote_skill_impl, remove_custom_tool_impl, remove_skill_from_scene_impl,
-    run_undo_impl, seamless_sync_impl, set_global_force_scene_subdir_impl,
-    set_meta_skill_lang_impl, set_project_strategy_impl, set_project_subdirs_impl,
-    set_scene_enabled_impl, set_scene_force_subdir_impl, set_scene_member_enabled_impl,
-    set_scene_member_placement_impl, set_skill_placement_impl, set_targets_impl,
+    reset_skill_to_default_impl, run_undo_impl, seamless_sync_impl,
+    set_global_force_scene_subdir_impl, set_meta_skill_lang_impl, set_scene_enabled_impl,
+    set_scene_force_subdir_impl, set_scene_member_enabled_impl, set_scene_member_placement_impl,
+    set_skill_placement_impl, set_targets_impl, skill_customization_status,
     supported_meta_skill_langs,
 };
 use crate::cli::inspect::{
@@ -35,15 +35,13 @@ use crate::cli::upgrade::{
 };
 use crate::cli::{
     CleanArgs, CliContext, CommandOutput, CompileArgs, DemoteTierArg, LibCommand, PromoteTierArg,
-    ScopeArg, SingleScopeArg, UpgradeArgs,
+    UpgradeArgs,
 };
-use crate::compiler::planner::CompileScope;
 use crate::compiler::{compile, preview_scene, CompileOptions, ScenePreview, ScenePreviewRequest};
 use crate::error::{AppError, ErrorCode, ErrorDetail, JsonEnvelope, Result};
 use crate::schema::{
     find_skill_md_file, parse_skill_md_lenient, scan_skill_dir_lenient, validate_skill_id,
-    AgentsMdMode, CustomToolConfig, GitStrategy, GlobalConfig, ProjectConfig, SceneMountMode,
-    SceneSkillEntry, SceneTrigger, SkillCapability, SubdirMode, SubdirPlacementRule,
+    CustomToolConfig, GlobalConfig, SceneMountMode, SceneSkillEntry, SceneTrigger, SkillCapability,
     Tier1CapabilityPolicy, ToolCategory, ToolTarget, TriggerMode,
 };
 use crate::search::{find, load, sync_index};
@@ -55,6 +53,7 @@ use crate::store::{
     set_skill_note, tool_roots_for_home, validate_github_mirror, validate_update_interval_hours,
     AppSettings, BatchAddOptions, CreateManualSkillInput, ListSkillsFilter, ProcessLock,
     RemoteSkillPreview, RemoteSkillsPage, SkillRecord, SkillUpdateStatusRecord, StateDb,
+    UpdateMode,
 };
 
 const INDEX_HTML: &str = include_str!("../../ui/dist/index.html");
@@ -135,7 +134,6 @@ struct UiServerStateRecord {
     pid: u32,
     port: u16,
     version: String,
-    project_root: String,
     started_at: String,
     shutdown_token: String,
 }
@@ -169,7 +167,6 @@ fn write_ui_server_state(
         pid: std::process::id(),
         port,
         version: env!("CARGO_PKG_VERSION").to_string(),
-        project_root: ctx.project_root.to_string_lossy().into_owned(),
         started_at: chrono::Utc::now().to_rfc3339(),
         shutdown_token: shutdown_token.to_string(),
     };
@@ -261,7 +258,7 @@ fn bind_local_ui_server(
 #[derive(Default)]
 struct WebCache {
     sync_status: Option<(u64, Instant, serde_json::Value, Vec<String>)>,
-    overview: BTreeMap<String, (u64, Instant, serde_json::Value, Vec<String>)>,
+    overview: Option<(u64, Instant, serde_json::Value, Vec<String>)>,
     tools: Option<(u64, Instant, crate::cli::commands::ToolsListOutput)>,
     discover_popular: BTreeMap<usize, (Instant, RemoteSkillsPage)>,
     discover_search: BTreeMap<String, (Instant, RemoteSkillsPage)>,
@@ -287,7 +284,7 @@ impl ServerState {
         self.mutation_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.cache.write() {
             guard.sync_status = None;
-            guard.overview.clear();
+            guard.overview = None;
             guard.tools = None;
         }
     }
@@ -752,27 +749,6 @@ fn read_json_body<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Result
     serde_json::from_slice(&buf)
         .map_err(|e| AppError::invalid_config(format!("Malformed JSON request body: {}", e)))
 }
-fn parse_single_scope(raw: Option<&str>) -> Result<SingleScopeArg> {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("global") => Ok(SingleScopeArg::Global),
-        Some("project") => Ok(SingleScopeArg::Project),
-        Some(other) => Err(AppError::invalid_config(format!(
-            "Invalid scope '{}'; expected 'global' or 'project'",
-            other
-        ))),
-    }
-}
-fn parse_scope_arg(raw: Option<&str>) -> Result<ScopeArg> {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("all") => Ok(ScopeArg::All),
-        Some("global") => Ok(ScopeArg::Global),
-        Some("project") => Ok(ScopeArg::Project),
-        Some(other) => Err(AppError::invalid_config(format!(
-            "Invalid scope '{}'; expected 'global', 'project', or 'all'",
-            other
-        ))),
-    }
-}
 fn clean_opt_string(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -851,7 +827,7 @@ fn dispatch(
     match (method, segments) {
         // 1. Fast Bootstrap, Overview, Live Sync Status, 1-Click Sync & System Helpers
         (Method::Get, ["api", "bootstrap"]) => api_bootstrap(ctx, state),
-        (Method::Get, ["api", "overview"]) => api_overview(ctx, query, state),
+        (Method::Get, ["api", "overview"]) => api_overview(ctx, state),
         (Method::Get, ["api", "sync-status"]) => api_sync_status(ctx, state),
         (Method::Post, ["api", "sync"]) => api_seamless_sync(ctx),
         (Method::Post, ["api", "shutdown"]) => Ok(HttpPayload::ok(serde_json::json!({
@@ -942,6 +918,10 @@ fn dispatch(
         (Method::Post, ["api", "library", skill_id, "detach-source"]) => {
             api_library_detach_source(ctx, skill_id)
         }
+        (Method::Post, ["api", "library", skill_id, "reset"]) => {
+            let body: ResetSkillBody = read_json_body(request)?;
+            api_library_reset(ctx, skill_id, body)
+        }
         (Method::Delete, ["api", "library", skill_id]) => {
             let prune_refs = query
                 .get("prune_refs")
@@ -992,12 +972,10 @@ fn dispatch(
             api_scene_set_force_subdir(ctx, scene_id, body)
         }
         (Method::Get, ["api", "scenes", scene_id, "delete-info"]) => {
-            let scope = parse_single_scope(query.get("scope").map(String::as_str))?;
-            let info = compute_scene_delete_info(ctx, scene_id, scope)?;
+            let info = compute_scene_delete_info(ctx, scene_id)?;
             Ok(HttpPayload::ok(info))
         }
         (Method::Delete, ["api", "scenes", scene_id]) => {
-            let scope = parse_single_scope(query.get("scope").map(String::as_str))?;
             let delete_exclusive = query
                 .get("delete_exclusive_skills")
                 .or_else(|| query.get("with_skills"))
@@ -1005,7 +983,7 @@ fn dispatch(
             let auto_sync = query
                 .get("auto_sync")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let (res, mut warnings) = delete_scene_impl(ctx, scene_id, scope, delete_exclusive)?;
+            let (res, mut warnings) = delete_scene_impl(ctx, scene_id, delete_exclusive)?;
             let (synced, sync_error) = run_web_auto_sync(ctx, auto_sync);
             let mut payload = serde_json::to_value(&res)?;
             attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
@@ -1014,6 +992,10 @@ fn dispatch(
         (Method::Post, ["api", "scenes", scene_id, "skills"]) => {
             let body: AddSceneSkillBody = read_json_body(request)?;
             api_scene_add_skill(ctx, scene_id, body)
+        }
+        (Method::Put, ["api", "scenes", scene_id, "skills", skill_id]) => {
+            let body: EditSceneMemberBody = read_json_body(request)?;
+            api_scene_member_edit(ctx, scene_id, skill_id, body)
         }
         (Method::Put, ["api", "scenes", scene_id, "skills", skill_id, "enabled"]) => {
             let body: ToggleEnabledBody = read_json_body(request)?;
@@ -1024,11 +1006,8 @@ fn dispatch(
             api_scene_member_set_placement(ctx, scene_id, skill_id, body)
         }
         (Method::Delete, ["api", "scenes", scene_id, "skills", skill_id]) => {
-            let scope = parse_single_scope(query.get("scope").map(String::as_str))?;
-            let (snapshot_id, warnings) =
-                remove_skill_from_scene_impl(ctx, scene_id, skill_id, scope)?;
+            let (snapshot_id, warnings) = remove_skill_from_scene_impl(ctx, scene_id, skill_id)?;
             let payload = serde_json::json!({
-                "scope": scope.as_str(),
                 "scene_id": scene_id,
                 "skill_id": skill_id,
                 "snapshot_id": snapshot_id,
@@ -1038,27 +1017,18 @@ fn dispatch(
         (Method::Get, ["api", "scenes", scene_id, "preview"]) => {
             api_scene_preview(ctx, scene_id, query)
         }
-        // 5. Project Strategy, Compile, Clean, Snapshots & Undo
-        (Method::Post, ["api", "project", "strategy"]) => {
-            let body: ProjectStrategyBody = read_json_body(request)?;
-            let (res, warnings) =
-                set_project_strategy_impl(ctx, body.git_strategy, body.agents_md)?;
-            Ok(HttpPayload::ok_with_meta(res, warnings, Vec::new()))
-        }
+        // 5. Compile, Clean, Snapshots & Undo
         (Method::Post, ["api", "compile"]) => {
             let body: CompileBody = read_json_body(request)?;
-            let scope = parse_scope_arg(body.scope.as_deref())?;
             let out = handle_compile(
                 ctx,
                 CompileArgs {
-                    scope,
                     targets: body.targets.unwrap_or_default(),
                     dry_run: body.dry_run.unwrap_or(true),
                     check: body.check.unwrap_or(false),
                     force: body.force.unwrap_or(false),
                     shared: body.shared.unwrap_or(false),
                     allow_downgrade: body.allow_downgrade.unwrap_or(false),
-                    write_lockfile: body.write_lockfile.unwrap_or(false),
                     takeover: body.takeover,
                 },
             )?;
@@ -1066,11 +1036,9 @@ fn dispatch(
         }
         (Method::Post, ["api", "clean"]) => {
             let body: CleanBody = read_json_body(request)?;
-            let scope = parse_scope_arg(body.scope.as_deref())?;
             let out = handle_clean(
                 ctx,
                 CleanArgs {
-                    scope,
                     targets: body.targets.unwrap_or_default(),
                     dry_run: body.dry_run.unwrap_or(true),
                     force: body.force.unwrap_or(false),
@@ -1159,11 +1127,6 @@ fn dispatch(
             let body: SyncMetaLangBody = read_json_body(request)?;
             api_meta_skill_sync_lang(ctx, body)
         }
-        (Method::Get, ["api", "project", "subdirs"]) => api_project_subdirs_get(ctx),
-        (Method::Put, ["api", "project", "subdirs"]) => {
-            let body: SetProjectSubdirsBody = read_json_body(request)?;
-            api_project_subdirs_put(ctx, body)
-        }
         // 10. Tier 2 Search Playground
         (Method::Get, ["api", "search"]) => api_search(ctx, query),
         (Method::Get, ["api", "load", skill_id]) => api_load(ctx, skill_id, query),
@@ -1232,8 +1195,6 @@ struct AdoptBatchBody {
 #[derive(Debug, Deserialize)]
 struct SetTargetsBody {
     #[serde(default)]
-    scope: Option<String>,
-    #[serde(default)]
     targets: Vec<String>,
 }
 #[derive(Debug, Deserialize)]
@@ -1241,8 +1202,6 @@ struct AddCustomToolBody {
     key: String,
     display_name: String,
     global_skills_dir: String,
-    #[serde(default)]
-    project_skills_dir: Option<String>,
     #[serde(default)]
     category: Option<ToolCategory>,
     #[serde(default)]
@@ -1291,8 +1250,6 @@ struct NoteBody {
 #[derive(Debug, Deserialize)]
 struct PromoteBody {
     skill_id: String,
-    #[serde(default)]
-    scope: Option<String>,
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
@@ -1346,8 +1303,6 @@ struct PlacementBody {
     direct: Option<bool>,
     #[serde(default)]
     scenes: Option<Vec<String>>,
-    #[serde(default)]
-    scope: Option<String>,
     #[serde(default = "default_true_bool")]
     auto_sync: bool,
 }
@@ -1361,6 +1316,11 @@ struct DiscoverInstallBody {
     enable_direct: bool,
     #[serde(default)]
     scenes: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    auto_sync: bool,
+}
+#[derive(Debug, Default, Deserialize)]
+struct ResetSkillBody {
     #[serde(default = "default_true_bool")]
     auto_sync: bool,
 }
@@ -1385,11 +1345,7 @@ struct UpdateSettingsBody {
     #[serde(default)]
     meta_skill_lang: Option<String>,
     #[serde(default)]
-    auto_sync: Option<bool>,
-    #[serde(default)]
-    auto_check_updates: Option<bool>,
-    #[serde(default)]
-    auto_update: Option<bool>,
+    update_mode: Option<UpdateMode>,
     #[serde(default)]
     update_interval_hours: Option<u32>,
     #[serde(default)]
@@ -1417,28 +1373,18 @@ struct SyncMetaLangBody {
     auto_sync: bool,
 }
 #[derive(Debug, Deserialize)]
-struct SetProjectSubdirsBody {
-    subdir_mode: SubdirMode,
-    #[serde(default)]
-    rules: Vec<SubdirPlacementRule>,
-    #[serde(default = "default_true_bool")]
-    auto_sync: bool,
-}
-#[derive(Debug, Deserialize)]
 struct DemoteBody {
     skill_id: String,
-    #[serde(default)]
-    scope: Option<String>,
     #[serde(default)]
     to: Option<String>,
     #[serde(default)]
     scene: Option<String>,
+    #[serde(default)]
+    direct_only: bool,
 }
 #[derive(Debug, Deserialize)]
 struct ToggleEnabledBody {
     enabled: bool,
-    #[serde(default)]
-    scope: Option<String>,
     #[serde(default = "default_true_bool")]
     auto_sync: bool,
 }
@@ -1452,16 +1398,29 @@ struct SetGlobalForceSceneSubdirBody {
 struct SetSceneForceSubdirBody {
     #[serde(default)]
     force_subdir: Option<bool>,
-    #[serde(default)]
-    scope: Option<String>,
     #[serde(default = "default_true_bool")]
     auto_sync: bool,
 }
 #[derive(Debug, Deserialize)]
 struct SetSceneMemberPlacementBody {
     mode: String,
+    #[serde(default = "default_true_bool")]
+    auto_sync: bool,
+}
+#[derive(Debug, Deserialize)]
+struct EditSceneMemberBody {
     #[serde(default)]
-    scope: Option<String>,
+    role: Option<String>,
+    #[serde(default)]
+    clear_role: bool,
+    #[serde(default)]
+    use_when: Option<String>,
+    #[serde(default)]
+    clear_use_when: bool,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    clear_note: bool,
     #[serde(default = "default_true_bool")]
     auto_sync: bool,
 }
@@ -1473,8 +1432,6 @@ struct CreateSceneBody {
     mode: TriggerMode,
     #[serde(default)]
     not_for: Option<String>,
-    #[serde(default)]
-    scope: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 struct EditSceneBody {
@@ -1487,7 +1444,7 @@ struct EditSceneBody {
     #[serde(default)]
     clear_not_for: bool,
     #[serde(default)]
-    scope: Option<String>,
+    enabled: Option<bool>,
 }
 #[derive(Debug, Deserialize)]
 struct AddSceneSkillBody {
@@ -1500,19 +1457,9 @@ struct AddSceneSkillBody {
     note: Option<String>,
     #[serde(default)]
     mount: SceneMountMode,
-    #[serde(default)]
-    scope: Option<String>,
-}
-#[derive(Debug, Deserialize)]
-struct ProjectStrategyBody {
-    git_strategy: GitStrategy,
-    #[serde(default)]
-    agents_md: Option<AgentsMdMode>,
 }
 #[derive(Debug, Deserialize)]
 struct CompileBody {
-    #[serde(default)]
-    scope: Option<String>,
     #[serde(default)]
     targets: Option<Vec<String>>,
     #[serde(default)]
@@ -1526,14 +1473,10 @@ struct CompileBody {
     #[serde(default)]
     allow_downgrade: Option<bool>,
     #[serde(default)]
-    write_lockfile: Option<bool>,
-    #[serde(default)]
     takeover: bool,
 }
 #[derive(Debug, Deserialize)]
 struct CleanBody {
-    #[serde(default)]
-    scope: Option<String>,
     #[serde(default)]
     targets: Option<Vec<String>>,
     #[serde(default)]
@@ -1579,8 +1522,6 @@ struct EnrichedHostBudget {
 }
 #[derive(Debug, Serialize)]
 struct OverviewResponse {
-    project_root: String,
-    has_project: bool,
     home: String,
     version: String,
     can_pick_folder: bool,
@@ -1634,15 +1575,6 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
             global_cfg.defaults.targets = detected_core;
         }
     }
-    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
-    let (project_cfg, has_local_override) = if has_project {
-        match ProjectConfig::load_with_local(&ctx.project_root) {
-            Ok(loaded) => (Some(loaded.config), loaded.has_local_override),
-            Err(_) => (None, false),
-        }
-    } else {
-        (None, false)
-    };
 
     let skill_by_id: BTreeMap<&str, &SkillRecord> =
         records.iter().map(|r| (r.id.as_str(), r)).collect();
@@ -1653,8 +1585,10 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
         let is_pure = rec.capabilities.is_empty()
             || (rec.capabilities.len() == 1
                 && rec.capabilities[0] == SkillCapability::PureKnowledge);
-        let mounts = compute_skill_mounts(&rec.id, is_pure, &global_cfg, project_cfg.as_ref());
+        let mounts = compute_skill_mounts(&rec.id, is_pure, &global_cfg);
         let upd = update_statuses.get(&rec.id);
+        let (customized, can_reset) =
+            skill_customization_status(rec, &settings.meta_skill_lang);
         let script_files: Vec<String> = rec
             .resource_files
             .iter()
@@ -1680,6 +1614,8 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
             "note_updated_at": rec.note_updated_at,
             "mounts": mounts,
             "update_status": upd,
+            "customized": customized,
+            "can_reset": can_reset,
         }));
     }
     // Build Layer 1 Active summary (ALL active direct skills + ALL active scenes!)
@@ -1704,46 +1640,17 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
             "id": entry.id,
             "name": rec.map(|r| r.name.as_str()).unwrap_or(entry.id.as_str()),
             "description": desc,
-            "scope": "global",
             "reason": entry.reason,
             "in_scenes": in_scenes,
             "note": rec.and_then(|r| r.note.as_deref()),
             "update_available": update_statuses.get(&entry.id).is_some_and(|u| u.update_available),
         }));
     }
-    if let Some(ref proj) = project_cfg {
-        for entry in &proj.direct.add {
-            if proj.direct.exclude.iter().any(|e| e == &entry.id) {
-                continue;
-            }
-            let rec = skill_by_id.get(entry.id.as_str()).copied();
-            let desc = rec.map(|r| r.description.as_str()).unwrap_or("");
-            total_desc_chars += desc.chars().count();
-            total_desc_bytes += desc.len();
-            layer1_direct.push(serde_json::json!({
-                "id": entry.id,
-                "name": rec.map(|r| r.name.as_str()).unwrap_or(entry.id.as_str()),
-                "description": desc,
-                "scope": "project",
-                "reason": entry.reason,
-                "in_scenes": Vec::<String>::new(),
-                "note": rec.and_then(|r| r.note.as_deref()),
-                "update_available": update_statuses.get(&entry.id).is_some_and(|u| u.update_available),
-            }));
-        }
-    }
-    // Count occurrences of each skill across scenes + direct to compute exclusive counts
+    // Count occurrences of each skill across scenes to compute exclusive counts
     let mut scene_membership_count: BTreeMap<&str, usize> = BTreeMap::new();
     for sc in global_cfg.scenes.values() {
         for m in &sc.skills {
             *scene_membership_count.entry(m.id.as_str()).or_insert(0) += 1;
-        }
-    }
-    if let Some(ref proj) = project_cfg {
-        for patch in proj.scenes.values() {
-            for m in &patch.add {
-                *scene_membership_count.entry(m.id.as_str()).or_insert(0) += 1;
-            }
         }
     }
     let mut layer1_scenes = Vec::new();
@@ -1830,7 +1737,6 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
         layer1_scenes.push(serde_json::json!({
             "scene_id": scene_id,
             "artifact_name": format!("scene-{scene_id}"),
-            "scope": "global",
             "enabled": sc.enabled,
             "force_subdir": sc.force_subdir,
             "effective_force_subdir": effective_force_subdir,
@@ -1845,6 +1751,7 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
             "members": members,
         }));
     }
+
     let outdated_count = update_statuses
         .values()
         .filter(|u| u.update_available)
@@ -1855,19 +1762,12 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
         .map(|(code, label)| serde_json::json!({ "code": code, "label": label }))
         .collect();
 
-    let (subdir_mode, subdir_rules) = match &project_cfg {
-        Some(p) => (p.subdir_mode, p.subdirectories.clone()),
-        None => (SubdirMode::Auto, Vec::new()),
-    };
     let cli_update = get_cached_cli_update_status(&db, env!("CARGO_PKG_VERSION"));
     let schedule = get_schedule_status(ctx).ok();
 
     let payload = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "home": ctx.paths.home().to_string_lossy(),
-        "project_root": ctx.project_root.to_string_lossy(),
-        "has_project": has_project,
-        "has_local_override": has_local_override,
         "can_pick_folder": cfg!(target_os = "macos"),
         "force_scene_subdir": global_force_scene_subdir,
         "settings": settings,
@@ -1884,16 +1784,11 @@ fn api_bootstrap(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
         },
         "config": {
             "global": global_cfg,
-            "project": project_cfg,
         },
         "tools": tools_list,
         "updates_summary": {
             "outdated_count": outdated_count,
             "last_checked_at": settings.last_update_check_at,
-        },
-        "subdirs": {
-            "subdir_mode": subdir_mode,
-            "rules": subdir_rules,
         },
     });
     Ok(HttpPayload::ok(payload))
@@ -1903,42 +1798,12 @@ fn aggregate_host_budgets(
     max_scene_body_bytes: usize,
     max_scene_body_limit_bytes: usize,
 ) -> Vec<EnrichedHostBudget> {
-    let mut by_tool: BTreeMap<String, HostBudgetSummary> = BTreeMap::new();
-    let mut tool_order: Vec<String> = Vec::new();
-
-    for sec in [&status.global, &status.project].into_iter().flatten() {
-        for hb in &sec.host_budgets {
-            if let Some(existing) = by_tool.get_mut(&hb.tool) {
-                existing.tier0_count += hb.tier0_count;
-                existing.tier0_stub_count += hb.tier0_stub_count;
-                existing.tier1_scene_count += hb.tier1_scene_count;
-                existing.deployed_count += hb.deployed_count;
-                existing.description_chars += hb.description_chars;
-                existing.description_bytes += hb.description_bytes;
-                existing.stub_description_bytes += hb.stub_description_bytes;
-                existing.codex_over_256b_count += hb.codex_over_256b_count;
-                existing.stub_noise_exceeded = existing.stub_noise_exceeded
-                    || existing.tier0_count + existing.tier0_stub_count
-                        > existing.max_stub_entries_warn;
-                let used = if existing.reference_unit == "B" {
-                    existing.description_bytes
-                } else {
-                    existing.description_chars
-                };
-                existing.utilization_pct = if existing.reference_budget == 0 {
-                    0.0
-                } else {
-                    ((used as f64 / existing.reference_budget as f64) * 1000.0).round() / 10.0
-                };
-            } else {
-                tool_order.push(hb.tool.clone());
-                by_tool.insert(hb.tool.clone(), hb.clone());
-            }
-        }
-    }
-    tool_order
-        .into_iter()
-        .filter_map(|key| by_tool.remove(&key))
+    let Some(ref sec) = status.global else {
+        return Vec::new();
+    };
+    sec.host_budgets
+        .iter()
+        .cloned()
         .map(|hb| {
             let is_antigravity = hb.tool == "antigravity";
             let antigravity_tokens_est = if is_antigravity {
@@ -1956,19 +1821,12 @@ fn aggregate_host_budgets(
         })
         .collect()
 }
-fn api_overview(
-    ctx: &CliContext,
-    query: &BTreeMap<String, String>,
-    state: &ServerState,
-) -> Result<HttpPayload> {
-    let scope_arg = parse_scope_arg(query.get("scope").map(String::as_str))?;
-    let scope: CompileScope = scope_arg.into();
-    let scope_key = scope.as_str().to_string();
+fn api_overview(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload> {
     let cur_gen = state.current_gen();
 
     if let Ok(guard) = state.cache.read() {
-        if let Some((gen, ts, ref cached_val, ref cached_warns)) = guard.overview.get(&scope_key) {
-            if *gen == cur_gen && ts.elapsed().as_secs() < SYNC_CACHE_TTL_SECS {
+        if let Some((gen, ts, ref cached_val, ref cached_warns)) = guard.overview {
+            if gen == cur_gen && ts.elapsed().as_secs() < SYNC_CACHE_TTL_SECS {
                 return Ok(HttpPayload::ok_with_meta(
                     cached_val,
                     cached_warns.clone(),
@@ -1977,29 +1835,23 @@ fn api_overview(
             }
         }
     }
-    let bundle = compute_health_bundle(ctx, scope)?;
+    let bundle = compute_health_bundle(ctx)?;
 
-    let mut tier0_count = 0usize;
-    let mut tier0_stub_count = 0usize;
-    let mut tier1_scene_count = 0usize;
-    for sec in [&bundle.status.global, &bundle.status.project]
-        .into_iter()
-        .flatten()
-    {
-        tier0_count += sec.declared_direct.len();
-        tier0_stub_count += sec.tier0_stub_count;
-        tier1_scene_count += sec.declared_scenes.len();
-    }
+    let (tier0_count, tier0_stub_count, tier1_scene_count) = match &bundle.status.global {
+        Some(sec) => (
+            sec.declared_direct.len(),
+            sec.tier0_stub_count,
+            sec.declared_scenes.len(),
+        ),
+        None => (0, 0, 0),
+    };
     let host_budgets = aggregate_host_budgets(
         &bundle.status,
         bundle.max_scene_body_bytes,
         bundle.max_scene_body_limit_bytes,
     );
 
-    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
     let payload = OverviewResponse {
-        project_root: ctx.project_root.to_string_lossy().into_owned(),
-        has_project,
         home: bundle.status.home.clone(),
         version: bundle.status.version.clone(),
         can_pick_folder: cfg!(target_os = "macos"),
@@ -2019,12 +1871,9 @@ fn api_overview(
     if let Ok(val) = serde_json::to_value(&payload) {
         if state.current_gen() == cur_gen {
             if let Ok(mut guard) = state.cache.write() {
-                guard.overview.insert(
-                    scope_key,
-                    (cur_gen, Instant::now(), val, bundle.warnings.clone()),
-                );
+                guard.overview = Some((cur_gen, Instant::now(), val, bundle.warnings.clone()));
                 // Warm sync_status cache only when clean; when out-of-sync let /api/sync-status
-                // populate full drift_items and affected_tools/scopes.
+                // populate full drift_items and affected_tools.
                 if bundle.in_sync {
                     let sync_val = serde_json::json!({
                         "in_sync": true,
@@ -2112,17 +1961,8 @@ fn api_sync_status(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload>
     }
     ctx.paths.ensure_layout()?;
     let mut db = StateDb::open(&ctx.paths.state_db())?;
-    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
-    let scope = if has_project {
-        CompileScope::All
-    } else {
-        CompileScope::Global
-    };
-    let project_root = has_project.then(|| ctx.project_root.clone());
 
     let opts = CompileOptions {
-        scope,
-        project_root,
         user_home: ctx.user_home.clone(),
         targets: None,
         dry_run: true,
@@ -2130,7 +1970,6 @@ fn api_sync_status(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload>
         force: false,
         shared: true,
         allow_downgrade: true,
-        write_lockfile: false,
         takeover: false,
     };
 
@@ -2142,23 +1981,13 @@ fn api_sync_status(ctx: &CliContext, state: &ServerState) -> Result<HttpPayload>
             let mut seen_drift_paths: BTreeSet<String> = BTreeSet::new();
             let mut drift_items: Vec<SyncStatusDriftItem> = Vec::new();
 
-            let proj_prefix = ctx.project_root.to_string_lossy();
             for d in &report.drift {
                 if let Some(tool) = infer_tool_from_path(&d.path) {
                     if tool != "shared-agents" {
                         affected_tools.insert(tool.to_string());
                     }
                 }
-                if has_project
-                    && (d.kind == "agents_md_drift"
-                        || d.kind == "git_exclude_drift"
-                        || d.kind == "lockfile_drift"
-                        || (!proj_prefix.is_empty() && d.path.starts_with(proj_prefix.as_ref())))
-                {
-                    affected_scopes.insert("project".to_string());
-                } else {
-                    affected_scopes.insert("global".to_string());
-                }
+                affected_scopes.insert("global".to_string());
                 seen_drift_paths.insert(d.path.clone());
                 if drift_items.len() < MAX_SYNC_STATUS_DRIFT_ITEMS {
                     drift_items.push(SyncStatusDriftItem {
@@ -2461,7 +2290,6 @@ fn compute_skill_mounts(
     skill_id: &str,
     is_pure: bool,
     global_cfg: &GlobalConfig,
-    project_cfg: Option<&ProjectConfig>,
 ) -> SkillMountsInfo {
     let mut direct_scopes = Vec::new();
     let mut scenes = Vec::new();
@@ -2483,25 +2311,6 @@ fn compute_skill_mounts(
             });
         }
     }
-    if let Some(proj) = project_cfg {
-        let is_proj_direct = proj.direct.add.iter().any(|d| d.id == skill_id)
-            && !proj.direct.exclude.iter().any(|ex| ex == skill_id);
-        if is_proj_direct {
-            direct_scopes.push("project".to_string());
-        }
-        for (scene_id, patch) in &proj.scenes {
-            if let Some(member) = patch.add.iter().find(|m| m.id == skill_id) {
-                let resolved_mode =
-                    resolve_member_mount_mode(is_pure, is_proj_direct, member.mount, policy);
-                scenes.push(SkillSceneMountRef {
-                    scene_id: scene_id.clone(),
-                    scope: "project".to_string(),
-                    mount: member.mount,
-                    resolved_mode: resolved_mode.to_string(),
-                });
-            }
-        }
-    }
     SkillMountsInfo {
         direct_scopes,
         scenes,
@@ -2513,13 +2322,6 @@ fn api_library_list(ctx: &CliContext) -> Result<HttpPayload> {
     let records = list_skills(&db, &ListSkillsFilter::default())?;
     let update_statuses = db.list_skill_update_statuses()?;
     let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-    let project_cfg = if ctx.project_root.join(".skillscene.yaml").is_file() {
-        ProjectConfig::load_with_local(&ctx.project_root)
-            .ok()
-            .map(|l| l.config)
-    } else {
-        None
-    };
 
     let items: Vec<serde_json::Value> = records
         .into_iter()
@@ -2533,7 +2335,7 @@ fn api_library_list(ctx: &CliContext) -> Result<HttpPayload> {
                 .filter(|f| f.starts_with("scripts/"))
                 .cloned()
                 .collect();
-            let mounts = compute_skill_mounts(&rec.id, is_pure, &global_cfg, project_cfg.as_ref());
+            let mounts = compute_skill_mounts(&rec.id, is_pure, &global_cfg);
             let upd = update_statuses.get(&rec.id).cloned();
             let mut val = serde_json::to_value(LibrarySkillItem {
                 record: rec,
@@ -2586,7 +2388,6 @@ fn api_library_create_manual(ctx: &CliContext, body: CreateManualSkillBody) -> R
             } else {
                 Some(body.scenes)
             },
-            SingleScopeArg::Global,
         )?;
     }
     let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
@@ -2640,8 +2441,7 @@ fn api_library_set_placement(
     skill_id: &str,
     body: PlacementBody,
 ) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
-    let res = set_skill_placement_impl(ctx, skill_id, body.direct, body.scenes, scope)?;
+    let res = set_skill_placement_impl(ctx, skill_id, body.direct, body.scenes)?;
     let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
     let mut warnings = res.warnings.clone();
     let mut payload = serde_json::json!({
@@ -2672,17 +2472,10 @@ fn api_library_detail(ctx: &CliContext, skill_id: &str) -> Result<HttpPayload> {
     let (parsed, _) = parse_skill_md_lenient(&raw_skill_md);
 
     let global_cfg = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-    let project_cfg = if ctx.project_root.join(".skillscene.yaml").is_file() {
-        ProjectConfig::load_with_local(&ctx.project_root)
-            .ok()
-            .map(|l| l.config)
-    } else {
-        None
-    };
     let is_pure = analysis.capabilities.is_empty()
         || (analysis.capabilities.len() == 1
             && analysis.capabilities[0] == SkillCapability::PureKnowledge);
-    let mounts = compute_skill_mounts(skill_id, is_pure, &global_cfg, project_cfg.as_ref());
+    let mounts = compute_skill_mounts(skill_id, is_pure, &global_cfg);
 
     let file_entries: Vec<serde_json::Value> = analysis
         .resource_files
@@ -2700,6 +2493,10 @@ fn api_library_detail(ctx: &CliContext, skill_id: &str) -> Result<HttpPayload> {
         })
         .collect();
 
+    let settings = db.get_app_settings()?;
+    let (customized, can_reset) =
+        skill_customization_status(&record, &settings.meta_skill_lang);
+
     let payload = serde_json::json!({
         "record": record,
         "analysis": analysis,
@@ -2713,6 +2510,8 @@ fn api_library_detail(ctx: &CliContext, skill_id: &str) -> Result<HttpPayload> {
         "file_entries": file_entries,
         "mounts": mounts,
         "skill_root": skill_dir.canonicalize().unwrap_or(skill_dir).to_string_lossy().into_owned(),
+        "customized": customized,
+        "can_reset": can_reset,
     });
     Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
@@ -2834,6 +2633,25 @@ fn api_library_detach_source(ctx: &CliContext, skill_id: &str) -> Result<HttpPay
         "record": record,
     })))
 }
+fn api_library_reset(
+    ctx: &CliContext,
+    skill_id: &str,
+    body: ResetSkillBody,
+) -> Result<HttpPayload> {
+    let res = reset_skill_to_default_impl(ctx, skill_id, body.auto_sync)?;
+    let mut warnings = Vec::new();
+    let mut payload = serde_json::json!({
+        "skill_id": res.skill_id,
+        "lang": res.lang,
+        "snapshot_id": res.snapshot_id,
+        "backup_path": res.backup_path,
+        "record": res.record,
+        "customized": false,
+        "can_reset": false,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, res.synced, res.sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
 fn api_library_set_note(
     ctx: &CliContext,
     skill_id: &str,
@@ -2849,23 +2667,6 @@ fn api_library_set_note(
 fn api_config(ctx: &CliContext) -> Result<HttpPayload> {
     ctx.paths.ensure_layout()?;
     let global = GlobalConfig::load_or_default(&ctx.paths.scenes_yaml())?;
-    let has_project = ctx.project_root.join(".skillscene.yaml").is_file();
-    let (project, has_local_override, warnings) = if has_project {
-        match ProjectConfig::load_with_local(&ctx.project_root) {
-            Ok(loaded) => (
-                Some(loaded.config),
-                loaded.has_local_override,
-                loaded.warnings,
-            ),
-            Err(err) => (
-                None,
-                false,
-                vec![format!("Project config could not be loaded: {}", err)],
-            ),
-        }
-    } else {
-        (None, false, Vec::new())
-    };
 
     let registry = ToolRegistry::with_custom(&global.custom_tools);
     let available_tools: Vec<serde_json::Value> = registry
@@ -2885,7 +2686,6 @@ fn api_config(ctx: &CliContext) -> Result<HttpPayload> {
                 "is_custom": a.is_custom,
                 "detected": a.detected,
                 "global_rel_dir": global_display,
-                "project_native_rel_dir": a.project_skills_dir.unwrap_or_default(),
                 "supports_shared_agents_dir": a.supports_shared_agents_dir,
                 "supports_symlink": a.supports_symlink,
             })
@@ -2893,14 +2693,10 @@ fn api_config(ctx: &CliContext) -> Result<HttpPayload> {
         .collect();
 
     let payload = serde_json::json!({
-        "project_root": ctx.project_root.to_string_lossy().into_owned(),
-        "has_project": has_project,
-        "has_local_override": has_local_override,
         "global": global,
-        "project": project,
         "available_tools": available_tools,
     });
-    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+    Ok(HttpPayload::ok(payload))
 }
 fn api_tools_list(
     ctx: &CliContext,
@@ -3102,7 +2898,6 @@ fn api_discover_install(ctx: &CliContext, body: DiscoverInstallBody) -> Result<H
             } else {
                 Some(body.scenes)
             },
-            SingleScopeArg::Global,
         )?;
     }
     let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
@@ -3136,7 +2931,10 @@ fn api_updates_check(ctx: &CliContext, body: CheckUpdatesBody) -> Result<HttpPay
     let mut auto_applied = None;
     let mut synced = false;
     let mut sync_error = None;
-    if body.auto_apply_if_enabled && settings.auto_update && report.outdated_count > 0 {
+    if body.auto_apply_if_enabled
+        && settings.update_mode.auto_applies()
+        && report.outdated_count > 0
+    {
         let outdated_ids: Vec<String> = report
             .skills
             .iter()
@@ -3148,7 +2946,7 @@ fn api_updates_check(ctx: &CliContext, body: CheckUpdatesBody) -> Result<HttpPay
             let mut wdb = StateDb::open(&ctx.paths.state_db())?;
             apply_skill_updates_batch(&ctx.paths, &mut wdb, Some(&outdated_ids), true)?
         };
-        if !batch.updated.is_empty() && settings.auto_sync {
+        if !batch.updated.is_empty() {
             let (ok, err) = run_web_auto_sync(ctx, true);
             synced = ok;
             sync_error = err;
@@ -3199,14 +2997,8 @@ fn api_settings_put(ctx: &CliContext, body: UpdateSettingsBody) -> Result<HttpPa
     if let Some(ml) = body.meta_skill_lang {
         settings.meta_skill_lang = ml;
     }
-    if let Some(v) = body.auto_sync {
-        settings.auto_sync = v;
-    }
-    if let Some(v) = body.auto_check_updates {
-        settings.auto_check_updates = v;
-    }
-    if let Some(v) = body.auto_update {
-        settings.auto_update = v;
+    if let Some(mode) = body.update_mode {
+        settings.update_mode = mode;
     }
     if let Some(hours) = body.update_interval_hours {
         settings.update_interval_hours = validate_update_interval_hours(hours)?;
@@ -3297,21 +3089,7 @@ fn api_meta_skill_sync_lang(ctx: &CliContext, body: SyncMetaLangBody) -> Result<
     attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
     Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
-fn api_project_subdirs_get(ctx: &CliContext) -> Result<HttpPayload> {
-    let info = discover_project_subdirs_impl(ctx)?;
-    Ok(HttpPayload::ok(info))
-}
-fn api_project_subdirs_put(ctx: &CliContext, body: SetProjectSubdirsBody) -> Result<HttpPayload> {
-    let (info, mut warnings) = set_project_subdirs_impl(ctx, body.subdir_mode, body.rules)?;
-    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
-    let mut payload = serde_json::json!({
-        "subdirs": info,
-    });
-    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
-    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
-}
 fn api_tools_set_targets(ctx: &CliContext, body: SetTargetsBody) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let mut parsed_targets = Vec::with_capacity(body.targets.len());
     for raw in body.targets {
         let trimmed = raw.trim();
@@ -3320,14 +3098,14 @@ fn api_tools_set_targets(ctx: &CliContext, body: SetTargetsBody) -> Result<HttpP
         }
         parsed_targets.push(ToolTarget::parse(trimmed)?);
     }
-    let out = set_targets_impl(ctx, &parsed_targets, scope)?;
+    let out = set_targets_impl(ctx, &parsed_targets)?;
     Ok(HttpPayload::ok(out))
 }
 fn api_tools_add_custom(ctx: &CliContext, body: AddCustomToolBody) -> Result<HttpPayload> {
     let cfg = CustomToolConfig {
         display_name: body.display_name.trim().to_string(),
         global_skills_dir: body.global_skills_dir.trim().to_string(),
-        project_skills_dir: clean_opt_string(body.project_skills_dir),
+        project_skills_dir: None,
         category: body.category.unwrap_or(ToolCategory::Custom),
         supports_symlink: body.supports_symlink.unwrap_or(true),
     };
@@ -3339,7 +3117,6 @@ fn api_tools_remove_custom(ctx: &CliContext, key: &str) -> Result<HttpPayload> {
     Ok(HttpPayload::ok_with_meta(out, warnings, Vec::new()))
 }
 fn api_direct_promote(ctx: &CliContext, body: PromoteBody) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let (to, scene) = match body.to.as_deref().map(str::trim) {
         None | Some("") | Some("tier0") => (PromoteTierArg::Tier0, clean_opt_string(body.scene)),
         Some("tier1") => (PromoteTierArg::Tier1, clean_opt_string(body.scene)),
@@ -3359,7 +3136,6 @@ fn api_direct_promote(ctx: &CliContext, body: PromoteBody) -> Result<HttpPayload
         ctx,
         body.skill_id.trim(),
         to,
-        scope,
         clean_opt_string(body.reason),
         scene,
         body.keep_scenes,
@@ -3368,7 +3144,6 @@ fn api_direct_promote(ctx: &CliContext, body: PromoteBody) -> Result<HttpPayload
     Ok(HttpPayload::ok_with_meta(res, warnings, Vec::new()))
 }
 fn api_direct_demote(ctx: &CliContext, body: DemoteBody) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let (to, scene) = match body.to.as_deref().map(str::trim) {
         None | Some("") | Some("tier2") => (DemoteTierArg::Tier2, clean_opt_string(body.scene)),
         Some("tier1") => (DemoteTierArg::Tier1, clean_opt_string(body.scene)),
@@ -3384,27 +3159,24 @@ fn api_direct_demote(ctx: &CliContext, body: DemoteBody) -> Result<HttpPayload> 
         }
     };
 
-    let res = demote_skill_impl(ctx, body.skill_id.trim(), to, scope, scene)?;
+    let res = demote_skill_impl(ctx, body.skill_id.trim(), to, scene, body.direct_only)?;
     let warnings = res.warnings.clone();
     Ok(HttpPayload::ok_with_meta(res, warnings, Vec::new()))
 }
 fn api_scene_create(ctx: &CliContext, body: CreateSceneBody) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let trigger = SceneTrigger {
         mode: body.mode,
         description: body.description.trim().to_string(),
         not_for: clean_opt_string(body.not_for),
     };
-    let (snapshot_id, warnings) = create_scene_impl(ctx, body.id.trim(), trigger, scope)?;
+    let (snapshot_id, warnings) = create_scene_impl(ctx, body.id.trim(), trigger)?;
     let payload = serde_json::json!({
-        "scope": scope.as_str(),
         "scene_id": body.id.trim(),
         "snapshot_id": snapshot_id,
     });
     Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
 }
 fn api_scene_edit(ctx: &CliContext, scene_id: &str, body: EditSceneBody) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let (not_for, clear_not_for) = if body.clear_not_for {
         (None, true)
     } else if let Some(ref nf) = body.not_for {
@@ -3424,10 +3196,10 @@ fn api_scene_edit(ctx: &CliContext, scene_id: &str, body: EditSceneBody) -> Resu
         body.mode,
         not_for,
         clear_not_for,
-        scope,
+        body.enabled,
+        None,
     )?;
     let payload = serde_json::json!({
-        "scope": scope.as_str(),
         "scene_id": scene_id,
         "snapshot_id": snapshot_id,
     });
@@ -3438,11 +3210,9 @@ fn api_scene_set_enabled(
     scene_id: &str,
     body: ToggleEnabledBody,
 ) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
-    let (snapshot_id, mut warnings) = set_scene_enabled_impl(ctx, scene_id, body.enabled, scope)?;
+    let (snapshot_id, mut warnings) = set_scene_enabled_impl(ctx, scene_id, body.enabled)?;
     let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
     let mut payload = serde_json::json!({
-        "scope": scope.as_str(),
         "scene_id": scene_id,
         "enabled": body.enabled,
         "snapshot_id": snapshot_id,
@@ -3456,12 +3226,10 @@ fn api_scene_member_set_enabled(
     skill_id: &str,
     body: ToggleEnabledBody,
 ) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let (snapshot_id, mut warnings) =
-        set_scene_member_enabled_impl(ctx, scene_id, skill_id, body.enabled, scope)?;
+        set_scene_member_enabled_impl(ctx, scene_id, skill_id, body.enabled)?;
     let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
     let mut payload = serde_json::json!({
-        "scope": scope.as_str(),
         "scene_id": scene_id,
         "skill_id": skill_id,
         "enabled": body.enabled,
@@ -3489,12 +3257,10 @@ fn api_scene_set_force_subdir(
     scene_id: &str,
     body: SetSceneForceSubdirBody,
 ) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let (snapshot_id, mut warnings) =
-        set_scene_force_subdir_impl(ctx, scene_id, body.force_subdir, scope)?;
+        set_scene_force_subdir_impl(ctx, scene_id, body.force_subdir)?;
     let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
     let mut payload = serde_json::json!({
-        "scope": scope.as_str(),
         "scene_id": scene_id,
         "force_subdir": body.force_subdir,
         "snapshot_id": snapshot_id,
@@ -3508,15 +3274,63 @@ fn api_scene_member_set_placement(
     skill_id: &str,
     body: SetSceneMemberPlacementBody,
 ) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let (snapshot_id, mut warnings) =
-        set_scene_member_placement_impl(ctx, scene_id, skill_id, &body.mode, scope)?;
+        set_scene_member_placement_impl(ctx, scene_id, skill_id, &body.mode)?;
     let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
     let mut payload = serde_json::json!({
-        "scope": scope.as_str(),
         "scene_id": scene_id,
         "skill_id": skill_id,
         "mode": body.mode,
+        "snapshot_id": snapshot_id,
+    });
+    attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
+    Ok(HttpPayload::ok_with_meta(payload, warnings, Vec::new()))
+}
+fn api_scene_member_edit(
+    ctx: &CliContext,
+    scene_id: &str,
+    skill_id: &str,
+    body: EditSceneMemberBody,
+) -> Result<HttpPayload> {
+    let split_field = |raw: Option<String>, clear_flag: bool| -> (Option<String>, bool) {
+        if clear_flag {
+            return (None, true);
+        }
+        match raw {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    (None, true)
+                } else {
+                    (Some(trimmed.to_string()), false)
+                }
+            }
+            None => (None, false),
+        }
+    };
+    let (role, clear_role) = split_field(body.role, body.clear_role);
+    let (use_when, clear_use_when) = split_field(body.use_when, body.clear_use_when);
+    let (note, clear_note) = split_field(body.note, body.clear_note);
+
+    let (member, snapshot_id, mut warnings) = edit_scene_skill_impl(
+        ctx,
+        scene_id,
+        skill_id,
+        role,
+        clear_role,
+        use_when,
+        clear_use_when,
+        note,
+        clear_note,
+        None,
+        None,
+        None,
+    )?;
+    let (synced, sync_error) = run_web_auto_sync(ctx, body.auto_sync);
+    let mut payload = serde_json::json!({
+        "scene_id": scene_id,
+        "skill_id": skill_id,
+        "member": member,
         "snapshot_id": snapshot_id,
     });
     attach_web_sync_fields(&mut payload, &mut warnings, synced, sync_error);
@@ -3527,7 +3341,6 @@ fn api_scene_add_skill(
     scene_id: &str,
     body: AddSceneSkillBody,
 ) -> Result<HttpPayload> {
-    let scope = parse_single_scope(body.scope.as_deref())?;
     let entry = SceneSkillEntry {
         id: body.skill_id.trim().to_string(),
         enabled: true,
@@ -3537,9 +3350,8 @@ fn api_scene_add_skill(
         note: clean_opt_string(body.note),
         mount: body.mount,
     };
-    let (snapshot_id, warnings) = add_skill_to_scene_impl(ctx, scene_id, entry, scope)?;
+    let (snapshot_id, warnings) = add_skill_to_scene_impl(ctx, scene_id, entry)?;
     let payload = serde_json::json!({
-        "scope": scope.as_str(),
         "scene_id": scene_id,
         "skill_id": body.skill_id.trim(),
         "snapshot_id": snapshot_id,
@@ -3562,8 +3374,6 @@ fn api_scene_preview(
 ) -> Result<HttpPayload> {
     ctx.paths.ensure_layout()?;
     let db = StateDb::open(&ctx.paths.state_db())?;
-    let scope: CompileScope =
-        parse_scope_arg(query.get("scope").map(String::as_str).or(Some("global")))?.into();
     let target = match query
         .get("target")
         .map(|s| s.trim())
@@ -3575,21 +3385,12 @@ fn api_scene_preview(
     let allow_downgrade = query
         .get("allow_downgrade")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let project_root = if scope.includes_project()
-        && (scope == CompileScope::Project || ctx.project_root.join(".skillscene.yaml").is_file())
-    {
-        Some(ctx.project_root.as_path())
-    } else {
-        None
-    };
 
     let prev = preview_scene(
         &ctx.paths,
         &db,
         &ScenePreviewRequest {
             scene_id,
-            scope,
-            project_root,
             user_home: &ctx.user_home,
             target,
             allow_downgrade,
@@ -3655,12 +3456,7 @@ fn api_load(
         .get("resource")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
-    let proj_opt = if ctx.project_root.join(".skillscene.yaml").is_file() {
-        Some(ctx.project_root.as_path())
-    } else {
-        None
-    };
-    let result = load(&ctx.paths, &db, skill_id, resource, proj_opt)?;
+    let result = load(&ctx.paths, &db, skill_id, resource)?;
     Ok(HttpPayload::ok(result))
 }
 // ============================================================================
@@ -3798,13 +3594,10 @@ mod tests {
     fn isolated_ctx(tmp: &TempDir) -> CliContext {
         let home = tmp.path().join("ss-home");
         let user_home = tmp.path().join("user-home");
-        let project_root = tmp.path().join("workspace");
         fs::create_dir_all(&user_home).unwrap();
-        fs::create_dir_all(&project_root).unwrap();
         CliContext {
             paths: crate::store::SkillScenePaths::from_home(home),
             user_home,
-            project_root,
             json: true,
             no_sync: true,
         }
@@ -4151,11 +3944,10 @@ mod tests {
         server.stop();
     }
     #[test]
-    fn http_scan_adopt_promote_demote_strategy_shared_gate_clean_and_delete() {
+    fn http_scan_adopt_promote_demote_clean_and_delete() {
         let tmp = TempDir::new().unwrap();
         let ctx = isolated_ctx(&tmp);
         let user_home = ctx.user_home.clone();
-        let project_root = ctx.project_root.clone();
 
         // Seed an unmanaged local skill under isolated ~/.claude/skills/ for scan & adopt
         let local_claude_skill = user_home.join(".claude/skills/perf-checklist");
@@ -4165,13 +3957,6 @@ mod tests {
             "description: Profiling and latency checklist.",
             "# Perf Checklist\nMeasure first.",
         );
-
-        // Seed a minimal project `.skillscene.yaml` targeting codex + antigravity (shared `.agents/skills`)
-        fs::write(
-            project_root.join(".skillscene.yaml"),
-            "version: 1\nproject: web-demo\ngit_strategy: local-exclude\ntargets:\n  - codex\n  - antigravity\nagents_md: off\n",
-        )
-        .unwrap();
 
         let server = start_server(ctx, 0).expect("start server");
         let port = server.port();
@@ -4200,76 +3985,46 @@ mod tests {
         assert_eq!(adopt.status, 200, "adopt failed: {}", adopt.body);
         assert_eq!(adopt.json()["data"]["record"]["id"], "perf-checklist");
 
-        // 2. Promote to Tier 0 (project) -> compile without shared triggers 409 E_SHARED_DIR_IMPACT
+        // 2. Promote to Tier 0 (global) and compile to codex
         let promo = http_request(
             port,
             "POST",
             "/api/direct/promote",
             &auth_headers,
-            Some(r#"{"skill_id":"perf-checklist","scope":"project","reason":"always-on"}"#),
+            Some(r#"{"skill_id":"perf-checklist","reason":"always-on"}"#),
         );
         assert_eq!(promo.status, 200, "promote failed: {}", promo.body);
 
-        let blocked = http_request(
-            port,
-            "POST",
-            "/api/compile",
-            &auth_headers,
-            Some(r#"{"scope":"project","dry_run":false,"shared":false}"#),
-        );
-        assert_eq!(
-            blocked.status, 409,
-            "expected 409 shared gate: {}",
-            blocked.body
-        );
-        assert_eq!(blocked.json()["errors"][0]["code"], "E_SHARED_DIR_IMPACT");
-
-        // Confirm --shared succeeds and writes to .agents/skills/perf-checklist
         let applied = http_request(
             port,
             "POST",
             "/api/compile",
             &auth_headers,
-            Some(r#"{"scope":"project","dry_run":false,"shared":true}"#),
+            Some(r#"{"targets":["codex"],"dry_run":false}"#),
         );
-        assert_eq!(
-            applied.status, 200,
-            "shared compile failed: {}",
-            applied.body
-        );
-        assert!(project_root
-            .join(".agents/skills/perf-checklist/SKILL.md")
+        assert_eq!(applied.status, 200, "compile failed: {}", applied.body);
+        assert!(user_home
+            .join(".codex/skills/perf-checklist/SKILL.md")
             .is_file());
 
-        // 3. Project strategy switch
-        let strat = http_request(
-            port,
-            "POST",
-            "/api/project/strategy",
-            &auth_headers,
-            Some(r#"{"git_strategy":"repo-committed","agents_md":"managed-block"}"#),
-        );
-        assert_eq!(strat.status, 200, "strategy failed: {}", strat.body);
-        assert_eq!(strat.json()["data"]["git_strategy"], "repo-committed");
-        assert_eq!(strat.json()["data"]["agents_md"], "managed-block");
-
-        // 4. Clean project with shared=true
+        // 3. Clean codex deployment
         let cleaned = http_request(
             port,
             "POST",
             "/api/clean",
             &auth_headers,
-            Some(r#"{"scope":"project","dry_run":false,"shared":true}"#),
+            Some(r#"{"targets":["codex"],"dry_run":false}"#),
         );
         assert_eq!(cleaned.status, 200, "clean failed: {}", cleaned.body);
+        assert!(!user_home.join(".codex/skills/perf-checklist").exists());
 
-        // 5. Demote to tier2, scene member delete, scene delete, and library delete
+        // 4. Demote to tier2, scene member delete, scene delete, and library delete
         let demote = http_request(
             port,
             "POST",
             "/api/direct/demote",
             &auth_headers,
-            Some(r#"{"skill_id":"perf-checklist","scope":"project","to":"tier2"}"#),
+            Some(r#"{"skill_id":"perf-checklist","to":"tier2"}"#),
         );
         assert_eq!(demote.status, 200, "demote failed: {}", demote.body);
 
@@ -4482,7 +4237,6 @@ mod tests {
     fn http_delete_library_with_prune_refs_and_subsequent_compile() {
         let tmp = TempDir::new().unwrap();
         let ctx = isolated_ctx(&tmp);
-        let project_root = ctx.project_root.clone();
 
         let keep_src = tmp.path().join("src-keep-skill");
         create_test_skill(
@@ -4498,12 +4252,6 @@ mod tests {
             "description: Skill to delete with prune_refs.",
             "# Drop Skill\n",
         );
-
-        fs::write(
-            project_root.join(".skillscene.yaml"),
-            "version: 1\nproject: prune-demo\ngit_strategy: local-exclude\ntargets:\n  - claude-code\nagents_md: off\n",
-        )
-        .unwrap();
 
         let server = start_server(ctx, 0).expect("start server");
         let port = server.port();
@@ -4525,25 +4273,14 @@ mod tests {
                 200
             );
         }
-        // Reference drop-skill in global direct, global scene, and project direct
+        // Reference drop-skill in direct and scene
         assert_eq!(
             http_request(
                 port,
                 "POST",
                 "/api/direct/promote",
                 &auth_headers,
-                Some(r#"{"skill_id":"drop-skill","scope":"global"}"#),
-            )
-            .status,
-            200
-        );
-        assert_eq!(
-            http_request(
-                port,
-                "POST",
-                "/api/direct/promote",
-                &auth_headers,
-                Some(r#"{"skill_id":"drop-skill","scope":"project"}"#),
+                Some(r#"{"skill_id":"drop-skill"}"#),
             )
             .status,
             200
@@ -4589,12 +4326,11 @@ mod tests {
         let del_json = del.json();
         assert_eq!(del_json["data"]["removed"], "drop-skill");
         assert!(del_json["data"]["snapshot_id"].as_str().is_some());
-        assert_eq!(del_json["data"]["pruned_from"]["global_direct"], true);
+        assert_eq!(del_json["data"]["pruned_from"]["direct"], true);
         assert_eq!(
-            del_json["data"]["pruned_from"]["global_scenes"],
+            del_json["data"]["pruned_from"]["scenes"],
             serde_json::json!(["dev-suite"])
         );
-        assert_eq!(del_json["data"]["pruned_from"]["project_direct"], true);
 
         // Subsequent compile succeeds immediately with zero missing-skill errors
         let comp = http_request(
@@ -4602,7 +4338,7 @@ mod tests {
             "POST",
             "/api/compile",
             &auth_headers,
-            Some(r#"{"scope":"all","targets":["claude-code"],"dry_run":false,"takeover":false}"#),
+            Some(r#"{"targets":["claude-code"],"dry_run":false,"takeover":false}"#),
         );
         assert_eq!(comp.status, 200, "post-prune compile failed: {}", comp.body);
         assert_eq!(comp.json()["ok"], true);
@@ -4998,7 +4734,6 @@ mod tests {
             targets_res.body
         );
         let targets_json = targets_res.json();
-        assert_eq!(targets_json["data"]["scope"], "global");
         assert_eq!(
             targets_json["data"]["targets"],
             serde_json::json!(["claude-code", "grok-build", "my-agent"])
@@ -5263,12 +4998,9 @@ mod tests {
         server.stop();
     }
     #[test]
-    fn http_v2_bootstrap_manual_edit_many_to_many_exclusive_delete_subdirs_and_i18n() {
+    fn http_v2_bootstrap_manual_edit_many_to_many_exclusive_delete_and_i18n() {
         let tmp = TempDir::new().unwrap();
         let ctx = isolated_ctx(&tmp);
-        let project_root = ctx.project_root.clone();
-        fs::create_dir_all(project_root.join("web-ui")).unwrap();
-        fs::write(project_root.join("web-ui/package.json"), "{}").unwrap();
 
         let server = start_server(ctx, 0).expect("start server");
         let port = server.port();
@@ -5421,31 +5153,7 @@ mod tests {
             200
         );
 
-        // 6. Subdirectory forced placement compiles directly into `<project>/web-ui/.claude/skills/`!
-        let sub_put = http_request(
-            port,
-            "PUT",
-            "/api/project/subdirs",
-            &auth,
-            Some(
-                r#"{"subdir_mode":"force","rules":[{"path":"web-ui","mode":"force","skills":["shared-skill"],"scenes":["scene-beta"]}],"auto_sync":true}"#,
-            ),
-        );
-        assert_eq!(sub_put.status, 200, "subdirs put: {}", sub_put.body);
-        assert!(
-            project_root
-                .join("web-ui/.claude/skills/shared-skill/SKILL.md")
-                .is_file(),
-            "shared-skill should be compiled into forced subdirectory"
-        );
-        assert!(
-            project_root
-                .join("web-ui/.claude/skills/scene-scene-beta/SKILL.md")
-                .is_file(),
-            "scene-beta should be compiled into forced subdirectory"
-        );
-
-        // 7. Settings + multilingual meta-skill switching
+        // 6. Settings + multilingual meta-skill switching
         let meta_zh = http_request(port, "GET", "/api/meta-skill/preview?lang=zh-CN", &[], None);
         assert_eq!(meta_zh.status, 200);
         assert!(meta_zh.json()["data"]["content"]
@@ -5468,11 +5176,11 @@ mod tests {
             "PUT",
             "/api/settings",
             &auth,
-            Some(r#"{"ui_lang":"en","auto_update":true}"#),
+            Some(r#"{"ui_lang":"en","update_mode":"auto"}"#),
         );
         assert_eq!(settings_put.status, 200);
         assert_eq!(settings_put.json()["data"]["ui_lang"], "en");
-        assert_eq!(settings_put.json()["data"]["auto_update"], true);
+        assert_eq!(settings_put.json()["data"]["update_mode"], "auto");
 
         // 8. Scene & scene-member enable/disable toggles + raw binary file serving
         let create_toggle_sc = http_request(
@@ -6278,6 +5986,325 @@ mod tests {
         );
         assert_eq!(missing.status, 404);
         assert_eq!(missing.json()["errors"][0]["code"], "E_NOT_FOUND");
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_bootstrap_toggles_global_scene_and_previews() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+
+        let skill_src = tmp.path().join("src-astro");
+        create_test_skill(
+            &skill_src,
+            "astro-craft",
+            "description: Astro site building guide.",
+            "# Astro Craft\nUse islands.",
+        );
+        {
+            let mut db = StateDb::open(&ctx.paths.state_db()).unwrap();
+            crate::store::add_skill(
+                &ctx.paths,
+                &mut db,
+                crate::store::AddSkillOptions {
+                    source: skill_src.to_string_lossy().into_owned(),
+                    skill_id: None,
+                    subpath: None,
+                    git_ref: None,
+                    overwrite: true,
+                    user_home: Some(ctx.user_home.clone()),
+                },
+            )
+            .unwrap();
+        }
+
+        let server = start_server(ctx, 0).unwrap();
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let auth = vec![("X-SkillScene-Token", token.as_str())];
+
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/scenes",
+                &auth,
+                Some(r#"{"id":"blog-craft","description":"Astro blog craft scene."}"#),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/scenes/blog-craft/skills",
+                &auth,
+                Some(r#"{"skill_id":"astro-craft","mount":"auto"}"#),
+            )
+            .status,
+            200
+        );
+
+        // 1. Bootstrap returns global scene enabled=true
+        let boot = http_request(port, "GET", "/api/bootstrap", &[], None);
+        assert_eq!(boot.status, 200);
+        let bj = boot.json();
+        assert_eq!(bj["data"]["layer1"]["scenes"][0]["scene_id"], "blog-craft");
+        assert_eq!(bj["data"]["layer1"]["scenes"][0]["enabled"], true);
+
+        // 2. Preview global scene
+        let prev = http_request(port, "GET", "/api/scenes/blog-craft/preview", &[], None);
+        assert_eq!(prev.status, 200);
+        assert_eq!(prev.json()["data"]["scene_id"], "blog-craft");
+
+        // 3. Toggle scene disabled
+        let toggle = http_request(
+            port,
+            "PUT",
+            "/api/scenes/blog-craft/enabled",
+            &auth,
+            Some(r#"{"enabled":false,"auto_sync":false}"#),
+        );
+        assert_eq!(toggle.status, 200);
+        assert_eq!(toggle.json()["data"]["enabled"], false);
+
+        // 4. Bootstrap reflects enabled=false
+        let boot2 = http_request(port, "GET", "/api/bootstrap", &[], None);
+        assert_eq!(boot2.json()["data"]["layer1"]["scenes"][0]["enabled"], false);
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_bundled_skillscene_customization_detection_and_one_click_reset() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+
+        let server = start_server(ctx.clone(), 0).unwrap();
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let auth = [("X-SkillScene-Token", token.as_str())];
+
+        // 1. Install bundled `skillscene` in zh-CN via sync-language
+        let init = http_request(
+            port,
+            "POST",
+            "/api/meta-skill/sync-language",
+            &auth,
+            Some(r#"{"lang":"zh-CN","auto_sync":false}"#),
+        );
+        assert_eq!(init.status, 200);
+
+        // Fresh bundled skill is NOT customized
+        let boot1 = http_request(port, "GET", "/api/bootstrap", &[], None).json();
+        let item1 = boot1["data"]["library"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "skillscene")
+            .expect("skillscene in bootstrap");
+        assert_eq!(item1["source_type"], "bundled");
+        assert_eq!(item1["customized"], false);
+        assert_eq!(item1["can_reset"], false);
+
+        // 2. Edit skillscene content + add an extra file -> customized=true, can_reset=true
+        let edit = http_request(
+            port,
+            "PUT",
+            "/api/library/skillscene/content",
+            &auth,
+            Some(r##"{"raw_skill_md":"---\nname: skillscene\ndescription: My custom override\n---\n# Custom\n","resource_path":"references/personal.md","resource_content":"Custom note","auto_sync":false}"##),
+        );
+        assert_eq!(edit.status, 200, "edit failed: {}", edit.body);
+
+        let boot2 = http_request(port, "GET", "/api/bootstrap", &[], None).json();
+        let item2 = boot2["data"]["library"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "skillscene")
+            .expect("skillscene in bootstrap");
+        assert_eq!(item2["customized"], true);
+        assert_eq!(item2["can_reset"], true);
+
+        let detail2 = http_request(port, "GET", "/api/library/skillscene", &[], None).json();
+        assert_eq!(detail2["data"]["customized"], true);
+        assert_eq!(detail2["data"]["can_reset"], true);
+
+        // 3. One-click reset restores built-in default, removes extra file, and backs up prior copy
+        let reset = http_request(
+            port,
+            "POST",
+            "/api/library/skillscene/reset",
+            &auth,
+            Some(r#"{"auto_sync":false}"#),
+        );
+        assert_eq!(reset.status, 200, "reset failed: {}", reset.body);
+        let rj = reset.json();
+        assert_eq!(rj["data"]["skill_id"], "skillscene");
+        assert_eq!(rj["data"]["lang"], "zh-CN");
+        assert_eq!(rj["data"]["customized"], false);
+        assert_eq!(rj["data"]["can_reset"], false);
+        let backup_path = rj["data"]["backup_path"].as_str().expect("backup_path");
+        assert!(
+            std::path::Path::new(backup_path)
+                .join("references/personal.md")
+                .is_file(),
+            "Customized files should be backed up before reset"
+        );
+        assert!(
+            !ctx.paths
+                .skill_dir("skillscene")
+                .join("references/personal.md")
+                .exists(),
+            "Reset should restore clean built-in directory"
+        );
+
+        let boot3 = http_request(port, "GET", "/api/bootstrap", &[], None).json();
+        let item3 = boot3["data"]["library"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "skillscene")
+            .expect("skillscene in bootstrap");
+        assert_eq!(item3["customized"], false);
+        assert_eq!(item3["can_reset"], false);
+
+        // 4. Non-bundled manual skill cannot be reset (400 E_INVALID_CONFIG)
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/library/create",
+                &auth,
+                Some(r##"{"id":"plain-manual","name":"Plain","description":"Desc","body":"Body","auto_sync":false}"##),
+            )
+            .status,
+            200
+        );
+        let bad_reset = http_request(
+            port,
+            "POST",
+            "/api/library/plain-manual/reset",
+            &auth,
+            Some(r#"{"auto_sync":false}"#),
+        );
+        assert_eq!(bad_reset.status, 400);
+        assert_eq!(bad_reset.json()["errors"][0]["code"], "E_INVALID_CONFIG");
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_edit_scene_member_routing_metadata_and_sync() {
+        let tmp = TempDir::new().unwrap();
+        let ss_home = tmp.path().join("ss_home");
+        let user_home = tmp.path().join("user_home");
+        fs::create_dir_all(&user_home).unwrap();
+
+        let ctx = CliContext {
+            paths: crate::store::SkillScenePaths::from_home(ss_home),
+            user_home: user_home.clone(),
+            json: true,
+            no_sync: false,
+        };
+        let mut cfg = GlobalConfig::default();
+        cfg.defaults.targets = vec![ToolTarget::claude_code()];
+        cfg.save(&ctx.paths.scenes_yaml()).unwrap();
+
+        let server = start_server(ctx.clone(), 0).unwrap();
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let auth = [("X-SkillScene-Token", token.as_str())];
+
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/library/create",
+                &auth,
+                Some(r##"{"id":"anim-tuning","name":"Anim Tuning","description":"Default animation description.","body":"Use transform and opacity.","enable_direct":false,"auto_sync":false}"##),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/scenes",
+                &auth,
+                Some(r##"{"id":"ui-kit","description":"Frontend UI polish and animations."}"##),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                port,
+                "POST",
+                "/api/scenes/ui-kit/skills",
+                &auth,
+                Some(r##"{"skill_id":"anim-tuning","mount":"auto"}"##),
+            )
+            .status,
+            200
+        );
+
+        // 1. Update member role, use_when, and scene override note -> auto-syncs into SKILL.md & guide.md
+        let edit_res = http_request(
+            port,
+            "PUT",
+            "/api/scenes/ui-kit/skills/anim-tuning",
+            &auth,
+            Some(r##"{"role":"motion-audit","use_when":"Only when tuning CSS transitions or frame drops","note":"Prefer Tailwind v4 transition utilities","auto_sync":true}"##),
+        );
+        assert_eq!(edit_res.status, 200, "member edit failed: {}", edit_res.body);
+        let ej = edit_res.json();
+        assert_eq!(ej["data"]["member"]["role"], "motion-audit");
+        assert_eq!(
+            ej["data"]["member"]["use_when"],
+            "Only when tuning CSS transitions or frame drops"
+        );
+        assert_eq!(
+            ej["data"]["member"]["note"],
+            "Prefer Tailwind v4 transition utilities"
+        );
+        assert_eq!(ej["data"]["synced"], true);
+
+        let scene_md =
+            fs::read_to_string(user_home.join(".claude/skills/scene-ui-kit/SKILL.md")).unwrap();
+        assert!(scene_md.contains("motion-audit"));
+        assert!(scene_md.contains("Only when tuning CSS transitions or frame drops"));
+        assert!(scene_md.contains("Prefer Tailwind v4 transition utilities"));
+
+        let guide_md = fs::read_to_string(
+            user_home.join(".claude/skills/scene-ui-kit/references/anim-tuning/guide.md"),
+        )
+        .unwrap();
+        assert!(guide_md.contains("Scene Override Note"));
+        assert!(guide_md.contains("Prefer Tailwind v4 transition utilities"));
+
+        // 2. Clearing all three fields via empty strings resets back to defaults cleanly
+        let clear_res = http_request(
+            port,
+            "PUT",
+            "/api/scenes/ui-kit/skills/anim-tuning",
+            &auth,
+            Some(r##"{"role":"","use_when":"","note":"","auto_sync":true}"##),
+        );
+        assert_eq!(clear_res.status, 200, "clear failed: {}", clear_res.body);
+        let cj = clear_res.json();
+        assert!(cj["data"]["member"].get("role").is_none());
+        assert!(cj["data"]["member"].get("use_when").is_none());
+        assert!(cj["data"]["member"].get("note").is_none());
+
+        let scene_md_after =
+            fs::read_to_string(user_home.join(".claude/skills/scene-ui-kit/SKILL.md")).unwrap();
+        assert!(scene_md_after.contains("Default animation description."));
+        assert!(!scene_md_after.contains("Prefer Tailwind v4 transition utilities"));
 
         server.stop();
     }

@@ -11,13 +11,12 @@ use crate::cli::upgrade::{
     check_cli_update_cached, get_cached_cli_update_status, CliUpdateStatus, UpgradeEndpoints,
 };
 use crate::cli::{CliContext, CommandOutput, ScheduleCommand};
-use crate::compiler::planner::CompileScope;
 #[cfg(not(target_os = "macos"))]
 use crate::error::AppError;
 use crate::error::Result;
 use crate::store::{
     apply_skill_updates_batch, check_all_skill_updates, is_interval_elapsed,
-    validate_update_interval_hours, ProcessLock, SkillScenePaths, StateDb,
+    validate_update_interval_hours, ProcessLock, SkillScenePaths, StateDb, UpdateMode,
 };
 
 pub const ENV_NO_UPDATE_CHECK: &str = "SKILLSCENE_NO_UPDATE_CHECK";
@@ -451,8 +450,9 @@ pub fn enable_schedule(
         Some(h) => validate_update_interval_hours(h)?,
         None => settings.update_interval_hours,
     };
-    if settings.update_interval_hours != hours {
+    if settings.update_interval_hours != hours || settings.update_mode != UpdateMode::Auto {
         settings.update_interval_hours = hours;
+        settings.update_mode = UpdateMode::Auto;
         db.save_app_settings(&settings)?;
     }
 
@@ -820,7 +820,7 @@ pub fn run_background_update_cycle(
                     skills_failed = batch.failed.len();
                     if skills_updated > 0 && cli_auto_sync_enabled(ctx) {
                         let dummy = CommandOutput::ok(&serde_json::json!({}), "")?;
-                        let synced_out = apply_cli_auto_sync(ctx, CompileScope::All, dummy);
+                        let synced_out = apply_cli_auto_sync(ctx, dummy);
                         auto_synced = synced_out
                             .json_data
                             .get("auto_synced")
@@ -879,7 +879,7 @@ pub fn format_runtime_update_notices(
     let Ok(settings) = db.get_app_settings() else {
         return Vec::new();
     };
-    if !settings.auto_check_updates {
+    if !settings.update_mode.checks_enabled() {
         return Vec::new();
     }
     let zh = !settings.ui_lang.eq_ignore_ascii_case("en");
@@ -947,7 +947,7 @@ pub fn maybe_run_runtime_update_hook(ctx: &CliContext, include_skill_notice: boo
     let Ok(settings) = db.get_app_settings() else {
         return;
     };
-    if !settings.auto_check_updates {
+    if !settings.update_mode.checks_enabled() {
         return;
     }
 
@@ -979,8 +979,6 @@ pub fn maybe_run_runtime_update_hook(ctx: &CliContext, include_skill_notice: boo
                     &ctx.paths.home().to_string_lossy(),
                     "--user-home",
                     &ctx.user_home.to_string_lossy(),
-                    "--project",
-                    &ctx.project_root.to_string_lossy(),
                     "__bg-check",
                 ])
                 .stdin(Stdio::null())
@@ -1001,7 +999,7 @@ pub fn handle_bg_check(ctx: &CliContext) -> Result<CommandOutput> {
     } else {
         Default::default()
     };
-    if !settings.auto_check_updates {
+    if !settings.update_mode.checks_enabled() {
         let rep = BackgroundUpdateReport {
             skipped_busy: false,
             cli_update: None,
@@ -1015,7 +1013,13 @@ pub fn handle_bg_check(ctx: &CliContext) -> Result<CommandOutput> {
         return CommandOutput::ok(&rep, "");
     }
     let endpoints = UpgradeEndpoints::default();
-    let rep = run_background_update_cycle(ctx, &endpoints, false, settings.auto_update, false)?;
+    let rep = run_background_update_cycle(
+        ctx,
+        &endpoints,
+        false,
+        settings.update_mode.auto_applies(),
+        false,
+    )?;
     CommandOutput::ok(&rep, "")
 }
 
@@ -1124,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_cached_runtime_notices_and_respects_auto_check_toggle() {
+    fn formats_cached_runtime_notices_and_respects_update_mode() {
         let tmp = TempDir::new().unwrap();
         let paths = SkillScenePaths::from_home(tmp.path().join("ss"));
         paths.ensure_layout().unwrap();
@@ -1142,9 +1146,9 @@ mod tests {
         assert!(zh_notices[0].contains("v0.2.2 -> v9.9.9"));
         assert!(zh_notices[0].contains("skillscene upgrade"));
 
-        // Switching auto_check_updates off silences notices
+        // Switching update_mode to manual silences notices
         let mut settings = db.get_app_settings().unwrap();
-        settings.auto_check_updates = false;
+        settings.update_mode = UpdateMode::Manual;
         db.save_app_settings(&settings).unwrap();
         assert!(format_runtime_update_notices(&db, "0.2.2", true).is_empty());
     }

@@ -976,15 +976,6 @@ impl ToolRegistry {
         self.list_with_detection(user_home, None, true)
     }
 
-    /// Returns all tools that scan `<project>/.agents/skills/`.
-    pub fn project_shared_agents_consumers(&self) -> Vec<ToolTarget> {
-        self.tools
-            .iter()
-            .filter(|t| t.supports_shared_agents_dir)
-            .map(ToolSpec::target)
-            .collect()
-    }
-
     /// Returns all tools that read `~/.agents/skills/` globally (either as primary or additional scan dir).
     pub fn global_shared_agents_consumers(&self) -> Vec<ToolTarget> {
         self.tools
@@ -1034,106 +1025,10 @@ impl ToolRegistry {
                 primary_tool,
                 owner_tools,
                 skills_dir: dir,
-                rel_skills_dir: None,
                 is_shared,
                 affected_tools,
             });
         }
-        Ok(out)
-    }
-
-    /// Resolves project-level write destinations with multi-tool `.agents/skills/` deduplication
-    /// and same-directory deduplication (e.g. `trae` + `trae-cn` -> `.trae/skills`).
-    pub fn resolve_project_write_targets(
-        &self,
-        project_root: &Path,
-        targets: &[ToolTarget],
-    ) -> Result<Vec<ResolvedTargetDir>> {
-        let unique = dedup_targets(targets);
-        let mut native_order: Vec<PathBuf> = Vec::new();
-        let mut native_by_dir: BTreeMap<PathBuf, (String, Vec<ToolTarget>)> = BTreeMap::new();
-        let mut shared_capable: Vec<(ToolTarget, &ToolSpec)> = Vec::new();
-
-        for target in unique {
-            let spec = self.require(&target)?;
-            let Some(ref proj_rel) = spec.project_skills_dir else {
-                // Global-only custom tool: skip project-scope write cleanly
-                continue;
-            };
-            if spec.supports_shared_agents_dir {
-                shared_capable.push((target, spec));
-            } else {
-                let dir = join_posix(project_root, proj_rel);
-                if !native_by_dir.contains_key(&dir) {
-                    native_order.push(dir.clone());
-                }
-                native_by_dir
-                    .entry(dir)
-                    .or_insert_with(|| (proj_rel.clone(), Vec::new()))
-                    .1
-                    .push(target);
-            }
-        }
-
-        let mut out = Vec::new();
-        for dir in native_order {
-            if let Some((rel, owner_tools)) = native_by_dir.remove(&dir) {
-                let primary_tool = owner_tools[0].clone();
-                let is_shared = owner_tools.len() > 1 || is_shared_agents_dir_path(&dir);
-                let affected_tools = if is_shared_agents_dir_path(&dir) {
-                    self.project_shared_agents_consumers()
-                } else {
-                    owner_tools.clone()
-                };
-                out.push(ResolvedTargetDir {
-                    primary_tool,
-                    owner_tools,
-                    skills_dir: dir,
-                    rel_skills_dir: Some(rel),
-                    is_shared,
-                    affected_tools,
-                });
-            }
-        }
-
-        if shared_capable.len() == 1 {
-            let (only, spec) = shared_capable.into_iter().next().unwrap();
-            let proj_rel = spec
-                .project_skills_dir
-                .as_deref()
-                .unwrap_or(".agents/skills");
-            if proj_rel == ".agents/skills" {
-                out.push(ResolvedTargetDir {
-                    primary_tool: only.clone(),
-                    owner_tools: vec![only],
-                    skills_dir: shared_agents_skills_dir(project_root),
-                    rel_skills_dir: Some(".agents/skills".to_string()),
-                    is_shared: true,
-                    affected_tools: self.project_shared_agents_consumers(),
-                });
-            } else {
-                out.push(ResolvedTargetDir {
-                    primary_tool: only.clone(),
-                    owner_tools: vec![only.clone()],
-                    skills_dir: join_posix(project_root, proj_rel),
-                    rel_skills_dir: Some(proj_rel.to_string()),
-                    is_shared: false,
-                    affected_tools: vec![only],
-                });
-            }
-        } else if shared_capable.len() >= 2 {
-            let owner_tools: Vec<ToolTarget> =
-                shared_capable.into_iter().map(|(t, _)| t).collect();
-            out.push(ResolvedTargetDir {
-                primary_tool: owner_tools[0].clone(),
-                owner_tools,
-                skills_dir: shared_agents_skills_dir(project_root),
-                rel_skills_dir: Some(".agents/skills".to_string()),
-                is_shared: true,
-                affected_tools: self.project_shared_agents_consumers(),
-            });
-        }
-
         Ok(out)
     }
 

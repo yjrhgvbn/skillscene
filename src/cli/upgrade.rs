@@ -871,8 +871,6 @@ pub fn execute_upgrade(
         &ctx.paths.home().to_string_lossy(),
         "--user-home",
         &ctx.user_home.to_string_lossy(),
-        "--project",
-        &ctx.project_root.to_string_lossy(),
     ]);
     if ctx.no_sync {
         cmd.arg("--no-sync");
@@ -921,7 +919,7 @@ pub fn execute_upgrade(
     }
 
     if should_install_meta {
-        next_actions.push("skillscene compile --scope global".to_string());
+        next_actions.push("skillscene compile".to_string());
     }
 
     let report = UpgradeReport {
@@ -1082,14 +1080,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let ss_home = tmp.path().join("ss-home");
         let user_home = tmp.path().join("user-home");
-        let project_root = tmp.path().join("project");
         fs::create_dir_all(&user_home).unwrap();
-        fs::create_dir_all(&project_root).unwrap();
 
         let ctx = CliContext {
             paths: crate::store::SkillScenePaths::from_home(&ss_home),
             user_home,
-            project_root,
             json: true,
             no_sync: false,
         };
@@ -1279,7 +1274,7 @@ printf '%s\n' "$ARGS" > "$HOME_DIR/bin/.upgrade-invoked-args"
         assert!(invoked.contains("--with-meta-skill"));
         assert!(invoked.contains("--overwrite"));
         assert!(invoked.contains("--promote-meta-skill"));
-        assert!(upg_next.iter().any(|a| a == "skillscene compile --scope global"));
+        assert!(upg_next.iter().any(|a| a == "skillscene compile"));
 
         stop.store(true, AtomicOrdering::SeqCst);
         let _ = handle.join();
@@ -1318,6 +1313,39 @@ printf '%s\n' "$ARGS" > "$HOME_DIR/bin/.upgrade-invoked-args"
 
         assert!(Cli::try_parse_from(["skillscene", "lib", "trust", "my-skill"]).is_err());
         assert!(Cli::try_parse_from(["skillscene", "lib", "untrust", "my-skill"]).is_err());
+
+        // Regression guard: `v0.3.x` `skillscene upgrade` invokes the newly downloaded binary
+        // with `--project <cwd> bridge install ...`; `--project` must be accepted as a hidden no-op.
+        let legacy_upgrade_call = Cli::try_parse_from([
+            "skillscene",
+            "--home",
+            "/tmp/ss",
+            "--user-home",
+            "/tmp/user",
+            "--project",
+            "/tmp/legacy-project",
+            "bridge",
+            "install",
+            "--with-meta-skill",
+            "--overwrite",
+            "--promote-meta-skill",
+        ])
+        .expect("v0.3.x upgrade handoff passing --project must succeed");
+        assert!(matches!(
+            legacy_upgrade_call.command,
+            Some(Commands::Bridge { .. })
+        ));
+        let help_text = <Cli as clap::CommandFactory>::command()
+            .render_help()
+            .to_string();
+        assert!(
+            !help_text.contains("--project"),
+            "Deprecated --project compatibility flag must remain hidden from --help"
+        );
+        assert!(
+            Cli::try_parse_from(["skillscene", "compile", "--scope", "global"]).is_err(),
+            "Removed --scope flag must not be accepted on compile"
+        );
     }
 
     #[test]

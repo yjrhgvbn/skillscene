@@ -47,12 +47,7 @@ pub fn shared_agents_skills_dir(root: &Path) -> PathBuf {
     root.join(".agents").join("skills")
 }
 
-/// Returns all built-in tools that scan `<project>/.agents/skills`.
-pub fn project_shared_agents_consumers() -> Vec<ToolTarget> {
-    ToolRegistry::builtins().project_shared_agents_consumers()
-}
-
-/// Returns all built-in tools that scan `~/.agents/skills` globally.
+/// Returns all built-in tools that read `~/.agents/skills` globally.
 pub fn global_shared_agents_consumers() -> Vec<ToolTarget> {
     ToolRegistry::builtins().global_shared_agents_consumers()
 }
@@ -81,9 +76,6 @@ pub struct ResolvedTargetDir {
     pub primary_tool: ToolTarget,
     pub owner_tools: Vec<ToolTarget>,
     pub skills_dir: PathBuf,
-    /// POSIX relative path inside `project_root` (present for project scope, `None` for global).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_skills_dir: Option<String>,
     /// True when this target directory is a cross-tool shared directory (e.g. `.agents/skills`).
     pub is_shared: bool,
     /// All known host tools affected by writes/deletes in this directory.
@@ -104,15 +96,6 @@ pub fn resolve_global_write_targets(
     targets: &[ToolTarget],
 ) -> Result<Vec<ResolvedTargetDir>> {
     ToolRegistry::builtins().resolve_global_write_targets(user_home, targets)
-}
-
-/// Resolves project-level write destinations with multi-tool `.agents/skills/` deduplication
-/// using the built-in registry.
-pub fn resolve_project_write_targets(
-    project_root: &Path,
-    targets: &[ToolTarget],
-) -> Result<Vec<ResolvedTargetDir>> {
-    ToolRegistry::builtins().resolve_project_write_targets(project_root, targets)
 }
 
 /// Checks whether a directory path represents a cross-tool shared `.agents/skills` directory.
@@ -150,16 +133,11 @@ pub fn check_shared_dir_impact(
         return Ok(None);
     }
 
-    let mut affected: BTreeSet<String> = match scope {
-        DeployScope::Project => project_shared_agents_consumers()
-            .into_iter()
-            .map(|t| t.as_str().to_string())
-            .collect(),
-        DeployScope::Global => global_shared_agents_consumers()
-            .into_iter()
-            .map(|t| t.as_str().to_string())
-            .collect(),
-    };
+    let mut affected: BTreeSet<String> = global_shared_agents_consumers()
+        .into_iter()
+        .map(|t| t.as_str().to_string())
+        .collect();
+    let _ = scope;
     for owner in &existing_owners {
         affected.insert(owner.clone());
     }
@@ -278,52 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn project_targets_deduplicate_shared_agents_skills_dir() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path();
-
-        // All Top 5 tools -> 2 physical directories: .claude/skills + 1 deduplicated .agents/skills
-        let resolved = resolve_project_write_targets(repo, &ToolTarget::all()).unwrap();
-        assert_eq!(resolved.len(), 2);
-
-        let claude = resolved
-            .iter()
-            .find(|r| r.primary_tool == ToolTarget::claude_code())
-            .unwrap();
-        assert_eq!(claude.skills_dir, repo.join(".claude/skills"));
-        assert!(!claude.is_shared);
-
-        let shared = resolved
-            .iter()
-            .find(|r| r.skills_dir == repo.join(".agents/skills"))
-            .unwrap();
-        assert!(shared.is_shared);
-        assert_eq!(
-            shared.owner_tools,
-            vec![
-                ToolTarget::codex(),
-                ToolTarget::antigravity(),
-                ToolTarget::grok_build(),
-                ToolTarget::gemini_cli()
-            ]
-        );
-
-        // Single Grok Build -> native .cursor/skills (not shared)
-        let grok_only =
-            resolve_project_write_targets(repo, &[ToolTarget::grok_build()]).unwrap();
-        assert_eq!(grok_only.len(), 1);
-        assert_eq!(grok_only[0].skills_dir, repo.join(".cursor/skills"));
-        assert!(!grok_only[0].is_shared);
-
-        // Single Gemini CLI -> native .gemini/skills (not shared)
-        let gemini_only =
-            resolve_project_write_targets(repo, &[ToolTarget::gemini_cli()]).unwrap();
-        assert_eq!(gemini_only.len(), 1);
-        assert_eq!(gemini_only[0].skills_dir, repo.join(".gemini/skills"));
-        assert!(!gemini_only[0].is_shared);
-    }
-
-    #[test]
     fn shared_dir_impact_gate_and_refcount_protection() {
         let tmp = TempDir::new().unwrap();
         let db = StateDb::open_in_memory().unwrap();
@@ -332,7 +264,7 @@ mod tests {
         // Enforced without shared=true -> E_SHARED_DIR_IMPACT with affected_tools payload
         let err = check_shared_dir_impact(
             &shared_dir,
-            DeployScope::Project,
+            DeployScope::Global,
             Some("scene-frontend"),
             &db,
             true,
@@ -347,7 +279,7 @@ mod tests {
         // With shared=true -> allowed and returns impact descriptor
         let impact = check_shared_dir_impact(
             &shared_dir,
-            DeployScope::Project,
+            DeployScope::Global,
             Some("scene-frontend"),
             &db,
             true,
@@ -365,8 +297,8 @@ mod tests {
             &shared_dir,
             "scene-frontend",
             &[ToolTarget::codex(), ToolTarget::antigravity()],
-            DeployScope::Project,
-            "/repo",
+            DeployScope::Global,
+            "",
         )
         .unwrap();
 
@@ -375,8 +307,8 @@ mod tests {
             &shared_dir,
             "scene-frontend",
             &[ToolTarget::codex()],
-            DeployScope::Project,
-            "/repo",
+            DeployScope::Global,
+            "",
         )
         .unwrap();
         assert_eq!(rem1, 1);
@@ -386,8 +318,8 @@ mod tests {
             &shared_dir,
             "scene-frontend",
             &[ToolTarget::antigravity()],
-            DeployScope::Project,
-            "/repo",
+            DeployScope::Global,
+            "",
         )
         .unwrap();
         assert_eq!(rem2, 0);

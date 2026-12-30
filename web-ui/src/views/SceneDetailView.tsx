@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  SlidersHorizontal,
   Terminal,
   Trash2,
   X,
@@ -22,6 +23,7 @@ import {
 } from 'lucide-react';
 import type {
   Layer1Scene,
+  Layer1SceneMember,
   LibrarySkill,
   SceneMemberPlacementMode,
   ScenePreviewData,
@@ -41,7 +43,6 @@ import { DeleteSceneModal } from '../components/DeleteSceneModal';
 interface SceneDetailViewProps {
   scene: Layer1Scene;
   library: LibrarySkill[];
-  autoSync: boolean;
   globalForceSceneSubdir?: boolean;
   onBack: () => void;
   onMutated: () => Promise<void>;
@@ -59,7 +60,6 @@ interface SceneDetailViewProps {
 export function SceneDetailView({
   scene,
   library,
-  autoSync,
   globalForceSceneSubdir = false,
   onBack,
   onMutated,
@@ -88,6 +88,13 @@ export function SceneDetailView({
 
   // Delete Scene modal
   const [deleteOpen, setDeleteOpen] = useState(false);
+
+  // Member Trigger & Scene Note modal
+  const [editingMember, setEditingMember] = useState<Layer1SceneMember | null>(null);
+  const [memberUseWhenDraft, setMemberUseWhenDraft] = useState('');
+  const [memberNoteDraft, setMemberNoteDraft] = useState('');
+  const [memberRoleDraft, setMemberRoleDraft] = useState('');
+  const [savingMemberRules, setSavingMemberRules] = useState(false);
 
   // Busy states
   const [busySceneToggle, setBusySceneToggle] = useState(false);
@@ -125,7 +132,7 @@ export function SceneDetailView({
     setLoadingPreview(true);
     try {
       const res = await apiRequest<ScenePreviewData>(
-        `/api/scenes/${encodeURIComponent(scene.scene_id)}/preview?scope=global`,
+        `/api/scenes/${encodeURIComponent(scene.scene_id)}/preview`,
       );
       setPreview(res.data ?? null);
     } catch (err) {
@@ -141,13 +148,12 @@ export function SceneDetailView({
       await apiRequest(`/api/scenes/${encodeURIComponent(scene.scene_id)}`, {
         method: 'PUT',
         body: {
-          scope: 'global',
           description: descDraft.trim(),
           not_for: notForDraft.trim() || undefined,
           clear_not_for: notForDraft.trim().length === 0,
         },
       });
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -171,8 +177,7 @@ export function SceneDetailView({
           method: 'PUT',
           body: {
             force_subdir: next,
-            scope: 'global',
-            auto_sync: autoSync,
+            auto_sync: true,
           },
         },
       );
@@ -203,8 +208,7 @@ export function SceneDetailView({
           method: 'PUT',
           body: {
             mode,
-            scope: 'global',
-            auto_sync: autoSync,
+            auto_sync: true,
           },
         },
       );
@@ -230,10 +234,10 @@ export function SceneDetailView({
   async function handleRemoveMember(skillId: string) {
     try {
       await apiRequest(
-        `/api/scenes/${encodeURIComponent(scene.scene_id)}/skills/${encodeURIComponent(skillId)}?scope=global`,
+        `/api/scenes/${encodeURIComponent(scene.scene_id)}/skills/${encodeURIComponent(skillId)}`,
         { method: 'DELETE' },
       );
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -242,6 +246,51 @@ export function SceneDetailView({
       await onMutated();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  function openMemberRules(member: Layer1SceneMember) {
+    setEditingMember(member);
+    setMemberUseWhenDraft(member.use_when || '');
+    setMemberNoteDraft(member.note || '');
+    setMemberRoleDraft(member.role || '');
+  }
+
+  async function handleSaveMemberRules() {
+    if (!editingMember) return;
+    setSavingMemberRules(true);
+    try {
+      const useWhen = memberUseWhenDraft.trim();
+      const note = memberNoteDraft.trim();
+      const role = memberRoleDraft.trim();
+      const res = await apiRequest<SyncResultFields>(
+        `/api/scenes/${encodeURIComponent(scene.scene_id)}/skills/${encodeURIComponent(editingMember.id)}`,
+        {
+          method: 'PUT',
+          body: {
+            use_when: useWhen || undefined,
+            clear_use_when: useWhen.length === 0,
+            note: note || undefined,
+            clear_note: note.length === 0,
+            role: role || undefined,
+            clear_role: role.length === 0,
+            auto_sync: true,
+          },
+        },
+      );
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(t('sceneMemberRulesSavedToast'), 'success');
+      }
+      setEditingMember(null);
+      await onMutated();
+      if (advancedOpen) loadPreview();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSavingMemberRules(false);
     }
   }
 
@@ -255,11 +304,14 @@ export function SceneDetailView({
           `/api/scenes/${encodeURIComponent(scene.scene_id)}/skills`,
           {
             method: 'POST',
-            body: { skill_id: skillId, scope: 'global', mount: 'auto' },
+            body: {
+              skill_id: skillId,
+              mount: 'auto',
+            },
           },
         );
       }
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -564,6 +616,29 @@ export function SceneDetailView({
                     <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-ink-muted">
                       {m.description || t('skillsNoDesc')}
                     </p>
+
+                    {(m.use_when || m.note || m.role) && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openMemberRules(m);
+                        }}
+                        title={[
+                          m.role ? `[${m.role}]` : '',
+                          m.use_when || '',
+                          m.note || '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        className="mt-2 flex w-full items-center gap-1.5 rounded-lg bg-accent-soft/50 px-2 py-1 text-left text-[11px] text-accent transition-colors hover:bg-accent-soft"
+                      >
+                        <SlidersHorizontal className="h-3 w-3 shrink-0" />
+                        <span className="min-w-0 flex-1 truncate">
+                          {m.use_when || m.note || m.role}
+                        </span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Card Footer: Status Tag + Quick Buttons */}
@@ -712,6 +787,20 @@ export function SceneDetailView({
                             />
                           </button>
                         ))}
+
+                      <button
+                        type="button"
+                        onClick={() => openMemberRules(m)}
+                        className={`pressable rounded-lg p-1.5 transition-colors ${
+                          m.use_when || m.note || m.role
+                            ? 'bg-accent-soft/60 text-accent hover:bg-accent-soft'
+                            : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
+                        }`}
+                        title={t('sceneMemberRulesBtn')}
+                        aria-label={t('sceneMemberRulesBtn')}
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      </button>
 
                       <button
                         type="button"
@@ -930,10 +1019,143 @@ export function SceneDetailView({
         </Dialog.Portal>
       </Dialog.Root>
 
+      {/* Member Trigger & Scene Override Note Modal */}
+      <Dialog.Root
+        open={editingMember !== null}
+        onOpenChange={(open) => {
+          if (!open && !savingMemberRules) setEditingMember(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop className="base-modal-backdrop fixed inset-0 z-40 bg-black/35 backdrop-blur-[2px]" />
+          <Dialog.Popup className="base-modal-popup overscroll-contain fixed top-1/2 left-1/2 z-50 flex max-h-[85vh] w-[min(560px,92vw)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-2xl border border-border bg-surface shadow-2xl outline-none">
+            <div className="flex items-start justify-between gap-3 border-b border-border px-6 py-4">
+              <div className="min-w-0">
+                <Dialog.Title className="truncate text-base font-semibold text-ink">
+                  {t('sceneMemberRulesTitle', {
+                    skill: editingMember?.name || editingMember?.id || '',
+                  })}
+                </Dialog.Title>
+                <p className="mt-0.5 text-xs text-ink-muted">
+                  {t('sceneMemberRulesSubtitle', { scene: scene.scene_id })}
+                </p>
+              </div>
+              <Dialog.Close
+                aria-label={t('close')}
+                className="rounded-lg p-1 text-ink-muted hover:bg-surface-subtle hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </Dialog.Close>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSaveMemberRules();
+              }}
+              className="flex min-h-0 flex-1 flex-col"
+            >
+              <div className="space-y-4 overflow-y-auto px-6 py-5">
+                <div>
+                  <label
+                    htmlFor="scene-member-use-when"
+                    className="mb-1.5 block text-xs font-semibold text-ink-secondary"
+                  >
+                    {t('sceneMemberUseWhenLabel')}
+                  </label>
+                  <textarea
+                    id="scene-member-use-when"
+                    rows={2}
+                    autoFocus
+                    value={memberUseWhenDraft}
+                    onChange={(e) => setMemberUseWhenDraft(e.target.value)}
+                    placeholder={t('sceneMemberUseWhenPlaceholder')}
+                    className="w-full resize-none rounded-xl border border-border bg-surface px-3.5 py-2 text-xs leading-relaxed text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="scene-member-note"
+                    className="mb-1.5 block text-xs font-semibold text-ink-secondary"
+                  >
+                    {t('sceneMemberNoteLabel')}
+                  </label>
+                  <textarea
+                    id="scene-member-note"
+                    rows={2}
+                    value={memberNoteDraft}
+                    onChange={(e) => setMemberNoteDraft(e.target.value)}
+                    placeholder={t('sceneMemberNotePlaceholder')}
+                    className="w-full resize-none rounded-xl border border-border bg-surface px-3.5 py-2 text-xs leading-relaxed text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="scene-member-role"
+                    className="mb-1.5 block text-xs font-semibold text-ink-secondary"
+                  >
+                    {t('sceneMemberRoleLabel')}
+                  </label>
+                  <input
+                    id="scene-member-role"
+                    type="text"
+                    value={memberRoleDraft}
+                    onChange={(e) => setMemberRoleDraft(e.target.value)}
+                    placeholder={t('sceneMemberRolePlaceholder')}
+                    className="w-full rounded-xl border border-border bg-surface px-3.5 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-border px-6 py-3.5">
+                <button
+                  type="button"
+                  disabled={
+                    savingMemberRules ||
+                    (!memberUseWhenDraft && !memberNoteDraft && !memberRoleDraft)
+                  }
+                  onClick={() => {
+                    setMemberUseWhenDraft('');
+                    setMemberNoteDraft('');
+                    setMemberRoleDraft('');
+                  }}
+                  className="rounded-xl px-3 py-2 text-xs font-medium text-ink-muted hover:bg-surface-subtle hover:text-ink disabled:opacity-40"
+                >
+                  {t('sceneMemberRulesClearBtn')}
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingMemberRules}
+                    onClick={() => setEditingMember(null)}
+                    className="rounded-xl border border-border px-4 py-2 text-xs font-medium text-ink-secondary hover:bg-surface-subtle disabled:opacity-50"
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingMemberRules}
+                    className="pressable inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                  >
+                    {savingMemberRules ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Save className="h-3.5 w-3.5" />
+                    )}
+                    {t('saveAndSync')}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+
       {/* Delete Scene Modal */}
       <DeleteSceneModal
         sceneId={deleteOpen ? scene.scene_id : null}
-        autoSync={autoSync}
         onClose={() => setDeleteOpen(false)}
         onDeleted={async () => {
           onBack();

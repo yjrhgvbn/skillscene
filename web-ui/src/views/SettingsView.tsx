@@ -1,26 +1,21 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import {
   ArrowUpCircle,
   BarChart3,
-  Check,
   ChevronDown,
   ChevronRight,
   Clock,
   ExternalLink,
-  FolderGit2,
   FolderInput,
   Globe,
   History,
-  Layers,
   Loader2,
-  Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Sparkles,
-  Trash2,
   Wrench,
   X,
   Zap,
@@ -31,11 +26,9 @@ import type {
   CliUpdateStatus,
   HostBudgetSummary,
   LangCode,
-  ProjectSubdirsInfo,
   ScheduleStatus,
   SnapshotSummary,
-  SubdirMode,
-  SubdirPlacementRule,
+  UpdateMode,
 } from '../types/api';
 import {
   apiRequest,
@@ -76,6 +69,10 @@ export function SettingsView({
 }: SettingsViewProps) {
   const { t, lang } = useI18n();
   const { notify } = useToast();
+  const updateModeGroupName = useId();
+  const updateModeDescId = useId();
+  const mirrorInputId = useId();
+  const mirrorDescId = useId();
 
   // AI Tools dialogs
   const [allToolsOpen, setAllToolsOpen] = useState(false);
@@ -84,16 +81,10 @@ export function SettingsView({
   const [ctKey, setCtKey] = useState('');
   const [ctName, setCtName] = useState('');
   const [ctGlobal, setCtGlobal] = useState('');
-  const [ctProject, setCtProject] = useState('');
   const [savingTargets, setSavingTargets] = useState(false);
 
-  // Subdirectory placement (Req 10)
+  // Scene internal subdir policy
   const [savingSceneSubdir, setSavingSceneSubdir] = useState(false);
-  const [subdirsInfo, setSubdirsInfo] = useState<ProjectSubdirsInfo | null>(null);
-  const [subdirMode, setSubdirMode] = useState<SubdirMode>(data.subdirs.subdir_mode);
-  const [rules, setRules] = useState<SubdirPlacementRule[]>(data.subdirs.rules);
-  const [savingSubdirs, setSavingSubdirs] = useState(false);
-  const [newRulePath, setNewRulePath] = useState('');
 
   // Multi-language management skill (Req 5)
   const [metaLangDraft, setMetaLangDraft] = useState<LangCode>(
@@ -122,34 +113,20 @@ export function SettingsView({
 
   // Keep local state in sync when bootstrap reloads
   useEffect(() => {
-    setSubdirMode(data.subdirs.subdir_mode);
-    setRules(data.subdirs.rules);
     setMetaLangDraft(data.settings.meta_skill_lang);
     setMirrorDraft(data.settings.github_mirror ?? '');
     if (data.schedule !== undefined) {
       setSchedule(data.schedule ?? null);
     }
   }, [
-    data.subdirs.subdir_mode,
-    data.subdirs.rules,
     data.settings.meta_skill_lang,
     data.settings.github_mirror,
     data.schedule,
   ]);
 
-  // Fetch detected subdirs + recent snapshots lazily on Settings mount
+  // Fetch recent snapshots lazily on Settings mount
   useEffect(() => {
     let cancelled = false;
-    apiRequest<ProjectSubdirsInfo>('/api/project/subdirs')
-      .then((res) => {
-        if (!cancelled && res.data) {
-          setSubdirsInfo(res.data);
-          setSubdirMode(res.data.subdir_mode);
-          setRules(res.data.rules);
-        }
-      })
-      .catch(() => {});
-
     apiRequest<{ snapshots: SnapshotSummary[] }>('/api/snapshots?limit=25')
       .then((res) => {
         if (!cancelled && res.data) {
@@ -231,9 +208,9 @@ export function SettingsView({
       else next.delete(key);
       await apiRequest('/api/tools/targets', {
         method: 'PUT',
-        body: { scope: 'global', targets: Array.from(next) },
+        body: { targets: Array.from(next) },
       });
-      const syncError = await triggerAutoSync(data.settings.auto_sync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -257,34 +234,17 @@ export function SettingsView({
           key: ctKey.trim(),
           display_name: ctName.trim(),
           global_skills_dir: ctGlobal.trim(),
-          project_skills_dir: ctProject.trim() || undefined,
         },
       });
       setCustomToolOpen(false);
       setCtKey('');
       setCtName('');
       setCtGlobal('');
-      setCtProject('');
       await onMutated();
       notify(t('settingsToolsUpdatedToast'), 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     }
-  }
-
-  function addSubdirRule(pathValue?: string) {
-    const clean = (pathValue ?? newRulePath).trim().replace(/^\/+|\/+$/g, '');
-    if (!clean) return;
-    if (rules.some((r) => r.path === clean)) {
-      setNewRulePath('');
-      return;
-    }
-    setSubdirMode('force');
-    setRules((prev) => [
-      ...prev,
-      { path: clean, mode: 'force', skills: [], scenes: [] },
-    ]);
-    setNewRulePath('');
   }
 
   async function handleToggleGlobalForceSceneSubdir(next: boolean) {
@@ -294,7 +254,7 @@ export function SettingsView({
         method: 'PUT',
         body: {
           force_scene_subdir: next,
-          auto_sync: data.settings.auto_sync,
+          auto_sync: true,
         },
       });
       const syncError = getSyncError(res);
@@ -311,43 +271,12 @@ export function SettingsView({
     }
   }
 
-  async function handleSaveSubdirs() {
-    setSavingSubdirs(true);
-    try {
-      const res = await apiRequest<{ subdirs: ProjectSubdirsInfo } & SyncResultFields>(
-        '/api/project/subdirs',
-        {
-          method: 'PUT',
-          body: {
-            subdir_mode: subdirMode,
-            rules,
-            auto_sync: data.settings.auto_sync,
-          },
-        },
-      );
-      if (res.data?.subdirs) {
-        setSubdirsInfo(res.data.subdirs);
-      }
-      const syncError = getSyncError(res);
-      if (syncError) {
-        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
-      } else {
-        notify(t('settingsSubdirSavedToast'), 'success');
-      }
-      await onMutated();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setSavingSubdirs(false);
-    }
-  }
-
   async function handleSyncMetaLanguage() {
     setSyncingMetaLang(true);
     try {
       const res = await apiRequest<SyncResultFields>('/api/meta-skill/sync-language', {
         method: 'POST',
-        body: { lang: metaLangDraft, auto_sync: data.settings.auto_sync },
+        body: { lang: metaLangDraft, auto_sync: true },
       });
       const label =
         data.supported_langs.find((l) => l.code === metaLangDraft)?.label ||
@@ -413,6 +342,26 @@ export function SettingsView({
     }
   }
 
+  async function handleChangeUpdateMode(nextMode: UpdateMode) {
+    try {
+      await onUpdateSettings({ update_mode: nextMode });
+      if (nextMode !== 'auto' && schedule?.enabled) {
+        const res = await apiRequest<ScheduleStatus>('/api/schedule', {
+          method: 'PUT',
+          body: {
+            enabled: false,
+            interval_hours: data.settings.update_interval_hours || 24,
+            allow_removals: schedule.allow_removals,
+          },
+        });
+        if (res.data) setSchedule(res.data);
+        notify(t('settingsScheduleDisabledToast'), 'info');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
   async function handleChangeInterval(hours: number) {
     try {
       await onUpdateSettings({ update_interval_hours: hours });
@@ -445,6 +394,7 @@ export function SettingsView({
         },
       });
       if (res.data) setSchedule(res.data);
+      await onMutated();
       notify(
         enabled
           ? t('settingsScheduleEnabledToast', { n: hours })
@@ -596,14 +546,19 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* SECTION 2: AUTO-SYNC & UPDATES (Req 2 & 12) */}
+      {/* SECTION 2: UPDATES & SYNC */}
       <section className="rounded-2xl border border-border bg-surface p-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <RefreshCw className="h-4 w-4 text-accent" />
-            <h2 className="text-base font-semibold text-ink">
-              {t('settingsAutoTitle')}
-            </h2>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <RefreshCw className="h-4 w-4 text-accent" />
+              <h2 className="text-base font-semibold text-ink">
+                {t('settingsAutoTitle')}
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-ink-muted">
+              {t('settingsAutoSubtitle')}
+            </p>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -630,144 +585,186 @@ export function SettingsView({
         </div>
 
         <div className="mt-4 divide-y divide-border">
-          <div className="flex items-center justify-between gap-4 py-3.5">
-            <div>
-              <div className="text-sm font-medium text-ink">
-                {t('settingsAutoSyncLabel')}
+          <fieldset className="py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <legend className="text-sm font-medium text-ink">
+                  {t('settingsUpdateModeLabel')}
+                </legend>
+                <p id={updateModeDescId} className="mt-0.5 text-xs text-ink-muted">
+                  {data.settings.update_mode === 'manual'
+                    ? t('settingsUpdateModeManualDesc')
+                    : data.settings.update_mode === 'auto'
+                      ? t('settingsUpdateModeAutoDesc')
+                      : t('settingsUpdateModeNotifyDesc')}{' '}
+                  ·{' '}
+                  {data.updates_summary.last_checked_at
+                    ? t('settingsLastCheck', {
+                        time: formatShortDate(data.updates_summary.last_checked_at, lang),
+                      })
+                    : t('settingsNeverChecked')}
+                </p>
               </div>
-              <p className="text-xs text-ink-muted">{t('settingsAutoSyncDesc')}</p>
-            </div>
-            <ToggleSwitch
-              checked={data.settings.auto_sync}
-              onCheckedChange={(v) => onUpdateSettings({ auto_sync: v })}
-              ariaLabel={t('settingsAutoSyncLabel')}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-4 py-3.5">
-            <div>
-              <div className="text-sm font-medium text-ink">
-                {t('settingsAutoCheckLabel')}
-              </div>
-              <p className="text-xs text-ink-muted">
-                {t('settingsAutoCheckDesc')} ·{' '}
-                {data.updates_summary.last_checked_at
-                  ? t('settingsLastCheck', {
-                      time: formatShortDate(data.updates_summary.last_checked_at, lang),
-                    })
-                  : t('settingsNeverChecked')}
-              </p>
-            </div>
-            <ToggleSwitch
-              checked={data.settings.auto_check_updates}
-              onCheckedChange={(v) => onUpdateSettings({ auto_check_updates: v })}
-              ariaLabel={t('settingsAutoCheckLabel')}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-4 py-3.5">
-            <div>
-              <div className="text-sm font-medium text-ink">
-                {t('settingsAutoUpdateLabel')}
-              </div>
-              <p className="text-xs text-ink-muted">{t('settingsAutoUpdateDesc')}</p>
-            </div>
-            <ToggleSwitch
-              checked={data.settings.auto_update}
-              onCheckedChange={(v) => onUpdateSettings({ auto_update: v })}
-              ariaLabel={t('settingsAutoUpdateLabel')}
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
-            <div>
-              <div className="flex items-center gap-1.5 text-sm font-medium text-ink">
-                <Clock className="h-3.5 w-3.5 text-ink-muted" />
-                <span>{t('settingsUpdateIntervalLabel')}</span>
-              </div>
-              <p className="text-xs text-ink-muted">{t('settingsUpdateIntervalDesc')}</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {UPDATE_INTERVAL_PRESETS.map((hours) => {
-                const active = (data.settings.update_interval_hours || 24) === hours;
-                const label =
-                  hours >= 24 && hours % 24 === 0
-                    ? t('settingsIntervalDays', { n: hours / 24 })
-                    : t('settingsIntervalHours', { n: hours });
-                return (
-                  <button
-                    key={hours}
-                    type="button"
-                    onClick={() => handleChangeInterval(hours)}
-                    className={`pressable rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                      active
-                        ? 'border-accent bg-accent-soft text-accent'
-                        : 'border-border bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {schedule?.supported && (
-            <div className="space-y-2.5 py-3.5">
-              <div className="flex items-center justify-between gap-4">
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-ink">
-                    {t('settingsScheduleLabel')}
-                  </div>
-                  <p className="text-xs text-ink-muted">
-                    {t('settingsScheduleDesc', { backend: schedule.backend })}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={runningScheduleNow}
-                    onClick={handleRunScheduleNow}
-                    className="pressable inline-flex items-center gap-1 rounded-xl border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
-                  >
-                    {runningScheduleNow && <Loader2 className="h-3 w-3 animate-spin" />}
-                    {t('settingsScheduleRunNow')}
-                  </button>
-                  <ToggleSwitch
-                    checked={schedule.enabled}
-                    disabled={savingSchedule}
-                    onCheckedChange={handleToggleSchedule}
-                    ariaLabel={t('settingsScheduleLabel')}
-                  />
-                </div>
-              </div>
-              {schedule.enabled && (
-                <div className="rounded-xl border border-border bg-surface-subtle/50 px-3 py-2 font-mono text-[11px] text-ink-muted">
-                  <div>{t('settingsScheduleLogPath', { path: schedule.log_path })}</div>
-                  {schedule.recent_logs.length > 0 && (
-                    <div className="mt-1 truncate text-ink-secondary">
-                      {schedule.recent_logs[schedule.recent_logs.length - 1]}
+              <div className="inline-flex rounded-xl border border-border bg-surface-subtle/60 p-0.5">
+                {(
+                  [
+                    { value: 'manual', label: t('settingsUpdateModeManual') },
+                    { value: 'notify', label: t('settingsUpdateModeNotify') },
+                    { value: 'auto', label: t('settingsUpdateModeAuto') },
+                  ] as const
+                ).map((opt) => {
+                  const active = data.settings.update_mode === opt.value;
+                  const optId = `${updateModeGroupName}-${opt.value}`;
+                  return (
+                    <div key={opt.value} className="relative">
+                      <input
+                        id={optId}
+                        type="radio"
+                        name={updateModeGroupName}
+                        value={opt.value}
+                        checked={active}
+                        aria-describedby={updateModeDescId}
+                        onChange={() => handleChangeUpdateMode(opt.value)}
+                        className="peer sr-only"
+                      />
+                      <label
+                        htmlFor={optId}
+                        className={`pressable inline-flex min-h-[30px] cursor-pointer items-center rounded-lg px-3 py-1 text-xs font-medium transition-colors peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent ${
+                          active
+                            ? 'bg-accent text-white shadow-xs'
+                            : 'text-ink-secondary hover:text-ink'
+                        }`}
+                      >
+                        {opt.label}
+                      </label>
                     </div>
-                  )}
+                  );
+                })}
+              </div>
+            </div>
+          </fieldset>
+
+          {data.settings.update_mode !== 'manual' && (
+            <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+              <div>
+                <div className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                  <Clock className="h-3.5 w-3.5 text-ink-muted" />
+                  <span>{t('settingsUpdateIntervalLabel')}</span>
                 </div>
-              )}
+                <p className="text-xs text-ink-muted">{t('settingsUpdateIntervalDesc')}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {UPDATE_INTERVAL_PRESETS.map((hours) => {
+                  const active = (data.settings.update_interval_hours || 24) === hours;
+                  const label =
+                    hours >= 24 && hours % 24 === 0
+                      ? t('settingsIntervalDays', { n: hours / 24 })
+                      : t('settingsIntervalHours', { n: hours });
+                  return (
+                    <button
+                      key={hours}
+                      type="button"
+                      onClick={() => handleChangeInterval(hours)}
+                      className={`pressable rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        active
+                          ? 'border-accent bg-accent-soft text-accent'
+                          : 'border-border bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
+          {schedule?.supported &&
+            (data.settings.update_mode === 'auto' || schedule.enabled) && (
+              <div className="space-y-2.5 py-3.5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-ink">
+                      {t('settingsScheduleLabel')}
+                    </div>
+                    <p className="text-xs text-ink-muted">
+                      {t('settingsScheduleDesc', { backend: schedule.backend })}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {schedule.enabled && (
+                      <button
+                        type="button"
+                        disabled={runningScheduleNow}
+                        onClick={handleRunScheduleNow}
+                        className="pressable inline-flex items-center gap-1 rounded-xl border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                      >
+                        {runningScheduleNow && (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        )}
+                        {t('settingsScheduleRunNow')}
+                      </button>
+                    )}
+                    <ToggleSwitch
+                      checked={schedule.enabled}
+                      disabled={savingSchedule}
+                      onCheckedChange={handleToggleSchedule}
+                      ariaLabel={t('settingsScheduleLabel')}
+                    />
+                  </div>
+                </div>
+                {schedule.enabled && (
+                  <div className="rounded-xl border border-border bg-surface-subtle/50 px-3 py-2 font-mono text-[11px] text-ink-muted">
+                    <div>{t('settingsScheduleLogPath', { path: schedule.log_path })}</div>
+                    {schedule.recent_logs.length > 0 && (
+                      <div className="mt-1 truncate text-ink-secondary">
+                        {schedule.recent_logs[schedule.recent_logs.length - 1]}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+        </div>
+      </section>
+
+      {/* SECTION 2.2: NETWORK & ABOUT */}
+      <section className="rounded-2xl border border-border bg-surface p-6">
+        <div className="flex items-center gap-2">
+          <Zap className="h-4 w-4 text-accent" />
+          <h2 className="text-base font-semibold text-ink">
+            {t('settingsNetworkAboutTitle')}
+          </h2>
+        </div>
+
+        <div className="mt-3 divide-y divide-border">
           <div className="space-y-2.5 py-3.5">
             <div>
-              <div className="flex items-center gap-1.5 text-sm font-medium text-ink">
-                <Zap className="h-3.5 w-3.5 text-accent" />
-                <span>{t('settingsMirrorLabel')}</span>
-              </div>
-              <p className="mt-0.5 text-xs text-ink-muted">{t('settingsMirrorDesc')}</p>
+              <label
+                htmlFor={mirrorInputId}
+                className="block text-sm font-medium text-ink"
+              >
+                {t('settingsMirrorLabel')}
+              </label>
+              <p id={mirrorDescId} className="mt-0.5 text-xs text-ink-muted">
+                {t('settingsMirrorDesc')}
+              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <input
+                id={mirrorInputId}
                 type="text"
                 value={mirrorDraft}
                 onChange={(e) => setMirrorDraft(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleSaveMirror()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    handleSaveMirror();
+                  }
+                }}
+                aria-describedby={mirrorDescId}
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 placeholder={t('settingsMirrorPlaceholder')}
                 className="min-w-[260px] flex-1 rounded-xl border border-border bg-surface px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
               />
@@ -876,240 +873,6 @@ export function SettingsView({
             onCheckedChange={handleToggleGlobalForceSceneSubdir}
             ariaLabel={t('settingsSceneSubdirLabel')}
           />
-        </div>
-      </section>
-
-      {/* SECTION 3: SUBDIRECTORY PLACEMENT (Req 10) */}
-      <section className="rounded-2xl border border-border bg-surface p-6">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <FolderGit2 className="h-4 w-4 text-accent" />
-              <h2 className="text-base font-semibold text-ink">
-                {t('settingsSubdirTitle')}
-              </h2>
-            </div>
-            <p className="mt-1 text-xs text-ink-muted">
-              {t('settingsSubdirSubtitle')}
-            </p>
-            <div className="mt-1 font-mono text-[11px] text-ink-muted">
-              {t('settingsSubdirProjectPath', { path: data.project_root })}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={savingSubdirs}
-            onClick={handleSaveSubdirs}
-            className="pressable inline-flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-          >
-            {savingSubdirs ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Save className="h-3.5 w-3.5" />
-            )}
-            {t('saveAndSync')}
-          </button>
-        </div>
-
-        {/* Mode Selector Cards: Auto vs Force */}
-        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {(
-            [
-              ['auto', t('settingsSubdirModeAuto'), t('settingsSubdirModeAutoDesc')],
-              ['force', t('settingsSubdirModeForce'), t('settingsSubdirModeForceDesc')],
-            ] as [SubdirMode, string, string][]
-          ).map(([mode, title, desc]) => {
-            const selected = subdirMode === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setSubdirMode(mode)}
-                className={`rounded-xl border p-4 text-left transition-colors ${
-                  selected
-                    ? 'border-accent bg-accent-soft/50'
-                    : 'border-border bg-surface hover:border-border-strong'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-ink">{title}</span>
-                  <span
-                    className={`flex h-4 w-4 items-center justify-center rounded-full border ${
-                      selected
-                        ? 'border-accent bg-accent text-white'
-                        : 'border-border-strong'
-                    }`}
-                  >
-                    {selected && <Check className="h-2.5 w-2.5 stroke-[3]" />}
-                  </span>
-                </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-ink-muted">
-                  {desc}
-                </p>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Add Subdirectory Rule + Detected Chips */}
-        <div className="mt-4 space-y-3 rounded-xl border border-border bg-surface-subtle/40 p-4">
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              value={newRulePath}
-              onChange={(e) => setNewRulePath(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && addSubdirRule()}
-              placeholder={t('settingsSubdirPathPlaceholder')}
-              className="min-w-[220px] flex-1 rounded-xl border border-border bg-surface px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={!newRulePath.trim()}
-              onClick={() => addSubdirRule()}
-              className="pressable inline-flex items-center gap-1 rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface-subtle disabled:opacity-40"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {t('settingsSubdirAddRule')}
-            </button>
-          </div>
-
-          {subdirsInfo && subdirsInfo.detected_subdirs.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-ink-muted">
-                {t('settingsSubdirDetected')}:
-              </span>
-              {subdirsInfo.detected_subdirs.slice(0, 12).map((d) => (
-                <button
-                  key={d.path}
-                  type="button"
-                  onClick={() => addSubdirRule(d.path)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-ink-secondary hover:border-accent-border hover:bg-accent-soft hover:text-accent"
-                >
-                  <span>{d.path}</span>
-                  {d.hints.length > 0 && (
-                    <span className="text-[10px] opacity-65">
-                      ({d.hints.slice(0, 2).join('/')})
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {rules.length === 0 ? (
-            <p className="py-2 text-xs text-ink-muted">
-              {t('settingsSubdirEmptyRules')}
-            </p>
-          ) : (
-            <div className="space-y-3 pt-1">
-              {rules.map((rule, idx) => (
-                <div
-                  key={rule.path}
-                  className="rounded-xl border border-border bg-surface p-3.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-ink">
-                      {rule.path}/
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRules((prev) => prev.filter((_, i) => i !== idx))
-                      }
-                      className="rounded-lg p-1 text-ink-muted hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/30"
-                      title={t('remove')}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  {/* Bind Scenes */}
-                  {data.layer1.scenes.length > 0 && (
-                    <div className="mt-2.5">
-                      <div className="mb-1.5 text-[11px] font-medium text-ink-muted">
-                        {t('settingsSubdirSelectScenes')}
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {data.layer1.scenes.map((sc) => {
-                          const active = rule.scenes.includes(sc.scene_id);
-                          return (
-                            <button
-                              key={sc.scene_id}
-                              type="button"
-                              onClick={() =>
-                                setRules((prev) =>
-                                  prev.map((r, i) =>
-                                    i === idx
-                                      ? {
-                                          ...r,
-                                          scenes: active
-                                            ? r.scenes.filter((s) => s !== sc.scene_id)
-                                            : [...r.scenes, sc.scene_id],
-                                        }
-                                      : r,
-                                  ),
-                                )
-                              }
-                              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium ${
-                                active
-                                  ? 'border-accent bg-accent-soft text-accent'
-                                  : 'border-border bg-surface-subtle/50 text-ink-secondary'
-                              }`}
-                            >
-                              <Layers className="h-2.5 w-2.5" />
-                              {sc.scene_id}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Bind Individual Skills */}
-                  {data.library.length > 0 && (
-                    <div className="mt-2.5">
-                      <div className="mb-1.5 text-[11px] font-medium text-ink-muted">
-                        {t('settingsSubdirSelectSkills')}
-                      </div>
-                      <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
-                        {data.library.map((sk) => {
-                          const active = rule.skills.includes(sk.id);
-                          return (
-                            <button
-                              key={sk.id}
-                              type="button"
-                              onClick={() =>
-                                setRules((prev) =>
-                                  prev.map((r, i) =>
-                                    i === idx
-                                      ? {
-                                          ...r,
-                                          skills: active
-                                            ? r.skills.filter((s) => s !== sk.id)
-                                            : [...r.skills, sk.id],
-                                        }
-                                      : r,
-                                  ),
-                                )
-                              }
-                              className={`rounded-lg border px-2 py-0.5 text-[11px] ${
-                                active
-                                  ? 'border-accent bg-accent-soft font-medium text-accent'
-                                  : 'border-border bg-surface text-ink-secondary hover:bg-surface-subtle'
-                              }`}
-                            >
-                              {sk.name || sk.id}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       </section>
 
@@ -1458,18 +1221,6 @@ export function SettingsView({
                   value={ctGlobal}
                   onChange={(e) => setCtGlobal(e.target.value)}
                   placeholder="~/.my-agent/skills"
-                  className="w-full rounded-xl border border-border bg-surface px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-ink-secondary">
-                  {t('settingsToolsCustomProjectDir')}
-                </label>
-                <input
-                  type="text"
-                  value={ctProject}
-                  onChange={(e) => setCtProject(e.target.value)}
-                  placeholder=".my-agent/skills"
                   className="w-full rounded-xl border border-border bg-surface px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
                 />
               </div>

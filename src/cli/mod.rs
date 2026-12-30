@@ -9,20 +9,17 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
-use crate::compiler::planner::CompileScope;
 use crate::error::{AppError, ErrorDetail, JsonEnvelope, Result};
 use crate::schema::{
-    AgentsMdMode, GitStrategy, RiskLevel, SceneMountMode, SubdirMode, TierRestriction,
-    ToolCategory, ToolTarget, TriggerMode,
+    RiskLevel, SceneMountMode, TierRestriction, ToolCategory, ToolTarget, TriggerMode,
 };
-use crate::store::{resolve_user_home, SkillScenePaths};
+use crate::store::{resolve_user_home, SkillScenePaths, UpdateMode};
 
 /// Resolved runtime context shared by all CLI subcommands and the embedded Web UI server.
 #[derive(Debug, Clone)]
 pub struct CliContext {
     pub paths: SkillScenePaths,
     pub user_home: PathBuf,
-    pub project_root: PathBuf,
     pub json: bool,
     /// When true, suppresses automatic post-mutation CLI compilation/sync (`--no-sync` / `SKILLSCENE_NO_SYNC=1`).
     pub no_sync: bool,
@@ -89,9 +86,10 @@ pub struct Cli {
     #[arg(long = "user-home", global = true)]
     pub user_home: Option<PathBuf>,
 
-    /// Override project workspace root directory (defaults to current working directory)
-    #[arg(long, global = true)]
-    pub project: Option<PathBuf>,
+    /// Deprecated no-op kept hidden solely so `v0.3.x` `skillscene upgrade` / `__bg-check`
+    /// invocations passing `--project <DIR>` continue succeeding seamlessly across upgrades.
+    #[arg(long = "project", global = true, hide = true, value_name = "DIR")]
+    pub _deprecated_project: Option<PathBuf>,
 
     /// Output strict machine-readable JSON envelope on stdout
     #[arg(long, global = true)]
@@ -115,23 +113,18 @@ pub enum Commands {
         #[command(subcommand)]
         command: LibCommand,
     },
-    /// Declarative scene curation and tier promotion/demotion
+    /// Declarative scene curation and member management
     Scene {
         #[command(subcommand)]
         command: SceneCommand,
     },
-    /// Project-level declaration, dependency sync, diff, and Git strategy
-    Project {
-        #[command(subcommand)]
-        command: ProjectCommand,
-    },
-    /// Deterministically compile Tier 0 + Tier 0-Stub + Tier 1 artifacts to host agent directories
+    /// Deterministically compile standalone skills, stubs, and scenes to host agent directories
     Compile(CompileArgs),
     /// Safely remove managed compiled artifacts respecting ReplacePolicy and shared-dir refcounts
     Clean(CleanArgs),
     /// Search central library via SQLite FTS5/BM25 (+ CJK fallback)
     Find(FindArgs),
-    /// Load a Tier 2 skill's instructions (with SKILL_ROOT) or a verified single resource file
+    /// Load a library skill's instructions (with SKILL_ROOT) or a verified single resource file
     Load(LoadArgs),
     /// Read-only status overview with per-host effective manifests and budget bars
     Status(StatusArgs),
@@ -143,7 +136,7 @@ pub enum Commands {
     Snapshots(SnapshotsArgs),
     /// Restore declarative configs from a snapshot and deterministically recompile
     Undo(UndoArgs),
-    /// Manage fixed-path CLI bridge (~/.skillscene/bin/skillscene) and bundled manage-skillscene Meta-Skill
+    /// Manage fixed-path CLI bridge (~/.skillscene/bin/skillscene) and bundled `skillscene` management skill
     Bridge {
         #[command(subcommand)]
         command: BridgeCommand,
@@ -158,7 +151,7 @@ pub enum Commands {
     /// Check for and install the latest SkillScene CLI release from GitHub Releases
     #[command(alias = "self-update")]
     Upgrade(UpgradeArgs),
-    /// View or update persistent preferences (`auto_sync`, `update_interval_hours`, `github_mirror`, etc.)
+    /// View or update persistent preferences (`update_mode`, `update_interval_hours`, `github_mirror`, `force_scene_subdir`)
     Settings(SettingsArgs),
     /// Configure OS-level periodic background skill & version auto-updates (launchd / systemd / cron / schtasks)
     Schedule {
@@ -207,7 +200,7 @@ pub enum LibCommand {
         #[arg(long)]
         subpath: Option<String>,
         /// Optional Git branch, tag, or commit SHA
-        #[arg(long = "git-ref", alias = "ref")]
+        #[arg(long = "ref", alias = "git-ref")]
         git_ref: Option<String>,
         /// Overwrite existing store entry if ID already exists
         #[arg(long)]
@@ -224,6 +217,50 @@ pub enum LibCommand {
         /// Filter by tier placement restriction
         #[arg(long, value_enum)]
         tier: Option<TierRestrictionArg>,
+        /// Compact output omitting body_preview & full resource_files, enriched with placement and cached update status
+        #[arg(long)]
+        compact: bool,
+        /// Filter by effective placement (direct, scene, unassigned; comma-separated or repeated)
+        #[arg(long, value_enum, value_delimiter = ',')]
+        placement: Vec<PlacementFilterArg>,
+        /// Filter by cached upstream update status (supports `issues` shortcut; comma-separated or repeated)
+        #[arg(long = "update-status", value_enum, value_delimiter = ',')]
+        update_status: Vec<UpdateStatusFilterArg>,
+    },
+    /// Enable a skill as standalone on the Workbench (`direct`) without modifying any scene memberships
+    Pin {
+        /// Canonical skill ID to enable standalone
+        id: String,
+        /// Optional rationale stored on the direct entry (e.g. slash-command, cross-scene-base)
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Disable a skill's standalone Workbench mount (`direct`) while preserving all scene memberships
+    Unpin {
+        /// Canonical skill ID to disable from standalone direct mount
+        id: String,
+    },
+    /// Partially edit an existing skill's name, description, or Markdown body while preserving source history and notes
+    Edit {
+        /// Canonical skill ID to edit
+        id: String,
+        /// Updated display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Updated trigger description
+        #[arg(long = "description", alias = "desc")]
+        description: Option<String>,
+        /// Updated inline Markdown instructions body
+        #[arg(long)]
+        body: Option<String>,
+        /// Read updated Markdown instructions body from a file
+        #[arg(long = "body-file")]
+        body_file: Option<PathBuf>,
+    },
+    /// Convert a remote/missing-upstream skill to local-only (clears upstream update tracking)
+    DetachSource {
+        /// Canonical skill ID to detach from upstream source
+        id: String,
     },
     /// Read, set, or clear a local-only note for a library skill (stored in local SQLite; never edits SKILL.md)
     Note {
@@ -247,7 +284,7 @@ pub enum LibCommand {
     Remove {
         /// Canonical skill ID to remove
         id: String,
-        /// Also remove references from global scenes.yaml and current project .skillscene.yaml (records snapshot)
+        /// Also remove references from global scenes.yaml (records snapshot)
         #[arg(long = "prune-refs")]
         prune_refs: bool,
     },
@@ -272,7 +309,14 @@ pub enum LibCommand {
         overwrite: bool,
     },
     /// Fast parallel check for upstream updates across all installed skills
-    CheckUpdates,
+    CheckUpdates {
+        /// Read cached update statuses directly from SQLite without making network requests
+        #[arg(long)]
+        cached: bool,
+        /// Filter returned skills to only actionable subsets (outdated, missing, error, issues)
+        #[arg(long, value_enum)]
+        only: Option<UpdateOnlyFilterArg>,
+    },
     /// Search public skills on skills.sh marketplace
     Discover {
         /// Search query (omit or leave empty to show popular skills)
@@ -296,19 +340,19 @@ pub enum LibCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum SceneCommand {
-    /// List declared scenes and Tier 0 direct skills
+    /// List declared scenes and standalone direct skills
     List {
-        /// Scope to inspect
-        #[arg(long, value_enum, default_value_t = ScopeArg::All)]
-        scope: ScopeArg,
+        /// Embed compact member lists (resolved mount, role/use_when flags, capabilities) for each scene
+        #[arg(long = "with-skills")]
+        with_skills: bool,
     },
     /// Show detailed metadata, member mount modes, and live compilation preview of a scene
     Show {
         /// Scene ID
         id: String,
-        /// Scope to inspect
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
+        /// Omit rendered_skill_md from JSON preview output
+        #[arg(long = "no-render")]
+        no_render: bool,
     },
     /// Create a new Tier 1 scene declaration
     Create {
@@ -317,17 +361,14 @@ pub enum SceneCommand {
         /// Single-source routing description (put core trigger keywords in first 220 bytes; <= 1024 chars)
         #[arg(long = "description", alias = "desc")]
         description: String,
-        /// Trigger mode controlling capacity guidelines and AGENTS.md participation
+        /// Trigger mode controlling capacity guidelines
         #[arg(long, value_enum, default_value_t = TriggerModeArg::Explicit)]
         mode: TriggerModeArg,
         /// Optional negative routing boundary to prevent false triggers
         #[arg(long = "not-for")]
         not_for: Option<String>,
-        /// Scope where the scene is declared
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
     },
-    /// Edit an existing scene's trigger metadata
+    /// Edit an existing scene's trigger metadata, enabled switch, or scripted-skill subdirectory policy
     Edit {
         /// Scene ID
         id: String,
@@ -343,22 +384,22 @@ pub enum SceneCommand {
         /// Clear existing negative routing boundary
         #[arg(long = "clear-not-for")]
         clear_not_for: bool,
-        /// Scope where the scene is declared
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
+        /// Enable or disable this scene without deleting it (`true` or `false`)
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Override scripted-skill subdirectory bundling policy (`inherit`, `auto`, or `force`)
+        #[arg(long = "force-subdir", value_enum)]
+        force_subdir: Option<ForceSubdirPolicyArg>,
     },
     /// Delete a scene declaration (records a pre-delete undo snapshot)
     Delete {
         /// Scene ID to delete
         id: String,
-        /// Scope to delete from
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
         /// Also delete skills that belong ONLY to this scene (keeps skills shared with other scenes or Layer 1)
         #[arg(long = "with-skills", alias = "delete-exclusive-skills")]
         with_skills: bool,
     },
-    /// Add (or update) a skill inside a Tier 1 scene
+    /// Add (or partially update) a skill inside a Tier 1 scene
     AddSkill {
         /// Target scene ID
         scene_id: String,
@@ -373,12 +414,58 @@ pub enum SceneCommand {
         /// Scene-specific override note
         #[arg(long)]
         note: Option<String>,
-        /// Mounting strategy: auto (policy-driven), inline (guide.md), or stub (silent native copy)
-        #[arg(long, value_enum, default_value_t = SceneMountModeArg::Auto)]
-        mount: SceneMountModeArg,
-        /// Scope to modify
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
+        /// Mounting strategy: auto (policy-driven), inline (guide.md), or stub (silent native copy). Omit when updating an existing member to preserve its current mount.
+        #[arg(long, value_enum)]
+        mount: Option<SceneMountModeArg>,
+    },
+    /// Edit metadata, placement, mount strategy, or enabled state of an existing scene member (fails if not present)
+    EditSkill {
+        /// Target scene ID
+        scene_id: String,
+        /// Existing member skill ID
+        skill_id: String,
+        /// Updated semantic role inside the scene
+        #[arg(long)]
+        role: Option<String>,
+        /// Clear existing role
+        #[arg(long = "clear-role")]
+        clear_role: bool,
+        /// Updated `when to read` routing summary
+        #[arg(long = "use-when")]
+        use_when: Option<String>,
+        /// Clear existing use_when
+        #[arg(long = "clear-use-when")]
+        clear_use_when: bool,
+        /// Updated scene-specific override note
+        #[arg(long)]
+        note: Option<String>,
+        /// Clear existing scene note
+        #[arg(long = "clear-note")]
+        clear_note: bool,
+        /// Updated low-level mounting strategy (`auto`, `inline`, `stub`)
+        #[arg(long, value_enum)]
+        mount: Option<SceneMountModeArg>,
+        /// High-level scripted-skill placement (`auto` = follow scene policy, `force-subdir` = bundle inside scene subdir, `stub` = keep outer native copy)
+        #[arg(long, value_enum)]
+        placement: Option<MemberPlacementArg>,
+        /// Enable or disable this member inside the scene (`true` or `false`)
+        #[arg(long)]
+        enabled: Option<bool>,
+    },
+    /// Move a member skill from one scene to another in a single snapshot (preserving role/use_when/note/mount)
+    MoveSkill {
+        /// Source scene ID
+        from_scene: String,
+        /// Destination scene ID
+        to_scene: String,
+        /// Member skill ID to move
+        skill_id: String,
+        /// Optional updated role in destination scene
+        #[arg(long)]
+        role: Option<String>,
+        /// Optional updated use_when in destination scene
+        #[arg(long = "use-when")]
+        use_when: Option<String>,
     },
     /// Remove a skill from a Tier 1 scene
     RemoveSkill {
@@ -386,11 +473,9 @@ pub enum SceneCommand {
         scene_id: String,
         /// Skill ID to remove
         skill_id: String,
-        /// Scope to modify
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
     },
-    /// Set or update a scene-specific note on a member skill
+    /// Legacy alias: set a scene-specific note on a member skill (prefer `scene edit-skill --note`)
+    #[command(hide = true)]
     SetNote {
         /// Target scene ID
         scene_id: String,
@@ -398,20 +483,14 @@ pub enum SceneCommand {
         skill_id: String,
         /// Override note text
         note: String,
-        /// Scope to modify
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
     },
-    /// Promote a skill to Tier 0 direct mount (or into a Tier 1 scene)
+    /// Promote a skill to standalone Tier 0 direct mount (note: removes from scenes unless `--keep-scenes`; prefer `lib pin` to keep scenes safely)
     Promote {
-        /// Skill ID (or `./local-path` in project scope)
+        /// Skill ID
         skill_id: String,
         /// Target tier (default: tier0)
         #[arg(long, value_enum, default_value_t = PromoteTierArg::Tier0)]
         to: PromoteTierArg,
-        /// Scope to update
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
         /// Optional rationale stored on Tier 0 entry (e.g. slash-command, has-scripts)
         #[arg(long)]
         reason: Option<String>,
@@ -422,147 +501,49 @@ pub enum SceneCommand {
         #[arg(long = "keep-scenes")]
         keep_scenes: bool,
     },
-    /// Demote a skill to Tier 2 library pool (or into a Tier 1 scene)
+    /// Demote a skill to library-only Tier 2 (removes direct AND scenes unless `--direct-only`; prefer `lib unpin` to disable standalone only)
     Demote {
         /// Skill ID to demote
         skill_id: String,
         /// Target tier (default: tier2)
         #[arg(long, value_enum, default_value_t = DemoteTierArg::Tier2)]
         to: DemoteTierArg,
-        /// Scope to update
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
         /// Target scene ID when demoting `--to tier1`
         #[arg(long)]
         scene: Option<String>,
+        /// Only remove from standalone Layer 1 direct mount while preserving scene memberships
+        #[arg(long = "direct-only")]
+        direct_only: bool,
     },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ProjectCommand {
-    /// Initialize `<project>/.skillscene.yaml`
-    Init {
-        /// Project display name (defaults to directory name)
-        #[arg(long)]
-        name: Option<String>,
-        /// Target host tools (comma-separated or repeated)
-        #[arg(long = "targets", value_delimiter = ',')]
-        targets: Vec<String>,
-        /// Project Git boundary strategy
-        #[arg(long = "git-strategy", alias = "strategy", value_enum, default_value_t = GitStrategyArg::LocalExclude)]
-        git_strategy: GitStrategyArg,
-        /// Global scenes to extend (e.g. `global:frontend-craft`, comma-separated or repeated)
-        #[arg(long, value_delimiter = ',')]
-        extends: Vec<String>,
-        /// AGENTS.md managed anchor mode
-        #[arg(long = "agents-md", value_enum, default_value_t = AgentsMdModeArg::Off)]
-        agents_md: AgentsMdModeArg,
-        /// Overwrite existing `.skillscene.yaml`
-        #[arg(long)]
-        force: bool,
-    },
-    /// Sync missing project skills against `.skillscene.yaml` and `skillscene.lock`
-    Sync {
-        /// Preview missing/mismatched skills without installing
-        #[arg(long = "dry-run")]
-        dry_run: bool,
-    },
-    /// Show read-only drift between project declaration, lockfile, central store, and disk
-    Diff,
-    /// Switch project `git_strategy` between `local-exclude` and `repo-committed`
-    SetStrategy {
-        /// New Git strategy
-        #[arg(value_enum)]
-        strategy: GitStrategyArg,
-    },
-    /// Manage project subdirectory skill placement (AI auto-decide vs force subdirectory)
-    Subdir {
-        #[command(subcommand)]
-        command: ProjectSubdirCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ProjectSubdirCommand {
-    /// List detected subdirectories and configured subdirectory placement rules
-    List,
-    /// Set project-level subdirectory mode (`auto` = AI decides, `force` = force subdirectory)
-    SetMode {
-        #[arg(value_enum)]
-        mode: SubdirModeArg,
-    },
-    /// Add or update a subdirectory placement rule binding skills/scenes to `<project>/<path>/`
-    Add {
-        /// Project-relative subdirectory path (e.g. `web-ui` or `packages/app`)
-        path: String,
-        /// Placement mode for this subdirectory
-        #[arg(long, value_enum, default_value_t = SubdirModeArg::Force)]
-        mode: SubdirModeArg,
-        /// Skill IDs to deploy into this subdirectory (comma-separated)
-        #[arg(long, value_delimiter = ',')]
-        skills: Vec<String>,
-        /// Scene IDs to deploy into this subdirectory (comma-separated)
-        #[arg(long, value_delimiter = ',')]
-        scenes: Vec<String>,
-    },
-    /// Remove a subdirectory placement rule
-    Remove {
-        /// Project-relative subdirectory path to remove
-        path: String,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum SubdirModeArg {
-    Auto,
-    Force,
-}
-
-impl From<SubdirModeArg> for SubdirMode {
-    fn from(value: SubdirModeArg) -> Self {
-        match value {
-            SubdirModeArg::Auto => Self::Auto,
-            SubdirModeArg::Force => Self::Force,
-        }
-    }
 }
 
 #[derive(Debug, Args)]
 pub struct CompileArgs {
-    /// Compilation scope
-    #[arg(long, value_enum, default_value_t = ScopeArg::All)]
-    pub scope: ScopeArg,
     /// Restrict compilation to specific host target tool(s)
     #[arg(long = "target", value_delimiter = ',')]
     pub targets: Vec<String>,
     /// Preview actions, conflicts, and budget impact without touching host directories
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Read-only CI drift verification (exits non-zero if artifacts/lockfile/anchors differ)
+    /// Read-only drift verification (exits non-zero if artifacts differ)
     #[arg(long)]
     pub check: bool,
     /// Allow overwriting unmanaged or locally modified targets (backs up to kept-copies/ first)
     #[arg(long)]
     pub force: bool,
-    /// Confirm impact on multi-tool shared directories such as `.agents/skills`
+    /// Confirm impact on multi-tool shared directories such as `~/.agents/skills`
     #[arg(long)]
     pub shared: bool,
     /// Allow downgrading Tier 0-only skills into inline Tier 1 scenes (strips native capabilities)
     #[arg(long = "allow-downgrade")]
     pub allow_downgrade: bool,
-    /// Write/update `<project>/skillscene.lock` even under `local-exclude`
-    #[arg(long = "write-lockfile")]
-    pub write_lockfile: bool,
-    /// Full takeover mode: clean unmanaged symlinks/dirs in target dirs & global ~/.agents/skills/ (backs up real dirs, skips .* hidden dirs)
+    /// Full takeover mode: clean unmanaged symlinks/dirs in target dirs & global `~/.agents/skills/` (backs up real dirs, skips `.*` hidden dirs)
     #[arg(long)]
     pub takeover: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct CleanArgs {
-    /// Clean scope
-    #[arg(long, value_enum, default_value_t = ScopeArg::All)]
-    pub scope: ScopeArg,
     /// Restrict cleanup to specific host target tool(s)
     #[arg(long = "target", value_delimiter = ',')]
     pub targets: Vec<String>,
@@ -600,9 +581,9 @@ pub struct LoadArgs {
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
-    /// Scope to inspect
-    #[arg(long, value_enum, default_value_t = ScopeArg::All)]
-    pub scope: ScopeArg,
+    /// Omit per-artifact deployed records from JSON output while keeping deployed_count & budgets
+    #[arg(long)]
+    pub compact: bool,
 }
 
 #[derive(Debug, Args)]
@@ -662,21 +643,18 @@ pub struct InitArgs {
 
 #[derive(Debug, Args)]
 pub struct SettingsArgs {
-    /// Enable or disable automatic sync after CLI and Web UI changes (`true` or `false`)
-    #[arg(long = "auto-sync")]
-    pub auto_sync: Option<bool>,
-    /// Enable or disable automatic periodic update checks (`true` or `false`)
-    #[arg(long = "auto-check-updates")]
-    pub auto_check_updates: Option<bool>,
-    /// Enable or disable automatic applying of detected skill updates (`true` or `false`)
-    #[arg(long = "auto-update")]
-    pub auto_update: Option<bool>,
+    /// Unified update strategy: `manual` (no auto check), `notify` (check & remind), or `auto` (check & auto-update skills)
+    #[arg(long = "update-mode", value_enum)]
+    pub update_mode: Option<UpdateMode>,
     /// Periodic update check/auto-update interval in hours (`1..=720`, default 24)
     #[arg(long = "update-interval-hours")]
     pub update_interval_hours: Option<u32>,
     /// GitHub download acceleration mirror prefix(es), comma-separated (e.g. `https://gh-proxy.com/`, or `off` for direct)
     #[arg(long = "github-mirror")]
     pub github_mirror: Option<String>,
+    /// Global default for bundling scripted scene members into `scene-<id>/references/<skill>/` (`true` or `false`)
+    #[arg(long = "force-scene-subdir")]
+    pub force_scene_subdir: Option<bool>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -713,37 +691,39 @@ pub struct UpgradeArgs {
     /// Reinstall even if the current version already matches the target release
     #[arg(long)]
     pub force: bool,
-    /// Skip updating the bundled `manage-skillscene` Meta-Skill after upgrading
-    #[arg(long = "no-meta-skill")]
+    /// Skip updating the bundled `skillscene` management skill after upgrading
+    #[arg(long = "no-meta-skill", alias = "no-skill")]
     pub no_meta_skill: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum BridgeCommand {
-    /// Install/update `~/.skillscene/bin/skillscene` + `.version` (and optionally import manage-skillscene)
+    /// Install/update `~/.skillscene/bin/skillscene` + `.version` (and optionally import bundled `skillscene` skill)
     Install {
-        /// Also import bundled `manage-skillscene` Meta-Skill into the central store
+        /// Also import bundled `skillscene` management skill into the central store
         #[arg(long = "with-meta-skill")]
         with_meta_skill: bool,
-        /// Import `manage-skillscene` AND add it to global Tier 0 `direct`
+        /// Import bundled `skillscene` skill AND pin it standalone on the Workbench
         #[arg(long = "promote-meta-skill")]
         promote_meta_skill: bool,
-        /// Optional custom directory containing `manage-skillscene/SKILL.md`
+        /// Optional custom directory containing `skillscene/SKILL.md`
         #[arg(long = "meta-skill-path")]
         meta_skill_path: Option<PathBuf>,
-        /// Overwrite existing `manage-skillscene` in central store
+        /// Overwrite existing `skillscene` skill in central store
         #[arg(long)]
         overwrite: bool,
-        /// Language for the bundled `manage-skillscene` Meta-Skill (`zh-CN` or `en`)
+        /// Language for the bundled `skillscene` skill (`zh-CN` or `en`)
         #[arg(long)]
         lang: Option<String>,
     },
-    /// Switch the installed `manage-skillscene` Meta-Skill language (`zh-CN` or `en`)
+    /// Switch the installed `skillscene` management skill language (`zh-CN` or `en`)
     SetLang {
         /// Target language code (`zh-CN` or `en`)
         lang: String,
     },
-    /// Inspect CLI bridge version alignment and manage-skillscene installation status
+    /// Reset the bundled `skillscene` management skill back to its built-in default (auto-snapshots first)
+    Reset,
+    /// Inspect CLI bridge version alignment and bundled `skillscene` skill status
     Status,
 }
 
@@ -770,9 +750,6 @@ pub enum ToolsCommand {
         /// Global skills directory (absolute path, `~/...`, or home-relative such as `.my-agent/skills`)
         #[arg(long = "global-dir")]
         global_dir: String,
-        /// Optional project-relative skills directory (e.g. `.my-agent/skills`)
-        #[arg(long = "project-dir")]
-        project_dir: Option<String>,
         /// Tool category (`coding`, `assistant`, or `custom`; defaults to `custom`)
         #[arg(long, value_enum, default_value_t = ToolCategoryArg::Custom)]
         category: ToolCategoryArg,
@@ -785,14 +762,11 @@ pub enum ToolsCommand {
         /// Custom tool key to remove
         key: String,
     },
-    /// Set active compilation target tools for global scenes.yaml or project .skillscene.yaml
+    /// Set active compilation target tools in ~/.skillscene/scenes.yaml
     SetTargets {
         /// Target tool keys (space-separated or comma-separated; supports aliases like cursor, windsurf, claude_code)
         #[arg(required = true, value_delimiter = ',')]
         targets: Vec<String>,
-        /// Configuration scope to update (`global` or `project`)
-        #[arg(long, value_enum, default_value_t = SingleScopeArg::Global)]
-        scope: SingleScopeArg,
     },
 }
 
@@ -815,42 +789,43 @@ impl From<ToolCategoryArg> for ToolCategory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ScopeArg {
-    Global,
-    Project,
-    All,
+pub enum ForceSubdirPolicyArg {
+    /// Follow the global `force_scene_subdir` default
+    Inherit,
+    /// Auto-decide per skill (pure docs inline, scripted skills as outer stub)
+    Auto,
+    /// Force all scene members (including scripts/) into `scene-<id>/references/<skill>/`
+    Force,
 }
 
-impl From<ScopeArg> for CompileScope {
-    fn from(value: ScopeArg) -> Self {
-        match value {
-            ScopeArg::Global => Self::Global,
-            ScopeArg::Project => Self::Project,
-            ScopeArg::All => Self::All,
+impl ForceSubdirPolicyArg {
+    pub const fn to_option_bool(self) -> Option<bool> {
+        match self {
+            Self::Inherit => None,
+            Self::Auto => Some(false),
+            Self::Force => Some(true),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum SingleScopeArg {
-    Global,
-    Project,
+pub enum MemberPlacementArg {
+    /// Follow scene subdirectory policy
+    Auto,
+    /// Force this skill (including scripts/) into `scene-<id>/references/<skill>/`
+    #[value(name = "force-subdir", alias = "force_subdir", alias = "subdir")]
+    ForceSubdir,
+    /// Keep as outer native copy (Tier 0-Stub)
+    #[value(alias = "outer")]
+    Stub,
 }
 
-impl SingleScopeArg {
+impl MemberPlacementArg {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Global => "global",
-            Self::Project => "project",
-        }
-    }
-}
-
-impl From<SingleScopeArg> for CompileScope {
-    fn from(value: SingleScopeArg) -> Self {
-        match value {
-            SingleScopeArg::Global => Self::Global,
-            SingleScopeArg::Project => Self::Project,
+            Self::Auto => "auto",
+            Self::ForceSubdir => "force_subdir",
+            Self::Stub => "stub",
         }
     }
 }
@@ -886,39 +861,6 @@ impl From<SceneMountModeArg> for SceneMountMode {
             SceneMountModeArg::Auto => Self::Auto,
             SceneMountModeArg::Inline => Self::Inline,
             SceneMountModeArg::Stub => Self::Stub,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum GitStrategyArg {
-    #[value(name = "local-exclude")]
-    LocalExclude,
-    #[value(name = "repo-committed")]
-    RepoCommitted,
-}
-
-impl From<GitStrategyArg> for GitStrategy {
-    fn from(value: GitStrategyArg) -> Self {
-        match value {
-            GitStrategyArg::LocalExclude => Self::LocalExclude,
-            GitStrategyArg::RepoCommitted => Self::RepoCommitted,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum AgentsMdModeArg {
-    Off,
-    #[value(name = "managed-block")]
-    ManagedBlock,
-}
-
-impl From<AgentsMdModeArg> for AgentsMdMode {
-    fn from(value: AgentsMdModeArg) -> Self {
-        match value {
-            AgentsMdModeArg::Off => Self::Off,
-            AgentsMdModeArg::ManagedBlock => Self::ManagedBlock,
         }
     }
 }
@@ -962,6 +904,51 @@ pub enum TierRestrictionArg {
     Any,
     #[value(name = "tier0_only", alias = "tier0-only")]
     Tier0Only,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PlacementFilterArg {
+    Direct,
+    Scene,
+    Unassigned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateStatusFilterArg {
+    #[value(name = "up_to_date", alias = "up-to-date")]
+    UpToDate,
+    #[value(name = "update_available", alias = "update-available", alias = "outdated")]
+    UpdateAvailable,
+    #[value(name = "source_missing", alias = "source-missing", alias = "missing")]
+    SourceMissing,
+    Error,
+    #[value(name = "local_only", alias = "local-only")]
+    LocalOnly,
+    Unchecked,
+    /// Matches any actionable issue (`update_available`, `source_missing`, or `error`)
+    Issues,
+}
+
+impl UpdateStatusFilterArg {
+    pub fn matches_status(self, status: &str) -> bool {
+        match self {
+            Self::UpToDate => status == "up_to_date",
+            Self::UpdateAvailable => status == "update_available",
+            Self::SourceMissing => status == "source_missing",
+            Self::Error => status == "error",
+            Self::LocalOnly => status == "local_only",
+            Self::Unchecked => status == "unchecked",
+            Self::Issues => matches!(status, "update_available" | "source_missing" | "error"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateOnlyFilterArg {
+    Outdated,
+    Missing,
+    Error,
+    Issues,
 }
 
 impl From<TierRestrictionArg> for TierRestriction {
@@ -1106,14 +1093,9 @@ fn build_context(cli: &Cli) -> Result<CliContext> {
         Some(p) => p.clone(),
         None => resolve_user_home()?,
     };
-    let project_root = match &cli.project {
-        Some(p) => p.clone(),
-        None => std::env::current_dir()?,
-    };
     Ok(CliContext {
         paths,
         user_home,
-        project_root,
         json: cli.json,
         no_sync: cli.no_sync || is_env_truthy("SKILLSCENE_NO_SYNC"),
     })
@@ -1129,7 +1111,6 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
             Commands::Init(_)
                 | Commands::Lib { .. }
                 | Commands::Scene { .. }
-                | Commands::Project { .. }
                 | Commands::Compile(_)
                 | Commands::Clean(_)
                 | Commands::Find(_)
@@ -1147,7 +1128,7 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
     let include_skill_notice = !matches!(
         cli.command.as_ref(),
         Some(Commands::Lib {
-            command: LibCommand::Update { .. } | LibCommand::CheckUpdates
+            command: LibCommand::Update { .. } | LibCommand::CheckUpdates { .. }
         })
     );
 
@@ -1157,7 +1138,6 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
                 "version": env!("CARGO_PKG_VERSION"),
                 "home": ctx.paths.home(),
                 "user_home": ctx.user_home,
-                "project_root": ctx.project_root,
             });
             let human = format!(
                 "skillscene {} (home: {})",
@@ -1169,7 +1149,6 @@ fn execute_cli(cli: Cli) -> Result<(bool, CommandOutput)> {
         Some(Commands::Init(args)) => commands::handle_init(&ctx, args)?,
         Some(Commands::Lib { command }) => commands::handle_lib(&ctx, command)?,
         Some(Commands::Scene { command }) => commands::handle_scene(&ctx, command)?,
-        Some(Commands::Project { command }) => commands::handle_project(&ctx, command)?,
         Some(Commands::Compile(args)) => commands::handle_compile(&ctx, args)?,
         Some(Commands::Clean(args)) => commands::handle_clean(&ctx, args)?,
         Some(Commands::Find(args)) => commands::handle_find(&ctx, args)?,

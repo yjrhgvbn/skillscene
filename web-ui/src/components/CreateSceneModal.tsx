@@ -10,7 +10,6 @@ interface CreateSceneModalProps {
   open: boolean;
   onClose: () => void;
   initialSkillIds?: string[];
-  autoSync: boolean;
   onCreated: (sceneId: string) => Promise<void>;
 }
 
@@ -18,7 +17,6 @@ export function CreateSceneModal({
   open,
   onClose,
   initialSkillIds = [],
-  autoSync,
   onCreated,
 }: CreateSceneModalProps) {
   const { t } = useI18n();
@@ -74,7 +72,7 @@ export function CreateSceneModal({
           body: { skill_id: skillId, scope: 'global', mount: 'auto' },
         });
       }
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {

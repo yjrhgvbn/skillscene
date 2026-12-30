@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Unlink,
   X,
@@ -42,7 +43,6 @@ type FilterMode = 'all' | 'standalone' | 'in_scenes' | 'updates';
 
 interface SkillsViewProps {
   data: BootstrapData;
-  autoSync: boolean;
   checkingUpdates: boolean;
   updatingAll: boolean;
   onCheckUpdates: () => Promise<void>;
@@ -60,7 +60,6 @@ interface SkillsViewProps {
 
 export function SkillsView({
   data,
-  autoSync,
   checkingUpdates,
   updatingAll,
   onCheckUpdates,
@@ -115,12 +114,16 @@ export function SkillsView({
     return () => window.removeEventListener('keydown', onKey);
   }, [selectMode, selectedIds.size]);
 
+  function getSkillSceneIds(sk: LibrarySkill): string[] {
+    return sk.mounts.scenes.map((s) => s.scene_id);
+  }
+
   const counts = useMemo(() => {
     let standalone = 0;
     let inScenes = 0;
     let updates = 0;
     for (const sk of data.library) {
-      if (sk.mounts.scenes.length > 0) inScenes++;
+      if (getSkillSceneIds(sk).length > 0) inScenes++;
       else standalone++;
       if (sk.update_status?.update_available) updates++;
     }
@@ -130,15 +133,16 @@ export function SkillsView({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return data.library.filter((sk) => {
-      if (filter === 'standalone' && sk.mounts.scenes.length > 0) return false;
-      if (filter === 'in_scenes' && sk.mounts.scenes.length === 0) return false;
+      const sceneIds = getSkillSceneIds(sk);
+      if (filter === 'standalone' && sceneIds.length > 0) return false;
+      if (filter === 'in_scenes' && sceneIds.length === 0) return false;
       if (filter === 'updates' && !sk.update_status?.update_available) return false;
       if (!q) return true;
       return (
         sk.id.toLowerCase().includes(q) ||
         sk.name.toLowerCase().includes(q) ||
         sk.description.toLowerCase().includes(q) ||
-        sk.mounts.scenes.some((s) => s.scene_id.toLowerCase().includes(q))
+        sceneIds.some((sid) => sid.toLowerCase().includes(q))
       );
     });
   }, [data.library, filter, query]);
@@ -204,7 +208,7 @@ export function SkillsView({
           body: {
             skill_ids: selectedArray,
             allow_removals: true,
-            auto_sync: autoSync,
+            auto_sync: true,
           },
         },
       );
@@ -243,10 +247,10 @@ export function SkillsView({
       for (const skillId of selectedArray) {
         await apiRequest(`/api/scenes/${encodeURIComponent(sceneId)}/skills`, {
           method: 'POST',
-          body: { skill_id: skillId, scope: 'global', mount: 'auto' },
+          body: { skill_id: skillId, mount: 'auto' },
         });
       }
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -274,7 +278,7 @@ export function SkillsView({
           { method: 'DELETE' },
         );
       }
-      const syncError = await triggerAutoSync(autoSync);
+      const syncError = await triggerAutoSync();
       if (syncError) {
         notify(t('syncAutoFailedToast', { error: syncError }), 'error');
       } else {
@@ -493,9 +497,9 @@ export function SkillsView({
         <div className="grid grid-cols-[repeat(auto-fill,minmax(290px,1fr))] gap-3.5">
           {filtered.map((sk) => {
             const isDirect = sk.mounts.direct_scopes.includes('global');
-            const sceneIds = sk.mounts.scenes
-              .filter((s) => s.scope === 'global')
-              .map((s) => s.scene_id);
+            const sceneIds = getSkillSceneIds(sk);
+            const primarySceneId = sceneIds[0];
+            const allSceneTitle = sceneIds.join(', ');
             const hasUpdate = Boolean(sk.update_status?.update_available);
             const isSourceMissing = sk.update_status?.status === 'source_missing';
             const repoWebUrl = isSourceMissing
@@ -509,6 +513,8 @@ export function SkillsView({
               !isSourceMissing &&
               ((sk.source_type === 'git' || sk.source_type === 'local') &&
                 Boolean(sk.source_uri?.trim()));
+            const isBundled = sk.source_type === 'bundled';
+            const isCustomized = Boolean(sk.customized);
             const checked = selectedIds.has(sk.id);
 
             return (
@@ -521,7 +527,9 @@ export function SkillsView({
                 className={`group flex cursor-pointer flex-col justify-between rounded-2xl border p-4 transition-all ${
                   checked
                     ? 'border-accent bg-accent-soft/25 ring-1 ring-accent/30'
-                    : 'border-border bg-surface hover:border-border-strong'
+                    : isBundled
+                      ? 'border-accent/35 bg-accent-soft/15 hover:border-accent/60'
+                      : 'border-border bg-surface hover:border-border-strong'
                 }`}
               >
                 <div>
@@ -555,9 +563,23 @@ export function SkillsView({
                         {sk.name || sk.id}
                       </span>
                     </div>
-                    <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                      {sourceLabel(sk)}
-                    </span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {isCustomized && (
+                        <span className="rounded border border-amber-300/70 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-300">
+                          {t('skillsCustomizedBadge')}
+                        </span>
+                      )}
+                      {isBundled ? (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-accent/25 bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                          <Sparkles className="h-2.5 w-2.5" />
+                          {sourceLabel(sk)}
+                        </span>
+                      ) : (
+                        <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                          {sourceLabel(sk)}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-ink-muted">
@@ -618,35 +640,52 @@ export function SkillsView({
                   )}
                 </div>
 
-                {/* Footer: Scene Tags/Picker (left) + Quick Action Buttons (right) */}
+                {/* Single-line Footer: Scene Tag (truncate) + ×N / + (left) | Quick Actions (right) */}
                 <div
                   className="mt-3.5 flex items-center justify-between gap-2 border-t border-border/70 pt-2.5"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <div className="flex min-w-0 flex-wrap items-center gap-1">
-                    {sceneIds.slice(0, 2).map((sid) => (
+                  <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-hidden">
+                    {primarySceneId && (
                       <button
-                        key={sid}
                         type="button"
-                        onClick={() => onOpenScene(sid)}
-                        className="inline-flex max-w-[120px] items-center gap-1 truncate rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-accent hover:text-white"
+                        onClick={() => onOpenScene(primarySceneId)}
+                        title={primarySceneId}
+                        className="inline-flex min-w-0 max-w-full items-center gap-1 overflow-hidden rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent hover:text-white"
                       >
                         <Layers className="h-2.5 w-2.5 shrink-0" />
-                        <span className="truncate">{sid}</span>
+                        <span className="truncate whitespace-nowrap">
+                          {primarySceneId}
+                        </span>
                       </button>
-                    ))}
-                    {sceneIds.length > 2 && (
-                      <span className="text-[10px] text-ink-muted">
-                        +{sceneIds.length - 2}
-                      </span>
                     )}
-                    <ScenePickerPopover
-                      compact
-                      allScenes={allScenes}
-                      selectedScenes={sceneIds}
-                      onSaveScenes={(next) => onSaveSkillScenes(sk.id, next)}
-                      onQuickCreateScene={onQuickCreateScene}
-                    />
+
+                    {sceneIds.length === 0 ? (
+                      <ScenePickerPopover
+                        compact
+                        allScenes={allScenes}
+                        selectedScenes={sceneIds}
+                        onSaveScenes={(next) => onSaveSkillScenes(sk.id, next)}
+                        onQuickCreateScene={onQuickCreateScene}
+                      />
+                    ) : sceneIds.length === 1 ? (
+                      <ScenePickerPopover
+                        iconOnly
+                        allScenes={allScenes}
+                        selectedScenes={sceneIds}
+                        onSaveScenes={(next) => onSaveSkillScenes(sk.id, next)}
+                        onQuickCreateScene={onQuickCreateScene}
+                      />
+                    ) : (
+                      <ScenePickerPopover
+                        badgeLabel={`×${sceneIds.length}`}
+                        badgeTitle={allSceneTitle}
+                        allScenes={allScenes}
+                        selectedScenes={sceneIds}
+                        onSaveScenes={(next) => onSaveSkillScenes(sk.id, next)}
+                        onQuickCreateScene={onQuickCreateScene}
+                      />
+                    )}
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
@@ -712,9 +751,9 @@ export function SkillsView({
         <div className="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-surface">
           {filtered.map((sk) => {
             const isDirect = sk.mounts.direct_scopes.includes('global');
-            const sceneIds = sk.mounts.scenes
-              .filter((s) => s.scope === 'global')
-              .map((s) => s.scene_id);
+            const sceneIds = getSkillSceneIds(sk);
+            const primarySceneId = sceneIds[0];
+            const allSceneTitle = sceneIds.join(', ');
             const hasUpdate = Boolean(sk.update_status?.update_available);
             const isSourceMissing = sk.update_status?.status === 'source_missing';
             const repoWebUrl = isSourceMissing
@@ -728,6 +767,8 @@ export function SkillsView({
               !isSourceMissing &&
               ((sk.source_type === 'git' || sk.source_type === 'local') &&
                 Boolean(sk.source_uri?.trim()));
+            const isBundled = sk.source_type === 'bundled';
+            const isCustomized = Boolean(sk.customized);
             const checked = selectedIds.has(sk.id);
 
             return (
@@ -738,7 +779,11 @@ export function SkillsView({
                   else onOpenSkill(sk.id, 'read');
                 }}
                 className={`group flex cursor-pointer items-center gap-3.5 px-4 py-2.5 transition-colors ${
-                  checked ? 'bg-accent-soft/35' : 'hover:bg-surface-subtle/60'
+                  checked
+                    ? 'bg-accent-soft/35'
+                    : isBundled
+                      ? 'bg-accent-soft/10 hover:bg-accent-soft/20'
+                      : 'hover:bg-surface-subtle/60'
                 }`}
               >
                 <button
@@ -769,9 +814,21 @@ export function SkillsView({
                   <span className="truncate text-xs font-semibold text-ink group-hover:text-accent">
                     {sk.name || sk.id}
                   </span>
-                  <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                    {sourceLabel(sk)}
-                  </span>
+                  {isBundled ? (
+                    <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-accent/25 bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                      <Sparkles className="h-2.5 w-2.5" />
+                      {sourceLabel(sk)}
+                    </span>
+                  ) : (
+                    <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                      {sourceLabel(sk)}
+                    </span>
+                  )}
+                  {isCustomized && (
+                    <span className="shrink-0 rounded border border-amber-300/70 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-300">
+                      {t('skillsCustomizedBadge')}
+                    </span>
+                  )}
                   {isSourceMissing && (
                     <span
                       className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
@@ -797,27 +854,48 @@ export function SkillsView({
                 </p>
 
                 <div
-                  className="flex shrink-0 items-center gap-1.5"
+                  className="flex max-w-[200px] shrink-0 flex-nowrap items-center gap-1 overflow-hidden"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  {sceneIds.map((sid) => (
+                  {primarySceneId && (
                     <button
-                      key={sid}
                       type="button"
-                      onClick={() => onOpenScene(sid)}
-                      className="inline-flex items-center gap-1 rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-accent hover:text-white"
+                      onClick={() => onOpenScene(primarySceneId)}
+                      title={primarySceneId}
+                      className="inline-flex min-w-0 max-w-full items-center gap-1 overflow-hidden rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent hover:text-white"
                     >
-                      <Layers className="h-2.5 w-2.5" />
-                      {sid}
+                      <Layers className="h-2.5 w-2.5 shrink-0" />
+                      <span className="truncate whitespace-nowrap">
+                        {primarySceneId}
+                      </span>
                     </button>
-                  ))}
-                  <ScenePickerPopover
-                    compact
-                    allScenes={allScenes}
-                    selectedScenes={sceneIds}
-                    onSaveScenes={(next) => onSaveSkillScenes(sk.id, next)}
-                    onQuickCreateScene={onQuickCreateScene}
-                  />
+                  )}
+                  {sceneIds.length === 0 ? (
+                    <ScenePickerPopover
+                      compact
+                      allScenes={allScenes}
+                      selectedScenes={sceneIds}
+                      onSaveScenes={(next) => onSaveSkillScenes(sk.id, next)}
+                      onQuickCreateScene={onQuickCreateScene}
+                    />
+                  ) : sceneIds.length === 1 ? (
+                    <ScenePickerPopover
+                      iconOnly
+                      allScenes={allScenes}
+                      selectedScenes={sceneIds}
+                      onSaveScenes={(next) => onSaveSkillScenes(sk.id, next)}
+                      onQuickCreateScene={onQuickCreateScene}
+                    />
+                  ) : (
+                    <ScenePickerPopover
+                      badgeLabel={`×${sceneIds.length}`}
+                      badgeTitle={allSceneTitle}
+                      allScenes={allScenes}
+                      selectedScenes={sceneIds}
+                      onSaveScenes={(next) => onSaveSkillScenes(sk.id, next)}
+                      onQuickCreateScene={onQuickCreateScene}
+                    />
+                  )}
                 </div>
 
                 <div
@@ -1001,7 +1079,6 @@ export function SkillsView({
       {/* Single Delete Modal */}
       <DeleteSkillModal
         target={deleteTarget}
-        autoSync={autoSync}
         onClose={() => setDeleteTarget(null)}
         onDeleted={onMutated}
       />
@@ -1011,7 +1088,6 @@ export function SkillsView({
         open={batchSceneModalOpen}
         onClose={() => setBatchSceneModalOpen(false)}
         initialSkillIds={selectedArray}
-        autoSync={autoSync}
         onCreated={async (sceneId) => {
           clearSelection();
           await onMutated();
