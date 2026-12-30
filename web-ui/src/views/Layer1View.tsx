@@ -23,8 +23,10 @@ import {
 import type { BootstrapData, Layer1Scene, LibrarySkill, NavView } from '../types/api';
 import {
   apiRequest,
+  formatUpdateFailures,
   getSyncError,
   triggerAutoSync,
+  type BatchUpdateResultFields,
   type SyncResultFields,
 } from '../lib/api';
 import { useI18n } from '../i18n/translations';
@@ -299,7 +301,7 @@ export function Layer1View({
     }
     setBatchBusy('update');
     try {
-      const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
+      const res = await apiRequest<BatchUpdateResultFields & SyncResultFields>(
         '/api/updates/apply',
         {
           method: 'POST',
@@ -307,10 +309,23 @@ export function Layer1View({
         },
       );
       const n = res.data?.result?.updated?.length ?? 0;
+      const failed = res.data?.result?.failed ?? [];
       const syncError = getSyncError(res);
       if (syncError) notify(t('syncAutoFailedToast', { error: syncError }), 'error');
-      else if (n > 0) notify(t('batchUpdatedToast', { n }), 'success');
-      else notify(t('batchUpToDateToast'), 'info');
+      else if (n === 0 && failed.length > 0) {
+        notify(
+          t('batchUpdateFailedToast', { error: formatUpdateFailures(failed) }),
+          'error',
+        );
+      } else if (n > 0) {
+        notify(t('batchUpdatedToast', { n }), 'success');
+        if (failed.length > 0) {
+          notify(
+            t('batchUpdateFailedToast', { error: formatUpdateFailures(failed) }),
+            'error',
+          );
+        }
+      } else notify(t('batchUpToDateToast'), 'info');
       clearSelection();
       await onMutated();
     } catch (err) {

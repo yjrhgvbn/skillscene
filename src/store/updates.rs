@@ -282,6 +282,7 @@ where
     });
 
     // 3. Evaluate each skill & persist cached update status
+    let prev_statuses = db.list_skill_update_statuses().unwrap_or_default();
     let mut results = Vec::with_capacity(skills.len());
     let mut outdated_count = 0usize;
     let mut up_to_date_count = 0usize;
@@ -294,26 +295,52 @@ where
                 Some(Ok(remote_sha)) => {
                     let current = s.resolved_commit.clone();
                     let outdated = current.as_deref() != Some(remote_sha.as_str());
-                    if outdated {
-                        outdated_count += 1;
+                    // If a previous update attempt at this exact remote commit already failed
+                    // (e.g. upstream deleted or renamed the skill's subpath), preserve that status
+                    // instead of endlessly re-flagging it as update_available.
+                    let prev_same_commit_error = outdated
+                        .then(|| prev_statuses.get(&s.id))
+                        .flatten()
+                        .filter(|prev| {
+                            (prev.status == "source_missing" || prev.status == "error")
+                                && prev.remote_commit.as_deref() == Some(remote_sha.as_str())
+                        });
+                    if let Some(prev) = prev_same_commit_error {
+                        error_count += 1;
+                        SkillUpdateInfo {
+                            skill_id: s.id,
+                            name: s.name,
+                            source_type: s.source_type,
+                            source_uri: s.source_uri,
+                            current_commit: current,
+                            remote_commit: Some(remote_sha.clone()),
+                            update_available: false,
+                            status: prev.status.clone(),
+                            message: prev.message.clone(),
+                            checked_at: now.clone(),
+                        }
                     } else {
-                        up_to_date_count += 1;
-                    }
-                    SkillUpdateInfo {
-                        skill_id: s.id,
-                        name: s.name,
-                        source_type: s.source_type,
-                        source_uri: s.source_uri,
-                        current_commit: current,
-                        remote_commit: Some(remote_sha.clone()),
-                        update_available: outdated,
-                        status: if outdated {
-                            "update_available".to_string()
+                        if outdated {
+                            outdated_count += 1;
                         } else {
-                            "up_to_date".to_string()
-                        },
-                        message: None,
-                        checked_at: now.clone(),
+                            up_to_date_count += 1;
+                        }
+                        SkillUpdateInfo {
+                            skill_id: s.id,
+                            name: s.name,
+                            source_type: s.source_type,
+                            source_uri: s.source_uri,
+                            current_commit: current,
+                            remote_commit: Some(remote_sha.clone()),
+                            update_available: outdated,
+                            status: if outdated {
+                                "update_available".to_string()
+                            } else {
+                                "up_to_date".to_string()
+                            },
+                            message: None,
+                            checked_at: now.clone(),
+                        }
                     }
                 }
                 Some(Err(err_msg)) => {
@@ -681,9 +708,21 @@ where
                 None => clone_dir.path().to_path_buf(),
             };
             if !src_dir.is_dir() || find_skill_md_file(&src_dir).is_none() {
+                let err_msg = format!(
+                    "Upstream path '{}' missing SKILL.md (may have been renamed or removed upstream)",
+                    existing.source_uri
+                );
+                let _ = db.upsert_skill_update_status(&SkillUpdateStatusRecord {
+                    skill_id: existing.id.clone(),
+                    remote_commit: Some(new_commit.clone()),
+                    update_available: false,
+                    status: "source_missing".to_string(),
+                    message: Some(err_msg.clone()),
+                    checked_at: now.clone(),
+                });
                 failed.push(UpdateFailure {
                     skill_id: existing.id,
-                    error: format!("Upstream path '{}' missing SKILL.md", existing.source_uri),
+                    error: err_msg,
                 });
                 continue;
             }
@@ -760,9 +799,18 @@ where
                 let analysis = match scan_skill_dir(fetched.path()) {
                     Ok(a) => a,
                     Err(err) => {
+                        let err_msg = err.to_string();
+                        let _ = db.upsert_skill_update_status(&SkillUpdateStatusRecord {
+                            skill_id: existing.id.clone(),
+                            remote_commit: Some(new_commit.clone()),
+                            update_available: false,
+                            status: "error".to_string(),
+                            message: Some(err_msg.clone()),
+                            checked_at: now.clone(),
+                        });
                         failed.push(UpdateFailure {
                             skill_id: existing.id,
-                            error: err.to_string(),
+                            error: err_msg,
                         });
                         continue;
                     }
@@ -1049,5 +1097,128 @@ mod tests {
                 .any(|e| matches!(e, UpdateProgressEvent::RepoCloning { .. })),
             "up-to-date repo must not be cloned again"
         );
+    }
+
+    #[test]
+    fn missing_upstream_subpath_persists_error_and_does_not_retrigger_on_same_commit() {
+        let tmp = TempDir::new().unwrap();
+        let ss_home = tmp.path().join("ss-home");
+        let paths = SkillScenePaths::from_home(&ss_home);
+        let mut db = StateDb::open(&paths.state_db()).unwrap();
+
+        let repo = tmp.path().join("skills-repo");
+        let kept = repo.join("skills/kept");
+        let removed = repo.join("skills/removed");
+        fs::create_dir_all(&kept).unwrap();
+        fs::create_dir_all(&removed).unwrap();
+        fs::write(
+            kept.join("SKILL.md"),
+            "---\nname: kept\ndescription: Kept v1\n---\n# Kept v1\n",
+        )
+        .unwrap();
+        fs::write(
+            removed.join("SKILL.md"),
+            "---\nname: removed\ndescription: Removed v1\n---\n# Removed v1\n",
+        )
+        .unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "v1"]);
+
+        let base_url = format!("file://{}", repo.display());
+        add_skill(
+            &paths,
+            &mut db,
+            AddSkillOptions {
+                source: format!("{base_url}#skills/kept"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        add_skill(
+            &paths,
+            &mut db,
+            AddSkillOptions {
+                source: format!("{base_url}#skills/removed"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Upstream commit v2 updates `kept` and deletes `skills/removed`
+        fs::write(
+            kept.join("SKILL.md"),
+            "---\nname: kept\ndescription: Kept v2\n---\n# Kept v2\n",
+        )
+        .unwrap();
+        fs::remove_dir_all(&removed).unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "v2 remove skill"]);
+        let head_v2 = run_git(&["rev-parse", "HEAD"]);
+
+        let check_before = check_all_skill_updates(&paths, &db).unwrap();
+        assert_eq!(check_before.outdated_count, 2);
+
+        // Apply batch update: `kept` succeeds, `removed` fails AND persists status="source_missing"
+        let batch = apply_skill_updates_batch(&paths, &mut db, None, true).unwrap();
+        assert_eq!(batch.updated.len(), 1);
+        assert_eq!(batch.updated[0].skill_id, "kept");
+        assert_eq!(batch.failed.len(), 1);
+        assert_eq!(batch.failed[0].skill_id, "removed");
+
+        let statuses = db.list_skill_update_statuses().unwrap();
+        let rem_st = statuses.get("removed").expect("removed status persisted");
+        assert_eq!(rem_st.status, "source_missing");
+        assert!(!rem_st.update_available);
+        assert_eq!(rem_st.remote_commit.as_deref(), Some(head_v2.as_str()));
+        assert!(rem_st.message.as_deref().unwrap_or("").contains("SKILL.md"));
+
+        // Re-running check_all_skill_updates on the SAME remote commit must NOT flip back to outdated!
+        let check_after = check_all_skill_updates(&paths, &db).unwrap();
+        assert_eq!(check_after.outdated_count, 0);
+        assert_eq!(check_after.error_count, 1);
+        let rem_after = check_after
+            .skills
+            .iter()
+            .find(|s| s.skill_id == "removed")
+            .unwrap();
+        assert_eq!(rem_after.status, "source_missing");
+        assert!(!rem_after.update_available);
+        assert!(rem_after.message.as_deref().unwrap_or("").contains("SKILL.md"));
+
+        // If upstream pushes a NEW commit v3 restoring the path, check detects it again!
+        fs::create_dir_all(&removed).unwrap();
+        fs::write(
+            removed.join("SKILL.md"),
+            "---\nname: removed\ndescription: Restored v3\n---\n# Restored v3\n",
+        )
+        .unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "v3 restore skill"]);
+        let head_v3 = run_git(&["rev-parse", "HEAD"]);
+
+        let check_v3 = check_all_skill_updates(&paths, &db).unwrap();
+        let rem_v3 = check_v3
+            .skills
+            .iter()
+            .find(|s| s.skill_id == "removed")
+            .unwrap();
+        assert_eq!(rem_v3.status, "update_available");
+        assert!(rem_v3.update_available);
+        assert_eq!(rem_v3.remote_commit.as_deref(), Some(head_v3.as_str()));
     }
 }

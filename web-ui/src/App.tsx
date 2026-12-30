@@ -25,7 +25,13 @@ import type {
   NavView,
   SyncStatusData,
 } from './types/api';
-import { apiRequest, getSyncError, type SyncResultFields } from './lib/api';
+import {
+  apiRequest,
+  formatUpdateFailures,
+  getSyncError,
+  type BatchUpdateResultFields,
+  type SyncResultFields,
+} from './lib/api';
 import { I18nProvider, normalizeLang, useI18n } from './i18n/translations';
 import { ToastProvider, useToast } from './components/ui/ToastProvider';
 import { SkillEditorDrawer, type SkillDrawerState } from './components/SkillEditorDrawer';
@@ -819,7 +825,7 @@ function AppController() {
   const handleUpdateAll = useCallback(async () => {
     setUpdatingAll(true);
     try {
-      const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
+      const res = await apiRequest<BatchUpdateResultFields & SyncResultFields>(
         '/api/updates/apply',
         {
           method: 'POST',
@@ -830,9 +836,17 @@ function AppController() {
         },
       );
       const count = res.data?.result?.updated?.length ?? 0;
+      const failed = res.data?.result?.failed ?? [];
       const syncError = getSyncError(res);
       if (syncError) {
         notify(formatSyncFailure(syncError), 'error');
+      } else if (count === 0 && failed.length > 0) {
+        notify(
+          lang === 'en'
+            ? `Failed to update ${failed.length} skill(s): ${formatUpdateFailures(failed)}`
+            : `${failed.length} 个技能更新失败：${formatUpdateFailures(failed)}`,
+          'error',
+        );
       } else if (count === 0) {
         notify(
           lang === 'en' ? 'All skills are up to date' : '全部技能已是最新版本',
@@ -850,6 +864,14 @@ function AppController() {
               : `已更新 ${count} 个技能`,
           'success',
         );
+        if (failed.length > 0) {
+          notify(
+            lang === 'en'
+              ? `${failed.length} skill(s) failed to update: ${formatUpdateFailures(failed)}`
+              : `另有 ${failed.length} 个技能更新失败：${formatUpdateFailures(failed)}`,
+            'error',
+          );
+        }
       }
       await refreshAll();
     } catch (err) {
@@ -862,7 +884,7 @@ function AppController() {
   const handleUpdateSingle = useCallback(
     async (skillId: string) => {
       try {
-        const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
+        const res = await apiRequest<BatchUpdateResultFields & SyncResultFields>(
           '/api/updates/apply',
           {
             method: 'POST',
@@ -873,9 +895,25 @@ function AppController() {
             },
           },
         );
+        const count = res.data?.result?.updated?.length ?? 0;
+        const failed = res.data?.result?.failed ?? [];
         const syncError = getSyncError(res);
         if (syncError) {
           notify(formatSyncFailure(syncError), 'error');
+        } else if (failed.length > 0) {
+          notify(
+            lang === 'en'
+              ? `Failed to update "${skillId}": ${failed[0].error}`
+              : `更新「${skillId}」失败：${failed[0].error}`,
+            'error',
+          );
+        } else if (count === 0) {
+          notify(
+            lang === 'en'
+              ? `"${skillId}" is already up to date`
+              : `「${skillId}」已是最新版本`,
+            'info',
+          );
         } else {
           const synced = Boolean(res.data?.synced);
           notify(
@@ -914,7 +952,7 @@ function AppController() {
         return;
       }
       try {
-        const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
+        const res = await apiRequest<BatchUpdateResultFields & SyncResultFields>(
           '/api/updates/apply',
           {
             method: 'POST',
@@ -926,6 +964,7 @@ function AppController() {
           },
         );
         const count = res.data?.result?.updated?.length ?? 0;
+        const failed = res.data?.result?.failed ?? [];
         const syncError = getSyncError(res);
         if (syncError) {
           notify(formatSyncFailure(syncError), 'error');
@@ -940,6 +979,21 @@ function AppController() {
                 ? `已更新场景「${scene.scene_id}」内的 ${count} 个技能并同步`
                 : `已更新场景「${scene.scene_id}」内的 ${count} 个技能`,
             'success',
+          );
+          if (failed.length > 0) {
+            notify(
+              lang === 'en'
+                ? `${failed.length} skill(s) failed to update: ${formatUpdateFailures(failed)}`
+                : `另有 ${failed.length} 个技能更新失败：${formatUpdateFailures(failed)}`,
+              'error',
+            );
+          }
+        } else if (failed.length > 0) {
+          notify(
+            lang === 'en'
+              ? `Failed to update skills in "${scene.scene_id}": ${formatUpdateFailures(failed)}`
+              : `场景「${scene.scene_id}」内技能更新失败：${formatUpdateFailures(failed)}`,
+            'error',
           );
         } else {
           notify(

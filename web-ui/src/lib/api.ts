@@ -11,6 +11,49 @@ export interface SyncResultFields {
   sync_error?: string | null;
 }
 
+export interface UpdateFailureItem {
+  skill_id: string;
+  error: string;
+}
+
+export interface BatchUpdateResultFields {
+  result?: {
+    updated?: unknown[];
+    failed?: UpdateFailureItem[];
+  };
+}
+
+export function formatUpdateFailures(
+  failed: UpdateFailureItem[] | undefined,
+  maxItems = 2,
+): string {
+  if (!failed || failed.length === 0) return '';
+  const shown = failed
+    .slice(0, maxItems)
+    .map((item) => `${item.skill_id}: ${item.error}`);
+  if (failed.length > maxItems) {
+    shown.push(`+${failed.length - maxItems}`);
+  }
+  return shown.join(' ; ');
+}
+
+export function extractRepoWebUrl(sourceUri?: string | null): string | null {
+  if (!sourceUri) return null;
+  const raw = sourceUri.split('#')[0].trim();
+  if (!raw) return null;
+  if (raw.startsWith('git@github.com:')) {
+    const repo = raw
+      .slice('git@github.com:'.length)
+      .replace(/\.git$/i, '')
+      .replace(/\/+$/, '');
+    return repo ? `https://github.com/${repo}` : null;
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    return raw.replace(/\.git$/i, '').replace(/\/+$/, '');
+  }
+  return null;
+}
+
 export function getSyncError(
   res: ApiEnvelope<SyncResultFields | undefined>,
 ): string | null {

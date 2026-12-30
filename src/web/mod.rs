@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -90,7 +91,7 @@ pub struct RunningWebServer {
     port: u16,
     csrf_token: String,
     shutdown: Arc<AtomicBool>,
-    server: Arc<Server>,
+    server: Weak<Server>,
     handles: Vec<JoinHandle<()>>,
 }
 impl RunningWebServer {
@@ -106,8 +107,10 @@ impl RunningWebServer {
     /// Gracefully signals all worker threads to exit and joins them.
     pub fn stop(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        for _ in 0..self.handles.len() {
-            self.server.unblock();
+        if let Some(srv) = self.server.upgrade() {
+            for _ in 0..self.handles.len() {
+                srv.unblock();
+            }
         }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
@@ -117,11 +120,141 @@ impl RunningWebServer {
 impl Drop for RunningWebServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        for _ in 0..self.handles.len() {
-            self.server.unblock();
+        if let Some(srv) = self.server.upgrade() {
+            for _ in 0..self.handles.len() {
+                srv.unblock();
+            }
         }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UiServerStateRecord {
+    pid: u32,
+    port: u16,
+    version: String,
+    project_root: String,
+    started_at: String,
+    shutdown_token: String,
+}
+struct UiServerStateGuard {
+    path: PathBuf,
+    shutdown_token: String,
+}
+impl Drop for UiServerStateGuard {
+    fn drop(&mut self) {
+        // Only delete the state file if it still belongs to this server instance,
+        // so an exiting old server never clobbers a newly restarted server's file.
+        if let Ok(raw) = std::fs::read_to_string(&self.path) {
+            if let Ok(rec) = serde_json::from_str::<UiServerStateRecord>(&raw) {
+                if constant_time_eq(rec.shutdown_token.as_bytes(), self.shutdown_token.as_bytes()) {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+}
+fn ui_server_state_path(paths: &crate::store::SkillScenePaths, port: u16) -> PathBuf {
+    paths.home().join(format!("ui-server-{port}.json"))
+}
+fn write_ui_server_state(
+    ctx: &CliContext,
+    port: u16,
+    shutdown_token: &str,
+) -> Result<Arc<UiServerStateGuard>> {
+    let path = ui_server_state_path(&ctx.paths, port);
+    let record = UiServerStateRecord {
+        pid: std::process::id(),
+        port,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        project_root: ctx.project_root.to_string_lossy().into_owned(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+        shutdown_token: shutdown_token.to_string(),
+    };
+    let json = serde_json::to_string_pretty(&record)?;
+    let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp_path, json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, &path)?;
+    Ok(Arc::new(UiServerStateGuard {
+        path,
+        shutdown_token: shutdown_token.to_string(),
+    }))
+}
+fn is_addr_in_use_err(err: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+        if io_err.kind() == std::io::ErrorKind::AddrInUse {
+            return true;
+        }
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("address already in use") || msg.contains("os error 48") || msg.contains("os error 98")
+}
+fn send_authenticated_shutdown(port: u16, token: &str) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!(
+        "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SkillScene-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+fn bind_local_ui_server(
+    ctx: &CliContext,
+    port: u16,
+) -> Result<(Server, Option<UiServerStateRecord>)> {
+    match Server::http(("127.0.0.1", port)) {
+        Ok(server) => Ok((server, None)),
+        Err(first_err) => {
+            if port != 0 && is_addr_in_use_err(first_err.as_ref()) {
+                let state_path = ui_server_state_path(&ctx.paths, port);
+                if let Ok(raw) = std::fs::read_to_string(&state_path) {
+                    if let Ok(prev) = serde_json::from_str::<UiServerStateRecord>(&raw) {
+                        if prev.port == port
+                            && send_authenticated_shutdown(port, &prev.shutdown_token)
+                        {
+                            let deadline = Instant::now() + Duration::from_secs(3);
+                            while Instant::now() < deadline {
+                                match Server::http(("127.0.0.1", port)) {
+                                    Ok(server) => return Ok((server, Some(prev))),
+                                    Err(err) if is_addr_in_use_err(err.as_ref()) => {
+                                        thread::sleep(Duration::from_millis(40));
+                                    }
+                                    Err(err) => {
+                                        return Err(AppError::io_msg(format!(
+                                            "Failed to bind local Web UI server on 127.0.0.1:{}: {}",
+                                            port, err
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(AppError::io_msg(format!(
+                "Failed to bind local Web UI server on 127.0.0.1:{}: {}",
+                port, first_err
+            )))
         }
     }
 }
@@ -142,6 +275,9 @@ struct ServerState {
     mutation_gen: Arc<AtomicU64>,
     cache: Arc<RwLock<WebCache>>,
     sync_status_lock: Arc<Mutex<()>>,
+    shutdown: Arc<AtomicBool>,
+    server: Weak<Server>,
+    _state_guard: Arc<UiServerStateGuard>,
 }
 impl ServerState {
     fn current_gen(&self) -> u64 {
@@ -155,6 +291,14 @@ impl ServerState {
             guard.tools = None;
         }
     }
+    fn trigger_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(srv) = self.server.upgrade() {
+            for _ in 0..WORKER_THREADS {
+                srv.unblock();
+            }
+        }
+    }
 }
 /// Starts the embedded multi-threaded Web UI server (strictly bound to `127.0.0.1`).
 pub fn start_server(mut ctx: CliContext, port: u16) -> Result<RunningWebServer> {
@@ -162,20 +306,17 @@ pub fn start_server(mut ctx: CliContext, port: u16) -> Result<RunningWebServer> 
     // Web API routes control auto-sync explicitly via request `auto_sync` + `run_web_auto_sync`
     // so delegating to CLI handlers like `handle_lib` never double-syncs.
     ctx.no_sync = true;
-    let server = Server::http(("127.0.0.1", port)).map_err(|e| {
-        AppError::io_msg(format!(
-            "Failed to bind local Web UI server on 127.0.0.1:{}: {}",
-            port, e
-        ))
-    })?;
+    let (server, _replaced) = bind_local_ui_server(&ctx, port)?;
     let actual_port = server
         .server_addr()
         .to_ip()
         .map(|addr| addr.port())
         .unwrap_or(port);
     let csrf_token = generate_csrf_token()?;
+    let state_guard = write_ui_server_state(&ctx, actual_port, &csrf_token)?;
 
     let server = Arc::new(server);
+    let server_weak = Arc::downgrade(&server);
     let shutdown = Arc::new(AtomicBool::new(false));
     let state = ServerState {
         ctx,
@@ -184,6 +325,9 @@ pub fn start_server(mut ctx: CliContext, port: u16) -> Result<RunningWebServer> 
         mutation_gen: Arc::new(AtomicU64::new(0)),
         cache: Arc::new(RwLock::new(WebCache::default())),
         sync_status_lock: Arc::new(Mutex::new(())),
+        shutdown: Arc::clone(&shutdown),
+        server: server_weak.clone(),
+        _state_guard: state_guard,
     };
 
     let mut handles = Vec::with_capacity(WORKER_THREADS);
@@ -195,36 +339,40 @@ pub fn start_server(mut ctx: CliContext, port: u16) -> Result<RunningWebServer> 
             serve_worker(&bg_server, &bg_state, &bg_shutdown);
         }));
     }
+    drop(server);
     Ok(RunningWebServer {
         port: actual_port,
         csrf_token,
         shutdown,
-        server,
+        server: server_weak,
         handles,
     })
 }
 /// Runs the embedded multi-threaded local Web UI server on `127.0.0.1:<port>` until stopped.
 pub fn serve(ctx: &CliContext, opts: ServeOptions) -> Result<u16> {
     ctx.paths.ensure_layout()?;
-    let server = Server::http(("127.0.0.1", opts.port)).map_err(|e| {
-        AppError::io_msg(format!(
-            "Failed to bind local Web UI server on 127.0.0.1:{}: {}",
-            opts.port, e
-        ))
-    })?;
+    let (server, replaced) = bind_local_ui_server(ctx, opts.port)?;
     let actual_port = server
         .server_addr()
         .to_ip()
         .map(|addr| addr.port())
         .unwrap_or(opts.port);
     let csrf_token = generate_csrf_token()?;
+    let state_guard = write_ui_server_state(ctx, actual_port, &csrf_token)?;
     let url = format!("http://127.0.0.1:{actual_port}");
 
+    if let Some(prev) = replaced {
+        println!(
+            "Stopped previous SkillScene UI (v{}, pid {}) on 127.0.0.1:{actual_port}; restarting...",
+            prev.version, prev.pid
+        );
+    }
     println!("SkillScene UI running at {url} (press Ctrl+C to stop)");
     if opts.open_browser {
         open_in_browser(&url);
     }
     let server = Arc::new(server);
+    let server_weak = Arc::downgrade(&server);
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut web_ctx = ctx.clone();
     web_ctx.no_sync = true;
@@ -235,6 +383,9 @@ pub fn serve(ctx: &CliContext, opts: ServeOptions) -> Result<u16> {
         mutation_gen: Arc::new(AtomicU64::new(0)),
         cache: Arc::new(RwLock::new(WebCache::default())),
         sync_status_lock: Arc::new(Mutex::new(())),
+        shutdown: Arc::clone(&shutdown),
+        server: server_weak,
+        _state_guard: state_guard,
     };
 
     let mut handles = Vec::with_capacity(WORKER_THREADS.saturating_sub(1));
@@ -646,15 +797,20 @@ fn handle_request(mut request: Request, state: &ServerState) {
     };
 
     let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let is_shutdown_req = method == Method::Post && seg_refs == ["api", "shutdown"];
     let mutating = is_mutating_method(&method);
     let payload = match dispatch(&mut request, &method, &seg_refs, &query, state) {
         Ok(p) => p,
         Err(err) => HttpPayload::from_error(&err),
     };
-    if mutating {
+    let should_shutdown = is_shutdown_req && payload.status == 200;
+    if mutating && !should_shutdown {
         state.invalidate_cache();
     }
     respond_payload(request, payload);
+    if should_shutdown {
+        state.trigger_shutdown();
+    }
 }
 fn dispatch(
     request: &mut Request,
@@ -698,6 +854,11 @@ fn dispatch(
         (Method::Get, ["api", "overview"]) => api_overview(ctx, query, state),
         (Method::Get, ["api", "sync-status"]) => api_sync_status(ctx, state),
         (Method::Post, ["api", "sync"]) => api_seamless_sync(ctx),
+        (Method::Post, ["api", "shutdown"]) => Ok(HttpPayload::ok(serde_json::json!({
+            "shutting_down": true,
+            "pid": std::process::id(),
+            "port": state.port,
+        }))),
         (Method::Post, ["api", "system", "pick-folder"]) => api_system_pick_folder(request),
 
         // 2. Central Library (+ Manual Create, Direct Edit, Many-to-Many Placement)
@@ -777,6 +938,9 @@ fn dispatch(
         (Method::Put, ["api", "library", skill_id, "note"]) => {
             let body: NoteBody = read_json_body(request)?;
             api_library_set_note(ctx, skill_id, body.note)
+        }
+        (Method::Post, ["api", "library", skill_id, "detach-source"]) => {
+            api_library_detach_source(ctx, skill_id)
         }
         (Method::Delete, ["api", "library", skill_id]) => {
             let prune_refs = query
@@ -2658,6 +2822,17 @@ fn api_library_raw_file(
         None
     };
     Ok(HttpPayload::static_asset(content_type, bytes, csp))
+}
+fn api_library_detach_source(ctx: &CliContext, skill_id: &str) -> Result<HttpPayload> {
+    validate_skill_id(skill_id)?;
+    ctx.paths.ensure_layout()?;
+    let _lock = ProcessLock::acquire_exclusive(&ctx.paths.process_lock_file())?;
+    let db = StateDb::open(&ctx.paths.state_db())?;
+    let record = db.detach_skill_source(skill_id)?;
+    Ok(HttpPayload::ok(serde_json::json!({
+        "skill_id": skill_id,
+        "record": record,
+    })))
 }
 fn api_library_set_note(
     ctx: &CliContext,
@@ -5929,6 +6104,180 @@ mod tests {
             check_err.contains("missing-nonexistent-skill"),
             "unexpected check_error: {check_err}"
         );
+
+        server.stop();
+    }
+
+    #[test]
+    fn http_ui_server_graceful_shutdown_and_safe_restart_on_same_port() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+
+        // 1. Start Server 1 on ephemeral port -> state file written
+        let server1 = start_server(ctx.clone(), 0).expect("start server1");
+        let port = server1.port();
+        let state_file = ctx.paths.home().join(format!("ui-server-{port}.json"));
+        assert!(
+            state_file.is_file(),
+            "expected UI server state file at {}",
+            state_file.display()
+        );
+
+        // 2. POST /api/shutdown without CSRF token MUST be rejected with 403
+        let unauth = http_request(port, "POST", "/api/shutdown", &[], Some("{}"));
+        assert_eq!(unauth.status, 403);
+        let still_alive = http_request(port, "GET", "/api/bootstrap", &[], None);
+        assert_eq!(still_alive.status, 200);
+
+        // 3. Starting Server 2 on the exact same port gracefully stops Server 1 and takes over
+        let server2 = start_server(ctx.clone(), port)
+            .expect("server2 should gracefully stop server1 and rebind the same port");
+        assert_eq!(server2.port(), port);
+        assert_ne!(server1.csrf_token(), server2.csrf_token());
+
+        // Dropping Server 1 must NOT delete Server 2's state file
+        drop(server1);
+        assert!(
+            state_file.is_file(),
+            "dropping old server must not remove the new server's state file"
+        );
+        let boot2 = http_request(port, "GET", "/api/bootstrap", &[], None);
+        assert_eq!(boot2.status, 200, "server2 bootstrap failed: {}", boot2.body);
+
+        // 4. Stopping Server 2 cleans up the state file cleanly
+        server2.stop();
+        assert!(
+            !state_file.exists(),
+            "stopping active server must clean up its state file"
+        );
+
+        // 5. An unrelated listener on a port must NOT be killed; start_server fails cleanly
+        let alien = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let alien_port = alien.local_addr().unwrap().port();
+        let err = match start_server(ctx.clone(), alien_port) {
+            Ok(srv) => {
+                srv.stop();
+                panic!("must not bind over unrelated listener");
+            }
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), ErrorCode::E_IO);
+        drop(alien);
+    }
+
+    #[test]
+    fn http_detach_skill_source_converts_remote_skill_to_local_only() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = isolated_ctx(&tmp);
+
+        // Seed a local git repo and install a skill from it
+        let repo = tmp.path().join("upstream-repo");
+        let sk_dir = repo.join("skills/demo-remote");
+        create_test_skill(
+            &sk_dir,
+            "demo-remote",
+            "description: Remote demo skill.",
+            "# Demo Remote\n",
+        );
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let server = start_server(ctx.clone(), 0).expect("start server");
+        let port = server.port();
+        let token = server.csrf_token().to_string();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth = [
+            ("X-SkillScene-Token", token.as_str()),
+            ("Origin", origin.as_str()),
+        ];
+
+        let add_body = serde_json::json!({
+            "source": format!("file://{}#skills/demo-remote", repo.display()),
+            "id": "demo-remote",
+            "overwrite": true
+        })
+        .to_string();
+        let add_res = http_request(port, "POST", "/api/library/add", &auth, Some(&add_body));
+        assert_eq!(add_res.status, 200, "add failed: {}", add_res.body);
+
+        // Seed a source_missing status to verify detach clears it
+        {
+            let db = StateDb::open(&ctx.paths.state_db()).unwrap();
+            db.upsert_skill_update_status(&SkillUpdateStatusRecord {
+                skill_id: "demo-remote".to_string(),
+                remote_commit: Some("deadbeef".to_string()),
+                update_available: false,
+                status: "source_missing".to_string(),
+                message: Some("Upstream path missing SKILL.md".to_string()),
+                checked_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        }
+
+        // 1. Missing CSRF -> 403
+        let no_csrf = http_request(
+            port,
+            "POST",
+            "/api/library/demo-remote/detach-source",
+            &[],
+            Some("{}"),
+        );
+        assert_eq!(no_csrf.status, 403);
+
+        // 2. Detach succeeds, clears remote metadata & status, preserves disk files
+        let skill_md = ctx.paths.skill_dir("demo-remote").join("SKILL.md");
+        let orig_content = fs::read_to_string(&skill_md).unwrap();
+        let detach = http_request(
+            port,
+            "POST",
+            "/api/library/demo-remote/detach-source",
+            &auth,
+            Some("{}"),
+        );
+        assert_eq!(detach.status, 200, "detach failed: {}", detach.body);
+        let dj = detach.json();
+        assert_eq!(dj["data"]["skill_id"], "demo-remote");
+        assert_eq!(dj["data"]["record"]["source_type"], "local");
+        assert_eq!(dj["data"]["record"]["source_uri"], "");
+        assert!(dj["data"]["record"]["resolved_commit"].is_null());
+        assert_eq!(fs::read_to_string(&skill_md).unwrap(), orig_content);
+
+        // 3. Bootstrap reflects local source and local_only update status
+        let boot = http_request(port, "GET", "/api/bootstrap", &[], None).json();
+        let item = boot["data"]["library"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "demo-remote")
+            .expect("demo-remote in bootstrap");
+        assert_eq!(item["source_type"], "local");
+        assert_eq!(item["source_uri"], "");
+        assert_eq!(item["update_status"]["status"], "local_only");
+        assert_eq!(item["update_status"]["update_available"], false);
+
+        // 4. Non-existent skill -> 404
+        let missing = http_request(
+            port,
+            "POST",
+            "/api/library/no-such-skill/detach-source",
+            &auth,
+            Some("{}"),
+        );
+        assert_eq!(missing.status, 404);
+        assert_eq!(missing.json()["errors"][0]["code"], "E_NOT_FOUND");
 
         server.stop();
     }

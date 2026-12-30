@@ -422,6 +422,39 @@ impl StateDb {
         Ok(affected > 0)
     }
 
+    /// Detaches a skill from its remote/external upstream source, marking it as a local-only
+    /// skill (`source_type = "local"`, `source_uri = ""`, `resolved_commit = NULL`) and resetting
+    /// its cached update status to `"local_only"` without touching any files on disk.
+    pub fn detach_skill_source(&self, skill_id: &str) -> Result<SkillRecord> {
+        let existing = self.get_skill(skill_id)?.ok_or_else(|| {
+            crate::error::AppError::not_found(format!(
+                "Skill '{skill_id}' not found in central library"
+            ))
+        })?;
+        let now = chrono::Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE skills
+             SET source_type = 'local', source_uri = '', resolved_commit = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![skill_id, now],
+        )?;
+        self.upsert_skill_update_status(&SkillUpdateStatusRecord {
+            skill_id: skill_id.to_string(),
+            remote_commit: None,
+            update_available: false,
+            status: "local_only".to_string(),
+            message: None,
+            checked_at: now.clone(),
+        })?;
+        Ok(SkillRecord {
+            source_type: "local".to_string(),
+            source_uri: String::new(),
+            resolved_commit: None,
+            updated_at: now,
+            ..existing
+        })
+    }
+
     fn row_to_skill_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {
         let content_sha256: String = row.get(6)?;
         let caps_json: String = row.get(7)?;

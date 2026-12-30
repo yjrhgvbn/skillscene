@@ -7,6 +7,7 @@ import {
   Check,
   CheckSquare,
   Compass,
+  ExternalLink,
   FolderInput,
   FolderPlus,
   Layers,
@@ -18,13 +19,17 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Unlink,
   X,
 } from 'lucide-react';
 import type { BootstrapData, LibrarySkill, NavView } from '../types/api';
 import {
   apiRequest,
+  extractRepoWebUrl,
+  formatUpdateFailures,
   getSyncError,
   triggerAutoSync,
+  type BatchUpdateResultFields,
   type SyncResultFields,
 } from '../lib/api';
 import { useI18n } from '../i18n/translations';
@@ -77,6 +82,7 @@ export function SkillsView({
   const [filter, setFilter] = useState<FilterMode>('all');
   const [layout, setLayout] = useState<'grid' | 'list'>('grid');
   const [updatingIds, setUpdatingIds] = useState<Set<string>>(new Set());
+  const [detachingIds, setDetachingIds] = useState<Set<string>>(new Set());
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(
     null,
   );
@@ -167,11 +173,31 @@ export function SkillsView({
     }
   }
 
+  async function handleDetachSource(sk: LibrarySkill) {
+    setDetachingIds((prev) => new Set(prev).add(sk.id));
+    try {
+      await apiRequest(`/api/library/${encodeURIComponent(sk.id)}/detach-source`, {
+        method: 'POST',
+        body: {},
+      });
+      notify(t('skillsDetachedToast', { name: sk.name || sk.id }), 'success');
+      await onMutated();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setDetachingIds((prev) => {
+        const s = new Set(prev);
+        s.delete(sk.id);
+        return s;
+      });
+    }
+  }
+
   async function handleBatchUpdate() {
     if (selectedArray.length === 0) return;
     setBatchBusy('update');
     try {
-      const res = await apiRequest<{ result: { updated: unknown[] } } & SyncResultFields>(
+      const res = await apiRequest<BatchUpdateResultFields & SyncResultFields>(
         '/api/updates/apply',
         {
           method: 'POST',
@@ -183,10 +209,23 @@ export function SkillsView({
         },
       );
       const n = res.data?.result?.updated?.length ?? 0;
+      const failed = res.data?.result?.failed ?? [];
       const syncError = getSyncError(res);
       if (syncError) notify(t('syncAutoFailedToast', { error: syncError }), 'error');
-      else if (n > 0) notify(t('batchUpdatedToast', { n }), 'success');
-      else notify(t('batchUpToDateToast'), 'info');
+      else if (n === 0 && failed.length > 0) {
+        notify(
+          t('batchUpdateFailedToast', { error: formatUpdateFailures(failed) }),
+          'error',
+        );
+      } else if (n > 0) {
+        notify(t('batchUpdatedToast', { n }), 'success');
+        if (failed.length > 0) {
+          notify(
+            t('batchUpdateFailedToast', { error: formatUpdateFailures(failed) }),
+            'error',
+          );
+        }
+      } else notify(t('batchUpToDateToast'), 'info');
       await onMutated();
       clearSelection();
     } catch (err) {
@@ -458,8 +497,18 @@ export function SkillsView({
               .filter((s) => s.scope === 'global')
               .map((s) => s.scene_id);
             const hasUpdate = Boolean(sk.update_status?.update_available);
+            const isSourceMissing = sk.update_status?.status === 'source_missing';
+            const repoWebUrl = isSourceMissing
+              ? extractRepoWebUrl(sk.source_uri)
+              : null;
+            const updateError =
+              sk.update_status?.status === 'error'
+                ? sk.update_status.message || t('skillsUpdateFailed')
+                : null;
             const canUpdate =
-              sk.source_type === 'git' || sk.source_type === 'local';
+              !isSourceMissing &&
+              ((sk.source_type === 'git' || sk.source_type === 'local') &&
+                Boolean(sk.source_uri?.trim()));
             const checked = selectedIds.has(sk.id);
 
             return (
@@ -514,6 +563,59 @@ export function SkillsView({
                   <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-ink-muted">
                     {sk.description || t('skillsNoDesc')}
                   </p>
+                  {isSourceMissing && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-2.5 rounded-xl border border-amber-200/80 bg-amber-50/80 p-2.5 text-[11px] dark:border-amber-800/60 dark:bg-amber-950/30"
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{t('skillsSourceMissingBadge')}</span>
+                      </div>
+                      <p className="mt-1 leading-relaxed text-amber-900/85 dark:text-amber-200/85">
+                        {t('skillsSourceMissingDesc')}
+                      </p>
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        {repoWebUrl && (
+                          <a
+                            href={repoWebUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="pressable inline-flex items-center gap-1 rounded-lg border border-amber-300/80 bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary hover:text-ink dark:border-amber-700/60"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>{t('skillsOpenSourceRepo')}</span>
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          disabled={detachingIds.has(sk.id)}
+                          onClick={() => handleDetachSource(sk)}
+                          className="pressable inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink disabled:opacity-60"
+                        >
+                          {detachingIds.has(sk.id) ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Unlink className="h-3 w-3" />
+                          )}
+                          <span>
+                            {detachingIds.has(sk.id)
+                              ? t('skillsDetachingToLocal')
+                              : t('skillsDetachToLocal')}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {updateError && (
+                    <p
+                      className="mt-2 flex items-center gap-1 truncate rounded-lg bg-rose-50 px-2 py-1 text-[11px] text-rose-700 dark:bg-rose-950/35 dark:text-rose-300"
+                      title={updateError}
+                    >
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{updateError}</span>
+                    </p>
+                  )}
                 </div>
 
                 {/* Footer: Scene Tags/Picker (left) + Quick Action Buttons (right) */}
@@ -614,8 +716,18 @@ export function SkillsView({
               .filter((s) => s.scope === 'global')
               .map((s) => s.scene_id);
             const hasUpdate = Boolean(sk.update_status?.update_available);
+            const isSourceMissing = sk.update_status?.status === 'source_missing';
+            const repoWebUrl = isSourceMissing
+              ? extractRepoWebUrl(sk.source_uri)
+              : null;
+            const updateError =
+              sk.update_status?.status === 'error'
+                ? sk.update_status.message || t('skillsUpdateFailed')
+                : null;
             const canUpdate =
-              sk.source_type === 'git' || sk.source_type === 'local';
+              !isSourceMissing &&
+              ((sk.source_type === 'git' || sk.source_type === 'local') &&
+                Boolean(sk.source_uri?.trim()));
             const checked = selectedIds.has(sk.id);
 
             return (
@@ -660,6 +772,24 @@ export function SkillsView({
                   <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
                     {sourceLabel(sk)}
                   </span>
+                  {isSourceMissing && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                      title={t('skillsSourceMissingDesc')}
+                    >
+                      <AlertTriangle className="h-2.5 w-2.5" />
+                      {t('skillsSourceMissingBadge')}
+                    </span>
+                  )}
+                  {updateError && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:bg-rose-950/40 dark:text-rose-300"
+                      title={updateError}
+                    >
+                      <AlertTriangle className="h-2.5 w-2.5" />
+                      {t('skillsUpdateFailed')}
+                    </span>
+                  )}
                 </div>
 
                 <p className="min-w-0 flex-1 truncate text-xs text-ink-muted">
@@ -694,6 +824,33 @@ export function SkillsView({
                   className="flex shrink-0 items-center gap-1"
                   onClick={(e) => e.stopPropagation()}
                 >
+                  {isSourceMissing && repoWebUrl && (
+                    <a
+                      href={repoWebUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="pressable inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-950/35 dark:text-amber-300"
+                      title={t('skillsOpenSourceRepo')}
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>{t('skillsOpenSourceRepo')}</span>
+                    </a>
+                  )}
+                  {isSourceMissing && (
+                    <button
+                      type="button"
+                      disabled={detachingIds.has(sk.id)}
+                      onClick={() => handleDetachSource(sk)}
+                      className="pressable inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink disabled:opacity-60"
+                    >
+                      {detachingIds.has(sk.id) ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Unlink className="h-3 w-3" />
+                      )}
+                      <span>{t('skillsDetachToLocal')}</span>
+                    </button>
+                  )}
                   {canUpdate &&
                     (hasUpdate ? (
                       <button

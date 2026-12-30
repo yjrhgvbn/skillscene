@@ -57,7 +57,7 @@ export interface SkillUpdateStatus {
   skill_id: string;
   remote_commit?: string | null;
   update_available: boolean;
-  status: 'up_to_date' | 'update_available' | 'local_only' | 'error';
+  status: 'up_to_date' | 'update_available' | 'local_only' | 'source_missing' | 'error';
   message?: string | null;
   checked_at: string;
 }

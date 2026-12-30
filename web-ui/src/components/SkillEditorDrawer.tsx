@@ -2,11 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { Tabs } from '@base-ui/react/tabs';
 import {
+  AlertTriangle,
   ArrowUpCircle,
   BookOpen,
   Check,
   Code2,
   Copy,
+  ExternalLink,
   Eye,
   File,
   FilePlus2,
@@ -21,6 +23,7 @@ import {
   StickyNote,
   Trash2,
   Type,
+  Unlink,
   X,
 } from 'lucide-react';
 import type {
@@ -29,7 +32,12 @@ import type {
   SkillDetailData,
   SkillFileEntry,
 } from '../types/api';
-import { apiRequest, getSyncError, type SyncResultFields } from '../lib/api';
+import {
+  apiRequest,
+  extractRepoWebUrl,
+  getSyncError,
+  type SyncResultFields,
+} from '../lib/api';
 import { formatBytes, slugifyId } from '../lib/markdown';
 import { useI18n } from '../i18n/translations';
 import { useToast } from './ui/ToastProvider';
@@ -205,6 +213,7 @@ export function SkillEditorDrawer({
   // Action states
   const [saving, setSaving] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [detaching, setDetaching] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const isCreate = state.open && state.mode === 'create';
@@ -553,6 +562,34 @@ export function SkillEditorDrawer({
     }
   }
 
+  async function handleDetachSource() {
+    if (!editSkillId) return;
+    setDetaching(true);
+    try {
+      await apiRequest(`/api/library/${encodeURIComponent(editSkillId)}/detach-source`, {
+        method: 'POST',
+        body: {},
+      });
+      notify(
+        t('skillsDetachedToast', {
+          name: detail?.record.name || cachedSkill?.name || editSkillId,
+        }),
+        'success',
+      );
+      await onMutated();
+      const fresh = await apiRequest<SkillDetailData>(
+        `/api/library/${encodeURIComponent(editSkillId)}`,
+      );
+      if (fresh.data) {
+        setDetail(fresh.data);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setDetaching(false);
+    }
+  }
+
   function copyAbsolutePath(relPath: string) {
     const full = detail?.skill_root ? `${detail.skill_root}/${relPath}` : relPath;
     navigator.clipboard?.writeText(full).then(() => notify(t('copied'), 'info'));
@@ -570,6 +607,10 @@ export function SkillEditorDrawer({
     .filter((s) => s.scope === 'global')
     .map((s) => s.scene_id);
   const updateAvail = Boolean(cachedSkill?.update_status?.update_available);
+  const isSourceMissing = cachedSkill?.update_status?.status === 'source_missing';
+  const sourceRepoUrl = isSourceMissing
+    ? extractRepoWebUrl(detail?.record.source_uri || cachedSkill?.source_uri)
+    : null;
 
   return (
     <Dialog.Root
@@ -900,6 +941,50 @@ export function SkillEditorDrawer({
                     </button>
                   </div>
                 </div>
+
+                {isSourceMissing && (
+                  <div className="mt-3 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-200/80 bg-amber-50/80 px-3.5 py-2.5 text-xs dark:border-amber-800/60 dark:bg-amber-950/30">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{t('skillsSourceMissingBadge')}</span>
+                      </div>
+                      <p className="mt-1 leading-relaxed text-amber-900/85 dark:text-amber-200/85">
+                        {t('skillsSourceMissingDesc')}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {sourceRepoUrl && (
+                        <a
+                          href={sourceRepoUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="pressable inline-flex items-center gap-1 rounded-lg border border-amber-300/80 bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink dark:border-amber-700/60"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>{t('skillsOpenSourceRepo')}</span>
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        disabled={detaching}
+                        onClick={handleDetachSource}
+                        className="pressable inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink disabled:opacity-60"
+                      >
+                        {detaching ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Unlink className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {detaching
+                            ? t('skillsDetachingToLocal')
+                            : t('skillsDetachToLocal')}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {confirmDelete && (
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50/80 px-3.5 py-2.5 text-xs dark:border-rose-900/60 dark:bg-rose-950/30">
