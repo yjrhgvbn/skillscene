@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import {
+  ArrowUpCircle,
   BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
+  ExternalLink,
   FolderGit2,
   FolderInput,
   Globe,
@@ -20,13 +23,16 @@ import {
   Trash2,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   AppSettings,
   BootstrapData,
+  CliUpdateStatus,
   HostBudgetSummary,
   LangCode,
   ProjectSubdirsInfo,
+  ScheduleStatus,
   SnapshotSummary,
   SubdirMode,
   SubdirPlacementRule,
@@ -45,20 +51,26 @@ import { MarkdownView } from '../components/ui/MarkdownView';
 
 interface SettingsViewProps {
   data: BootstrapData;
+  cliUpdate: CliUpdateStatus | null;
   syncing: boolean;
   checkingUpdates: boolean;
   onSyncNow: () => Promise<void>;
   onCheckUpdates: () => Promise<void>;
+  onCheckCliUpdate: (force?: boolean) => Promise<void>;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onMutated: () => Promise<void>;
 }
 
+const UPDATE_INTERVAL_PRESETS = [6, 12, 24, 72, 168];
+
 export function SettingsView({
   data,
+  cliUpdate,
   syncing,
   checkingUpdates,
   onSyncNow,
   onCheckUpdates,
+  onCheckCliUpdate,
   onUpdateSettings,
   onMutated,
 }: SettingsViewProps) {
@@ -99,12 +111,31 @@ export function SettingsView({
   const [budgets, setBudgets] = useState<HostBudgetSummary[] | null>(null);
   const [loadingBudgets, setLoadingBudgets] = useState(false);
 
+  // GitHub mirror, OS schedule, and CLI self-update
+  const [mirrorDraft, setMirrorDraft] = useState(data.settings.github_mirror ?? '');
+  const [savingMirror, setSavingMirror] = useState(false);
+  const [schedule, setSchedule] = useState<ScheduleStatus | null>(data.schedule ?? null);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [runningScheduleNow, setRunningScheduleNow] = useState(false);
+  const [checkingCli, setCheckingCli] = useState(false);
+  const [upgradingCli, setUpgradingCli] = useState(false);
+
   // Keep local state in sync when bootstrap reloads
   useEffect(() => {
     setSubdirMode(data.subdirs.subdir_mode);
     setRules(data.subdirs.rules);
     setMetaLangDraft(data.settings.meta_skill_lang);
-  }, [data.subdirs.subdir_mode, data.subdirs.rules, data.settings.meta_skill_lang]);
+    setMirrorDraft(data.settings.github_mirror ?? '');
+    if (data.schedule !== undefined) {
+      setSchedule(data.schedule ?? null);
+    }
+  }, [
+    data.subdirs.subdir_mode,
+    data.subdirs.rules,
+    data.settings.meta_skill_lang,
+    data.settings.github_mirror,
+    data.schedule,
+  ]);
 
   // Fetch detected subdirs + recent snapshots lazily on Settings mount
   useEffect(() => {
@@ -365,6 +396,120 @@ export function SettingsView({
     }
   }
 
+  async function handleSaveMirror(overrideValue?: string) {
+    setSavingMirror(true);
+    const val = (overrideValue ?? mirrorDraft).trim();
+    try {
+      await onUpdateSettings({ github_mirror: val });
+      if (overrideValue !== undefined) setMirrorDraft(val);
+      notify(
+        val ? t('settingsMirrorSavedToast') : t('settingsMirrorClearedToast'),
+        'success',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSavingMirror(false);
+    }
+  }
+
+  async function handleChangeInterval(hours: number) {
+    try {
+      await onUpdateSettings({ update_interval_hours: hours });
+      if (schedule?.enabled) {
+        const res = await apiRequest<ScheduleStatus>('/api/schedule', {
+          method: 'PUT',
+          body: {
+            enabled: true,
+            interval_hours: hours,
+            allow_removals: schedule.allow_removals,
+          },
+        });
+        if (res.data) setSchedule(res.data);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async function handleToggleSchedule(enabled: boolean) {
+    setSavingSchedule(true);
+    try {
+      const hours = data.settings.update_interval_hours || 24;
+      const res = await apiRequest<ScheduleStatus>('/api/schedule', {
+        method: 'PUT',
+        body: {
+          enabled,
+          interval_hours: hours,
+          allow_removals: schedule?.allow_removals ?? false,
+        },
+      });
+      if (res.data) setSchedule(res.data);
+      notify(
+        enabled
+          ? t('settingsScheduleEnabledToast', { n: hours })
+          : t('settingsScheduleDisabledToast'),
+        'success',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSavingSchedule(false);
+    }
+  }
+
+  async function handleRunScheduleNow() {
+    setRunningScheduleNow(true);
+    try {
+      const res = await apiRequest<
+        { skills_updated: number; sync_error?: string | null } & SyncResultFields
+      >('/api/schedule/run-now', {
+        method: 'POST',
+        body: { allow_removals: schedule?.allow_removals ?? false },
+      });
+      const syncError = getSyncError(res);
+      if (syncError) {
+        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+      } else {
+        notify(
+          t('settingsScheduleRunDoneToast', { n: res.data?.skills_updated ?? 0 }),
+          'success',
+        );
+      }
+      await onMutated();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setRunningScheduleNow(false);
+    }
+  }
+
+  async function handleCheckCliNow() {
+    setCheckingCli(true);
+    try {
+      await onCheckCliUpdate(true);
+    } finally {
+      setCheckingCli(false);
+    }
+  }
+
+  async function handleSelfUpgrade() {
+    setUpgradingCli(true);
+    try {
+      const res = await apiRequest<{ target_version: string }>(
+        '/api/self-update/apply',
+        { method: 'POST', body: {} },
+      );
+      const latest = res.data?.target_version || cliUpdate?.latest_version || '';
+      notify(t('settingsSelfUpdateDoneToast', { latest }), 'success');
+      await onCheckCliUpdate(true);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setUpgradingCli(false);
+    }
+  }
+
   return (
     <div className="mx-auto w-full max-w-[1200px] space-y-6 pb-14">
       {/* Header */}
@@ -532,6 +677,178 @@ export function SettingsView({
               onCheckedChange={(v) => onUpdateSettings({ auto_update: v })}
               ariaLabel={t('settingsAutoUpdateLabel')}
             />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+            <div>
+              <div className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                <Clock className="h-3.5 w-3.5 text-ink-muted" />
+                <span>{t('settingsUpdateIntervalLabel')}</span>
+              </div>
+              <p className="text-xs text-ink-muted">{t('settingsUpdateIntervalDesc')}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {UPDATE_INTERVAL_PRESETS.map((hours) => {
+                const active = (data.settings.update_interval_hours || 24) === hours;
+                const label =
+                  hours >= 24 && hours % 24 === 0
+                    ? t('settingsIntervalDays', { n: hours / 24 })
+                    : t('settingsIntervalHours', { n: hours });
+                return (
+                  <button
+                    key={hours}
+                    type="button"
+                    onClick={() => handleChangeInterval(hours)}
+                    className={`pressable rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      active
+                        ? 'border-accent bg-accent-soft text-accent'
+                        : 'border-border bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {schedule?.supported && (
+            <div className="space-y-2.5 py-3.5">
+              <div className="flex items-center justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-ink">
+                    {t('settingsScheduleLabel')}
+                  </div>
+                  <p className="text-xs text-ink-muted">
+                    {t('settingsScheduleDesc', { backend: schedule.backend })}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={runningScheduleNow}
+                    onClick={handleRunScheduleNow}
+                    className="pressable inline-flex items-center gap-1 rounded-xl border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                  >
+                    {runningScheduleNow && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {t('settingsScheduleRunNow')}
+                  </button>
+                  <ToggleSwitch
+                    checked={schedule.enabled}
+                    disabled={savingSchedule}
+                    onCheckedChange={handleToggleSchedule}
+                    ariaLabel={t('settingsScheduleLabel')}
+                  />
+                </div>
+              </div>
+              {schedule.enabled && (
+                <div className="rounded-xl border border-border bg-surface-subtle/50 px-3 py-2 font-mono text-[11px] text-ink-muted">
+                  <div>{t('settingsScheduleLogPath', { path: schedule.log_path })}</div>
+                  {schedule.recent_logs.length > 0 && (
+                    <div className="mt-1 truncate text-ink-secondary">
+                      {schedule.recent_logs[schedule.recent_logs.length - 1]}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="space-y-2.5 py-3.5">
+            <div>
+              <div className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                <Zap className="h-3.5 w-3.5 text-accent" />
+                <span>{t('settingsMirrorLabel')}</span>
+              </div>
+              <p className="mt-0.5 text-xs text-ink-muted">{t('settingsMirrorDesc')}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={mirrorDraft}
+                onChange={(e) => setMirrorDraft(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleSaveMirror()}
+                placeholder={t('settingsMirrorPlaceholder')}
+                className="min-w-[260px] flex-1 rounded-xl border border-border bg-surface px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+              />
+              {mirrorDraft.trim() && (
+                <button
+                  type="button"
+                  disabled={savingMirror}
+                  onClick={() => handleSaveMirror('')}
+                  className="pressable rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                >
+                  {t('settingsMirrorClear')}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={savingMirror}
+                onClick={() => handleSaveMirror()}
+                className="pressable inline-flex items-center gap-1.5 rounded-xl bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+              >
+                {savingMirror ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                {t('save')}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+            <div>
+              <div className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                <ArrowUpCircle className="h-3.5 w-3.5 text-accent" />
+                <span>{t('settingsSelfUpdateLabel')}</span>
+              </div>
+              <p className="text-xs text-ink-muted">
+                {cliUpdate?.update_available && cliUpdate.latest_version
+                  ? t('settingsSelfUpdateAvailable', {
+                      current: data.version,
+                      latest: cliUpdate.latest_version,
+                    })
+                  : t('settingsSelfUpdateUpToDate', { current: data.version })}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {cliUpdate?.update_available && cliUpdate.release_url && (
+                <a
+                  href={cliUpdate.release_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="pressable inline-flex items-center gap-1 rounded-xl border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  {t('settingsSelfUpdateNotes')}
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={checkingCli}
+                onClick={handleCheckCliNow}
+                className="pressable inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingCli ? 'animate-spin' : ''}`} />
+                {t('settingsSelfUpdateCheck')}
+              </button>
+              {cliUpdate?.update_available && cliUpdate.latest_version && (
+                <button
+                  type="button"
+                  disabled={upgradingCli}
+                  onClick={handleSelfUpgrade}
+                  className="pressable inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-600 disabled:opacity-50"
+                >
+                  {upgradingCli && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {upgradingCli
+                    ? t('settingsSelfUpdateUpgrading')
+                    : t('settingsSelfUpdateUpgrade', {
+                        latest: cliUpdate.latest_version,
+                      })}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </section>

@@ -15,6 +15,7 @@ import {
 import type {
   AppSettings,
   BootstrapData,
+  CliUpdateStatus,
   LangCode,
   Layer1Scene,
   LibrarySkill,
@@ -66,14 +67,27 @@ function basenameOf(path: string): string {
   return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
+function isIntervalElapsed(
+  checkedAt: string | null | undefined,
+  intervalHours: number,
+): boolean {
+  if (!checkedAt) return true;
+  const ts = Date.parse(checkedAt);
+  if (Number.isNaN(ts)) return true;
+  const hours = Math.max(1, intervalHours || 24);
+  return Date.now() - ts >= hours * 3600 * 1000;
+}
+
 function StudioShell({
   data,
+  cliUpdate,
   syncStatus,
   syncing,
   checkingUpdates,
   updatingAll,
   onSyncNow,
   onCheckUpdates,
+  onCheckCliUpdate,
   onUpdateAll,
   onUpdateSingle,
   onUpdateSceneSkills,
@@ -87,12 +101,14 @@ function StudioShell({
   themeMode,
 }: {
   data: BootstrapData;
+  cliUpdate: CliUpdateStatus | null;
   syncStatus: SyncStatusData | null;
   syncing: boolean;
   checkingUpdates: boolean;
   updatingAll: boolean;
   onSyncNow: () => Promise<void>;
   onCheckUpdates: () => Promise<void>;
+  onCheckCliUpdate: (force?: boolean) => Promise<void>;
   onUpdateAll: () => Promise<void>;
   onUpdateSingle: (skillId: string) => Promise<void>;
   onUpdateSceneSkills: (scene: Layer1Scene) => Promise<void>;
@@ -229,12 +245,23 @@ function StudioShell({
                   v{data.version}
                 </span>
               </div>
-              <div
-                className="truncate font-mono text-[11px] text-ink-muted"
-                title={data.project_root}
-              >
-                {basenameOf(data.project_root)}
-              </div>
+              {cliUpdate?.update_available && cliUpdate.latest_version ? (
+                <button
+                  type="button"
+                  onClick={() => navigateTab('settings')}
+                  className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                  {t('sidebarNewVersionBadge', { latest: cliUpdate.latest_version })}
+                </button>
+              ) : (
+                <div
+                  className="truncate font-mono text-[11px] text-ink-muted"
+                  title={data.project_root}
+                >
+                  {basenameOf(data.project_root)}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -429,10 +456,12 @@ function StudioShell({
         ) : (
           <SettingsView
             data={data}
+            cliUpdate={cliUpdate}
             syncing={syncing}
             checkingUpdates={checkingUpdates}
             onSyncNow={onSyncNow}
             onCheckUpdates={onCheckUpdates}
+            onCheckCliUpdate={onCheckCliUpdate}
             onUpdateSettings={onUpdateSettings}
             onMutated={onRefresh}
           />
@@ -467,12 +496,14 @@ function StudioShell({
 function AppController() {
   const { notify } = useToast();
   const [data, setData] = useState<BootstrapData | null>(null);
+  const [cliUpdate, setCliUpdate] = useState<CliUpdateStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatusData | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updatingAll, setUpdatingAll] = useState(false);
   const didAutoCheckRef = useRef(false);
+  const autoCheckRunningRef = useRef(false);
 
   const lang: LangCode = normalizeLang(data?.settings.ui_lang);
   const themeMode = resolveTheme(data?.settings.theme ?? 'light');
@@ -497,6 +528,9 @@ function AppController() {
       const res = await apiRequest<BootstrapData>('/api/bootstrap');
       if (res.data) {
         setData(res.data);
+        if (res.data.cli_update !== undefined) {
+          setCliUpdate(res.data.cli_update ?? null);
+        }
         setLoadError(null);
       }
     } catch (err) {
@@ -523,39 +557,117 @@ function AppController() {
     [lang],
   );
 
+  const handleCheckCliUpdate = useCallback(
+    async (force = false) => {
+      try {
+        const res = await apiRequest<CliUpdateStatus>(
+          `/api/self-update/check${force ? '?force=true' : ''}`,
+        );
+        if (res.data) {
+          setCliUpdate(res.data);
+          if (force) {
+            if (res.data.update_available && res.data.latest_version) {
+              notify(
+                lang === 'en'
+                  ? `New SkillScene v${res.data.latest_version} is available`
+                  : `发现 SkillScene 新版本 v${res.data.latest_version}`,
+                'info',
+              );
+            } else {
+              notify(
+                lang === 'en'
+                  ? `SkillScene v${res.data.current_version} is up to date`
+                  : `SkillScene v${res.data.current_version} 已是最新版本`,
+                'info',
+              );
+            }
+          }
+        }
+      } catch (err) {
+        if (force) {
+          notify(err instanceof Error ? err.message : String(err), 'error');
+        }
+      }
+    },
+    [lang, notify],
+  );
+
+  const runPeriodicCheckIfDue = useCallback(
+    (snapshot: BootstrapData) => {
+      if (!snapshot.settings.auto_check_updates || autoCheckRunningRef.current) return;
+      const intervalHours = snapshot.settings.update_interval_hours || 24;
+      const cliDue = isIntervalElapsed(
+        snapshot.settings.cli_update_checked_at,
+        intervalHours,
+      );
+      const skillsDue =
+        snapshot.library.length > 0 &&
+        isIntervalElapsed(snapshot.updates_summary.last_checked_at, intervalHours);
+      if (!cliDue && !skillsDue) return;
+
+      autoCheckRunningRef.current = true;
+      const tasks: Promise<void>[] = [];
+      if (cliDue) {
+        tasks.push(
+          apiRequest<CliUpdateStatus>('/api/self-update/check')
+            .then((res) => {
+              if (res.data) setCliUpdate(res.data);
+            })
+            .catch(() => {}),
+        );
+      }
+      if (skillsDue) {
+        tasks.push(
+          apiRequest<
+            {
+              report: { outdated_count: number };
+              auto_applied?: { updated: unknown[] } | null;
+            } & SyncResultFields
+          >('/api/updates/check', {
+            method: 'POST',
+            body: { auto_apply_if_enabled: true },
+          })
+            .then((res) => {
+              const syncError = getSyncError(res);
+              if (syncError) {
+                notify(formatSyncFailure(syncError), 'error');
+              }
+              if (
+                (res.data?.report?.outdated_count ?? 0) > 0 ||
+                (res.data?.auto_applied?.updated?.length ?? 0) > 0 ||
+                Boolean(syncError)
+              ) {
+                refreshAll();
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+      Promise.all(tasks).finally(() => {
+        autoCheckRunningRef.current = false;
+      });
+    },
+    [formatSyncFailure, notify, refreshAll],
+  );
+
   useEffect(() => {
-    if (!data || didAutoCheckRef.current) return;
-    didAutoCheckRef.current = true;
-    if (!data.settings.auto_check_updates || data.library.length === 0) return;
+    if (!data) return;
+    if (!didAutoCheckRef.current) {
+      didAutoCheckRef.current = true;
+      const timer = window.setTimeout(() => runPeriodicCheckIfDue(data), 800);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [data, runPeriodicCheckIfDue]);
 
-    const timer = window.setTimeout(() => {
-      apiRequest<
-        {
-          report: { outdated_count: number };
-          auto_applied?: { updated: unknown[] } | null;
-        } & SyncResultFields
-      >('/api/updates/check', {
-        method: 'POST',
-        body: { auto_apply_if_enabled: true },
-      })
-        .then((res) => {
-          const syncError = getSyncError(res);
-          if (syncError) {
-            notify(formatSyncFailure(syncError), 'error');
-          }
-          if (
-            (res.data?.report?.outdated_count ?? 0) > 0 ||
-            (res.data?.auto_applied?.updated?.length ?? 0) > 0 ||
-            Boolean(syncError)
-          ) {
-            refreshAll();
-          }
-        })
-        .catch(() => {});
-    }, 800);
-
-    return () => window.clearTimeout(timer);
-  }, [data, formatSyncFailure, notify, refreshAll]);
+  // Keep long-running Web UI tabs fresh by checking once every 15 minutes whether the interval elapsed
+  useEffect(() => {
+    if (!data || !data.settings.auto_check_updates) return;
+    const poll = window.setInterval(() => {
+      runPeriodicCheckIfDue(data);
+    }, 15 * 60 * 1000);
+    return () => window.clearInterval(poll);
+  }, [data, runPeriodicCheckIfDue]);
 
   const handleSyncNow = useCallback(async () => {
     setSyncing(true);
@@ -910,12 +1022,14 @@ function AppController() {
     <I18nProvider lang={lang}>
       <StudioShell
         data={data}
+        cliUpdate={cliUpdate}
         syncStatus={syncStatus}
         syncing={syncing}
         checkingUpdates={checkingUpdates}
         updatingAll={updatingAll}
         onSyncNow={handleSyncNow}
         onCheckUpdates={handleCheckUpdates}
+        onCheckCliUpdate={handleCheckCliUpdate}
         onUpdateAll={handleUpdateAll}
         onUpdateSingle={handleUpdateSingle}
         onUpdateSceneSkills={handleUpdateSceneSkills}

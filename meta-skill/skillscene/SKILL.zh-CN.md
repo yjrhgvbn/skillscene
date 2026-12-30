@@ -39,7 +39,8 @@ description: >-
   - `project subdir add <相对子目录> [--mode auto|force] [--skills a,b] [--scenes s1]` | `project subdir remove <相对子目录>`
   - **子目录规则**：当模式为 `auto`（AI 自动判断）时，根据子目录技术栈（如 `package.json`、`Cargo.toml`）自动建议并归置对应技能；当模式为 `force`（强制子目录）时，强制将指定技能/场景同步到 `<项目>/<子目录>/<工具技能目录>/`。
 - **AI 工具、同步与检索**：
-  - `settings [--auto-sync true|false] [--auto-check-updates true|false] [--auto-update true|false]`（查看/切换持久化偏好；`auto_sync` 开启时，`lib update`、`scene`、`tools set-targets` 等变更命令会自动同步；批量连续执行可加全局 `--no-sync` 或 `SKILLSCENE_NO_SYNC=1` 最后统一同步）
+  - `settings [--auto-sync true|false] [--auto-check-updates true|false] [--auto-update true|false] [--update-interval-hours <N>] [--github-mirror <URL|off>]`（查看/切换持久化偏好与 GitHub 镜像加速；`auto_sync` 开启时，变更命令自动同步，批量连续执行可加全局 `--no-sync` 或 `SKILLSCENE_NO_SYNC=1`）
+  - `schedule status | enable [--every <小时>] [--allow-removals] | disable | run-now`（配置系统级后台定时自动更新：launchd / systemd / cron / schtasks）
   - `tools list [--detected]` | `tools detect` | `tools set-targets <工具列表>` | `tools add-custom` | `tools remove-custom`
   - `compile [--scope global|project|all] [--force] [--shared] [--dry-run] [--check]` | `clean`
   - `find "<查询>" [--limit 5]` | `load <id> [--resource <相对路径>]` | `status` | `doctor` | `snapshots` | `undo [snap_id]`

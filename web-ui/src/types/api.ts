@@ -11,8 +11,34 @@ export interface AppSettings {
   auto_sync: boolean;
   auto_check_updates: boolean;
   auto_update: boolean;
+  update_interval_hours: number;
+  github_mirror?: string | null;
   theme: 'light' | 'dark' | 'system';
   last_update_check_at?: string | null;
+  cli_latest_version?: string | null;
+  cli_latest_url?: string | null;
+  cli_update_checked_at?: string | null;
+}
+
+export interface CliUpdateStatus {
+  current_version: string;
+  latest_version?: string | null;
+  latest_tag?: string | null;
+  release_url?: string | null;
+  update_available: boolean;
+  checked_at?: string | null;
+  from_cache: boolean;
+}
+
+export interface ScheduleStatus {
+  supported: boolean;
+  backend: string;
+  enabled: boolean;
+  interval_hours: number;
+  allow_removals: boolean;
+  config_path?: string | null;
+  log_path: string;
+  recent_logs: string[];
 }
 
 export interface SkillSceneMountRef {
@@ -158,6 +184,8 @@ export interface BootstrapData {
   can_pick_folder: boolean;
   force_scene_subdir?: boolean;
   settings: AppSettings;
+  cli_update?: CliUpdateStatus | null;
+  schedule?: ScheduleStatus | null;
   supported_langs: { code: LangCode; label: string }[];
   library: LibrarySkill[];
   layer1: {

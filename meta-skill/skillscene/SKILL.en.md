@@ -38,7 +38,8 @@ Always invoke `~/.skillscene/bin/skillscene` (fallback: `skillscene` on PATH). A
   - `project subdir list` | `project subdir set-mode <auto|force>` | `project subdir add <rel-path> [--mode auto|force] [--skills a,b] [--scenes s1]` | `project subdir remove <rel-path>`
   - **Subdirectory guidance**: When `subdir_mode` is `auto`, inspect workspace subfolders (`package.json`, `Cargo.toml`, etc.) and recommend/place domain skills into matching subdirs; when `force`, always deploy pinned skills/scenes directly to `<project>/<subdir>/<tool_skills_dir>/`.
 - **Tools, Sync & Search**:
-  - `settings [--auto-sync true|false] [--auto-check-updates true|false] [--auto-update true|false]` (view/toggle preferences; when `auto_sync` is on, mutating CLI commands like `lib update`, `scene *`, and `tools set-targets` sync immediately; pass global `--no-sync` or `SKILLSCENE_NO_SYNC=1` to defer sync during chained edits)
+  - `settings [--auto-sync true|false] [--auto-check-updates true|false] [--auto-update true|false] [--update-interval-hours <N>] [--github-mirror <URL|off>]` (view/update preferences and GitHub download mirror; mutating CLI commands sync immediately when `auto_sync` is on, pass global `--no-sync` or `SKILLSCENE_NO_SYNC=1` to defer)
+  - `schedule status | enable [--every <hours>] [--allow-removals] | disable | run-now` (configure OS-level periodic background auto-updates via launchd / systemd / cron / schtasks)
   - `tools list [--detected]` | `tools detect` | `tools set-targets <targets...>` | `tools add-custom` | `tools remove-custom`
   - `compile [--scope global|project|all] [--force] [--shared] [--dry-run] [--check]` | `clean`
   - `find "<query>" [--limit 5]` | `load <id> [--resource <rel>]` | `status` | `doctor` | `snapshots` | `undo [snap_id]`
