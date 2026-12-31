@@ -5665,11 +5665,14 @@ mod tests {
         assert_eq!(bj["data"]["cli_update"]["update_available"], true);
         assert_eq!(bj["data"]["cli_update"]["latest_version"], "9.9.9");
         assert!(bj["data"]["schedule"]["backend"].as_str().is_some());
+        assert_eq!(bj["data"]["schedule"]["recent_logs"], serde_json::json!([]));
 
-        // 3. GET /api/schedule returns current status cleanly
+        // 3. GET /api/schedule returns current status cleanly (with recent_logs as [] when empty)
         let sched = http_request(port, "GET", "/api/schedule", &[], None);
         assert_eq!(sched.status, 200);
-        assert_eq!(sched.json()["data"]["enabled"], false);
+        let sj = sched.json();
+        assert_eq!(sj["data"]["enabled"], false);
+        assert_eq!(sj["data"]["recent_logs"], serde_json::json!([]));
 
         server.stop();
     }

@@ -2,7 +2,12 @@ import { useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { Tabs } from '@base-ui/react/tabs';
 import { Check, FolderOpen, GitBranch, Loader2, Radar, X } from 'lucide-react';
-import type { InspectedSkill, ScannedSkill } from '../types/api';
+import type {
+  BatchAddResponse,
+  BatchAdoptResponse,
+  InspectedSkill,
+  ScannedSkill,
+} from '../types/api';
 import { apiRequest, triggerAutoSync } from '../lib/api';
 import { useI18n } from '../i18n/translations';
 import { useToast } from './ui/ToastProvider';
@@ -52,23 +57,51 @@ export function ImportLocalModal({
     }
   }
 
+  function formatBatchErrors(
+    items: { label: string; error: string }[],
+    maxItems = 2,
+  ): string {
+    const shown = items
+      .slice(0, maxItems)
+      .map((item) => `${item.label}: ${item.error}`);
+    if (items.length > maxItems) {
+      shown.push(`+${items.length - maxItems}`);
+    }
+    return shown.join(' ; ');
+  }
+
   async function handleAdoptBatch() {
     if (selectedAdopt.size === 0) return;
     setAdopting(true);
     try {
-      const res = await apiRequest<{ adopted: unknown[] }>('/api/library/adopt-batch', {
+      const res = await apiRequest<BatchAdoptResponse>('/api/library/adopt-batch', {
         method: 'POST',
         body: { targets: Array.from(selectedAdopt), overwrite: false },
       });
-      const count = res.data?.adopted?.length ?? selectedAdopt.size;
-      const syncError = await triggerAutoSync();
-      if (syncError) {
-        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
-      } else {
-        notify(t('importAdoptedToast', { n: count }), 'success');
+      const count = res.data?.adopted?.length ?? 0;
+      const failed = res.data?.failed ?? [];
+      if (count > 0) {
+        const syncError = await triggerAutoSync();
+        if (syncError) {
+          notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+        } else {
+          notify(t('importAdoptedToast', { n: count }), 'success');
+        }
       }
-      await onMutated();
-      onClose();
+      if (failed.length > 0) {
+        notify(
+          t('importAdoptFailedToast', {
+            error: formatBatchErrors(
+              failed.map((item) => ({ label: item.target, error: item.error })),
+            ),
+          }),
+          'error',
+        );
+      }
+      if (count > 0) {
+        await onMutated();
+        onClose();
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -119,7 +152,7 @@ export function ImportLocalModal({
     if (!source.trim() || selectedImport.size === 0) return;
     setImporting(true);
     try {
-      const res = await apiRequest<{ installed: unknown[] }>('/api/library/add-batch', {
+      const res = await apiRequest<BatchAddResponse>('/api/library/add-batch', {
         method: 'POST',
         body: {
           source: source.trim(),
@@ -128,15 +161,33 @@ export function ImportLocalModal({
           skip_existing: false,
         },
       });
-      const count = res.data?.installed?.length ?? selectedImport.size;
-      const syncError = await triggerAutoSync();
-      if (syncError) {
-        notify(t('syncAutoFailedToast', { error: syncError }), 'error');
-      } else {
-        notify(t('importImportedToast', { n: count }), 'success');
+      const addedCount = res.data?.added?.length ?? 0;
+      const skippedCount = res.data?.skipped?.length ?? 0;
+      const failed = res.data?.failed ?? [];
+      if (addedCount > 0) {
+        const syncError = await triggerAutoSync();
+        if (syncError) {
+          notify(t('syncAutoFailedToast', { error: syncError }), 'error');
+        } else {
+          notify(t('importImportedToast', { n: addedCount }), 'success');
+        }
+      } else if (skippedCount > 0 && failed.length === 0) {
+        notify(t('importSkippedToast', { n: skippedCount }), 'info');
       }
-      await onMutated();
-      onClose();
+      if (failed.length > 0) {
+        notify(
+          t('importFailedToast', {
+            error: formatBatchErrors(
+              failed.map((item) => ({ label: item.rel_path, error: item.error })),
+            ),
+          }),
+          'error',
+        );
+      }
+      if (addedCount > 0 || (skippedCount > 0 && failed.length === 0)) {
+        await onMutated();
+        onClose();
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {

@@ -36,7 +36,7 @@ export interface ScheduleStatus {
   allow_removals: boolean;
   config_path?: string | null;
   log_path: string;
-  recent_logs: string[];
+  recent_logs?: string[];
 }
 
 export interface SkillSceneMountRef {
@@ -60,7 +60,7 @@ export interface SkillUpdateStatus {
   checked_at: string;
 }
 
-export interface LibrarySkill {
+export interface SkillRecord {
   id: string;
   name: string;
   description: string;
@@ -72,11 +72,14 @@ export interface LibrarySkill {
   body_bytes: number;
   body_preview: string;
   resource_files: string[];
-  script_files: string[];
   installed_at: string;
   updated_at: string;
   note?: string | null;
   note_updated_at?: string | null;
+}
+
+export interface LibrarySkill extends SkillRecord {
+  script_files: string[];
   mounts: SkillMountsInfo;
   update_status?: SkillUpdateStatus | null;
   customized?: boolean;
@@ -175,9 +178,13 @@ export interface BootstrapData {
       scenes: Record<
         string,
         {
-          trigger: { mode: TriggerMode; description: string; not_for?: string | null };
+          enabled?: boolean;
+          force_subdir?: boolean | null;
+          trigger: { mode?: TriggerMode; description: string; not_for?: string | null };
           skills: {
             id: string;
+            enabled?: boolean;
+            force_subdir?: boolean;
             role?: string | null;
             use_when?: string | null;
             note?: string | null;
@@ -250,7 +257,7 @@ export interface SkillFileEntry {
 }
 
 export interface SkillDetailData {
-  record: LibrarySkill;
+  record: SkillRecord;
   raw_skill_md: string;
   body: string;
   note?: string | null;
@@ -325,4 +332,34 @@ export interface InspectedSkill {
   description: string;
   already_in_store: boolean;
   store_sha256_matches: boolean;
+}
+
+export interface BatchAddFailureItem {
+  rel_path: string;
+  error: string;
+}
+
+export interface BatchAddSkippedItem {
+  rel_path: string;
+  suggested_id: string;
+  reason: string;
+}
+
+export interface BatchAddResponse {
+  source: string;
+  source_kind: string;
+  added: unknown[];
+  skipped: BatchAddSkippedItem[];
+  failed: BatchAddFailureItem[];
+  warnings?: string[];
+}
+
+export interface BatchAdoptFailureItem {
+  target: string;
+  error: string;
+}
+
+export interface BatchAdoptResponse {
+  adopted: unknown[];
+  failed: BatchAdoptFailureItem[];
 }

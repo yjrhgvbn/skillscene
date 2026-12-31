@@ -716,9 +716,9 @@ export function SettingsView({
                 {schedule.enabled && (
                   <div className="rounded-xl border border-border bg-surface-subtle/50 px-3 py-2 font-mono text-[11px] text-ink-muted">
                     <div>{t('settingsScheduleLogPath', { path: schedule.log_path })}</div>
-                    {schedule.recent_logs.length > 0 && (
+                    {(schedule.recent_logs?.length ?? 0) > 0 && (
                       <div className="mt-1 truncate text-ink-secondary">
-                        {schedule.recent_logs[schedule.recent_logs.length - 1]}
+                        {schedule.recent_logs![schedule.recent_logs!.length - 1]}
                       </div>
                     )}
                   </div>

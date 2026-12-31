@@ -63,13 +63,12 @@ export function CreateSceneModal({
           id,
           description: newDesc.trim() || `Skills for ${id}`,
           mode: 'implicit',
-          scope: 'global',
         },
       });
       for (const skillId of initialSkillIds) {
         await apiRequest(`/api/scenes/${encodeURIComponent(id)}/skills`, {
           method: 'POST',
-          body: { skill_id: skillId, scope: 'global', mount: 'auto' },
+          body: { skill_id: skillId, mount: 'auto' },
         });
       }
       const syncError = await triggerAutoSync();

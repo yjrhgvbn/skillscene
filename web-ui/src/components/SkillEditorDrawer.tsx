@@ -33,6 +33,7 @@ import type {
   LibrarySkill,
   SkillDetailData,
   SkillFileEntry,
+  SkillRecord,
 } from '../types/api';
 import {
   apiRequest,
@@ -347,7 +348,7 @@ export function SkillEditorDrawer({
               auto_sync: true,
             };
 
-      const res = await apiRequest<{ record: LibrarySkill } & SyncResultFields>(
+      const res = await apiRequest<{ record: SkillRecord } & SyncResultFields>(
         '/api/library/create',
         {
           method: 'POST',

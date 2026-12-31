@@ -34,6 +34,7 @@ import {
 } from './lib/api';
 import { I18nProvider, normalizeLang, useI18n } from './i18n/translations';
 import { ToastProvider, useToast } from './components/ui/ToastProvider';
+import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { SkillEditorDrawer, type SkillDrawerState } from './components/SkillEditorDrawer';
 import { ImportLocalModal } from './components/ImportLocalModal';
 import { Layer1View } from './views/Layer1View';
@@ -49,7 +50,13 @@ type AppRoute =
 function parseHashRoute(hash: string): AppRoute {
   const clean = hash.replace(/^#\/?/, '').trim();
   if (clean.startsWith('scene/')) {
-    const id = decodeURIComponent(clean.slice('scene/'.length)).trim();
+    const rawId = clean.slice('scene/'.length);
+    let id = rawId.trim();
+    try {
+      id = decodeURIComponent(rawId).trim();
+    } catch {
+      // keep raw segment if percent-encoding is malformed
+    }
     if (id) return { kind: 'scene', sceneId: id };
   }
   if (clean === 'skills') return { kind: 'tab', tab: 'skills' };
@@ -1169,38 +1176,42 @@ function AppController() {
 
   return (
     <I18nProvider lang={lang}>
-      <StudioShell
-        data={data}
-        cliUpdate={cliUpdate}
-        syncStatus={syncStatus}
-        syncing={syncing}
-        checkingUpdates={checkingUpdates}
-        updatingAll={updatingAll}
-        onSyncNow={handleSyncNow}
-        onRecheckSync={fetchSyncStatus}
-        onCheckUpdates={handleCheckUpdates}
-        onCheckCliUpdate={handleCheckCliUpdate}
-        onUpdateAll={handleUpdateAll}
-        onUpdateSingle={handleUpdateSingle}
-        onUpdateSceneSkills={handleUpdateSceneSkills}
-        onToggleDirect={handleToggleDirect}
-        onToggleSceneEnabled={handleToggleSceneEnabled}
-        onToggleMemberEnabled={handleToggleMemberEnabled}
-        onSaveSkillScenes={handleSaveSkillScenes}
-        onQuickCreateScene={handleQuickCreateScene}
-        onUpdateSettings={handleUpdateSettings}
-        onRefresh={refreshAll}
-        themeMode={themeMode}
-      />
+      <ErrorBoundary lang={lang}>
+        <StudioShell
+          data={data}
+          cliUpdate={cliUpdate}
+          syncStatus={syncStatus}
+          syncing={syncing}
+          checkingUpdates={checkingUpdates}
+          updatingAll={updatingAll}
+          onSyncNow={handleSyncNow}
+          onRecheckSync={fetchSyncStatus}
+          onCheckUpdates={handleCheckUpdates}
+          onCheckCliUpdate={handleCheckCliUpdate}
+          onUpdateAll={handleUpdateAll}
+          onUpdateSingle={handleUpdateSingle}
+          onUpdateSceneSkills={handleUpdateSceneSkills}
+          onToggleDirect={handleToggleDirect}
+          onToggleSceneEnabled={handleToggleSceneEnabled}
+          onToggleMemberEnabled={handleToggleMemberEnabled}
+          onSaveSkillScenes={handleSaveSkillScenes}
+          onQuickCreateScene={handleQuickCreateScene}
+          onUpdateSettings={handleUpdateSettings}
+          onRefresh={refreshAll}
+          themeMode={themeMode}
+        />
+      </ErrorBoundary>
     </I18nProvider>
   );
 }
 
 export function App() {
   return (
-    <ToastProvider>
-      <AppController />
-    </ToastProvider>
+    <ErrorBoundary>
+      <ToastProvider>
+        <AppController />
+      </ToastProvider>
+    </ErrorBoundary>
   );
 }
 export default App;

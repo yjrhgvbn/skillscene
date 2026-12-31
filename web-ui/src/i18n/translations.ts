@@ -247,6 +247,7 @@ const zhCN = {
   importScanEmpty: '所有本机技能都已经在 SkillScene 技能库中了！',
   importAdoptSelected: '收编选中 ({n})',
   importAdoptedToast: '已收编 {n} 个技能',
+  importAdoptFailedToast: '收编失败：{error}',
   importSourceLabel: '文件夹路径或 Git 仓库地址',
   importSourcePlaceholder: '/path/to/skill 或 https://github.com/owner/repo',
   importPickFolder: '选择文件夹',
@@ -255,6 +256,8 @@ const zhCN = {
   importImportSelected: '导入选中 ({n})',
   importAlreadyInStore: '已在库中',
   importImportedToast: '已导入 {n} 个技能并同步',
+  importSkippedToast: '选中的 {n} 个技能已在库中，无需重复导入',
+  importFailedToast: '导入失败：{error}',
 
   // Scenes View
   scenesTitle: '场景',
@@ -673,6 +676,7 @@ const en: Dict = {
   importScanEmpty: 'All detected local skills are already in your SkillScene library!',
   importAdoptSelected: 'Adopt Selected ({n})',
   importAdoptedToast: 'Adopted {n} skills',
+  importAdoptFailedToast: 'Adopt failed: {error}',
   importSourceLabel: 'Folder Path or Git Repository URL',
   importSourcePlaceholder: '/path/to/skill or https://github.com/owner/repo',
   importPickFolder: 'Choose Folder',
@@ -681,6 +685,8 @@ const en: Dict = {
   importImportSelected: 'Import Selected ({n})',
   importAlreadyInStore: 'In library',
   importImportedToast: 'Imported {n} skills and synced',
+  importSkippedToast: '{n} selected skill(s) were already in library',
+  importFailedToast: 'Import failed: {error}',
 
   scenesTitle: 'Scenes',
   scenesSubtitle: 'Bundle related skills into a single topic scene. Click any card to edit its description or skills.',

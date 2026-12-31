@@ -44,7 +44,7 @@ pub struct ScheduleStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<PathBuf>,
     pub log_path: PathBuf,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub recent_logs: Vec<String>,
 }
 
@@ -1151,5 +1151,23 @@ mod tests {
         settings.update_mode = UpdateMode::Manual;
         db.save_app_settings(&settings).unwrap();
         assert!(format_runtime_update_notices(&db, "0.2.2", true).is_empty());
+    }
+
+    #[test]
+    fn schedule_status_always_serializes_empty_recent_logs_array() {
+        let status = ScheduleStatus {
+            supported: true,
+            backend: "launchd".to_string(),
+            enabled: true,
+            interval_hours: 24,
+            allow_removals: false,
+            config_path: Some(PathBuf::from(
+                "/Users/tester/Library/LaunchAgents/com.skillscene.autoupdate.plist",
+            )),
+            log_path: PathBuf::from("/Users/tester/.skillscene/logs/autoupdate.log"),
+            recent_logs: Vec::new(),
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["recent_logs"], serde_json::json!([]));
     }
 }
